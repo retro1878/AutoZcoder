@@ -28,6 +28,7 @@ Then run the generator pinned to one exit IP for the whole flow:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import random
@@ -1731,6 +1732,106 @@ def cmd_stats():
     return st
 
 
+ABUSE_API = 'https://api.abuseipdb.com/api/v2/check'
+ABUSE_TTL_DAYS = 7
+
+
+def _abuse_cache_path():
+    return os.path.join(OUTPUT_DIR, 'abuse_scores.json')
+
+
+def _exit_ip(purl):
+    """The address a proxy exits from, or None for loopback/private/unresolvable.
+
+    Loopback entries are local tunnels (e.g. zc-xray exits): their exit is not
+    their host, and whoever runs them filters them, so they are left alone."""
+    host = extract_ip(purl)
+    if not host:
+        return None
+    try:
+        ip = ipaddress.ip_address(socket.gethostbyname(host))
+    except (OSError, ValueError, UnicodeError):
+        return None
+    return None if (ip.is_loopback or ip.is_private or ip.is_reserved) else str(ip)
+
+
+def _abuse_lookup(ip, key, timeout=15):
+    """AbuseIPDB report count for one IP: int, or the string 'quota' / 'error'."""
+    try:
+        r = requests.get(ABUSE_API, params={'ipAddress': ip, 'maxAgeInDays': 90},
+                         headers={'Key': key, 'Accept': 'application/json'}, timeout=timeout)
+        if r.status_code == 429:
+            return 'quota'
+        r.raise_for_status()
+        return int((r.json().get('data') or {}).get('totalReports') or 0)
+    except (requests.RequestException, ValueError):
+        return 'error'
+
+
+def cmd_reputation(key=None, max_reports=None, budget=None, lookup=_abuse_lookup):
+    """Score every usable, non-loopback proxy's exit IP on AbuseIPDB and blacklist
+    those with more than `max_reports` reports (or that could not be scored).
+
+    Scores are cached for ABUSE_TTL_DAYS in abuse_scores.json, so a re-run after
+    a scrape only spends lookups on new addresses."""
+    key = (key if key is not None else os.environ.get('ZAI_ABUSEIPDB_KEY', '')).strip()
+    max_reports = _env_int('ZAI_ABUSE_MAX', 2) if max_reports is None else int(max_reports)
+    budget = _env_int('ZAI_ABUSE_BUDGET', 900) if budget is None else int(budget)
+    if not key:
+        print('reputation: no AbuseIPDB key set — add it on the Proxy pool page', flush=True)
+        emit(t='reputation', error='no_key')
+        return {'error': 'no_key'}
+    try:
+        cache = json.loads(_read_text(_abuse_cache_path()) or '{}')
+    except ValueError:
+        cache = {}
+    now = time.time()
+    bad, used = _bad_set(), _used_set()
+    pool = _load_pool_map()
+    usable = [e['url'] for e in pool.values() if _is_usable(e, bad, used, MAX_FAILS)]
+    exits = {u: _exit_ip(u) for u in usable}
+    checked = [u for u in usable if exits[u]]
+    print(f'reputation: {len(usable)} usable, {len(checked)} to score '
+          f'({len(usable) - len(checked)} local or unresolvable left alone), '
+          f'max {max_reports} reports', flush=True)
+    emit(t='start', total=len(checked))
+    lookups, quota_hit, rejects = 0, False, []
+    for n, url in enumerate(checked, 1):
+        ip = exits[url]
+        hit = cache.get(ip)
+        if not (hit and now - hit.get('at', 0) < ABUSE_TTL_DAYS * 86400):
+            hit = None
+            if not quota_hit and lookups < budget:
+                res = lookup(ip, key)
+                lookups += 1
+                if res == 'quota':
+                    quota_hit = True
+                    print('reputation: AbuseIPDB daily quota reached; the rest stay unscored', flush=True)
+                elif res != 'error':
+                    hit = cache[ip] = {'reports': res, 'at': now}
+        if hit is None:
+            rejects.append((url, 'abuse:unscored'))
+        elif hit['reports'] > max_reports:
+            rejects.append((url, f"abuse:{hit['reports']} reports"))
+        if n % 25 == 0:
+            emit(t='reasons', probed=n, total=len(checked), alive=n - len(rejects))
+    _atomic_write(_abuse_cache_path(), json.dumps(cache))
+    if rejects:
+        with _lock():
+            with open(BAD_FILE, 'a', encoding='utf-8') as f:
+                for url, why in rejects:
+                    f.write(f'{url}\t{int(now)}\t{why}\n')
+            _write_exports(_load_pool_map())
+    unscored = sum(1 for _, why in rejects if why == 'abuse:unscored')
+    summary = {'scored': len(checked) - unscored, 'lookups': lookups,
+               'removed': len(rejects), 'unscored': unscored,
+               'kept': len(usable) - len(rejects)}
+    print(f"reputation: {lookups} lookups, removed {len(rejects)} "
+          f"({unscored} unscored), {summary['kept']} usable left", flush=True)
+    emit(t='reputation', **summary)
+    return summary
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     cmd = argv[0] if argv else 'all'
@@ -1739,6 +1840,9 @@ def main(argv=None):
         cmd_fetch()
     if cmd in ('verify', 'all'):
         cmd_verify(limit=lim)
+    if cmd == 'reputation' or (cmd == 'all' and _env_bool('ZAI_REPUTATION_AFTER')
+                               and os.environ.get('ZAI_ABUSEIPDB_KEY')):
+        cmd_reputation()
     if cmd == 'recheck':
         cmd_recheck()
     if cmd == 'pick':
