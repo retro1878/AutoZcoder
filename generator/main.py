@@ -1456,6 +1456,40 @@ class CatchAllMail:
     Creds come from env (ZAI_GMAIL_USER / ZAI_GMAIL_APP_PW) or gen/gmail.json.
     """
 
+    # LOCAL PATCH: mailbox names: half real-name style (emma.hartley84), half pseudonym handles (quietfox, nova.byte27)
+    _FIRST = ("emma olivia ava sophia mia amelia harper ella chloe grace lily zoe nora leah sara anna "
+              "julia laura nina clara elena maya ruby alice lucy hannah sofia iris liam noah oliver "
+              "elijah james lucas mason ethan logan leo henry jack owen ryan adam daniel david samuel "
+              "nathan max felix oscar hugo theo luke ben alex simon victor marco").split()
+    _LAST = ("hartley brooks kessler moretti walker bennett carter hayes foster reed morgan parker "
+             "collins ward russell griffin hughes porter fisher sullivan bishop warren lawson "
+             "mercer holland weston fletcher barnes chandler sutton dalton keller lindqvist novak "
+             "berger hoffman larsen ferreira romano costa silva nolan quinn harper ellis grant "
+             "turner mills wells shaw lowe frost hale vaughn pierce").split()
+    _ADJ = ("quiet silent lazy crimson amber silver golden frosty misty rusty lucky cosmic lunar solar "
+            "neon pixel retro velvet hollow wild brave clever sleepy dusty stormy sunny shadow ember "
+            "copper iron jade onyx ivory scarlet azure cobalt mellow nimble swift bold calm odd tiny "
+            "grumpy fuzzy happy rapid bright dark").split()
+    _NOUN = ("fox wolf owl raven hawk otter panda tiger lynx bear moth crow koi falcon badger heron "
+             "comet nova orbit nebula quasar atlas echo cipher pixel byte vector kernel signal static "
+             "harbor river canyon meadow forest glacier summit ember spark storm thunder breeze "
+             "lantern compass anchor arrow quill sketch ghost ninja pilot rover drifter nomad").split()
+
+    @staticmethod
+    def _num():
+        return str(random.randint(70, 99) if random.random() < .5 else random.randint(1, 999))
+
+    @classmethod
+    def _human_local(cls):
+        if random.random() < .5:
+            f, l, n = random.choice(cls._FIRST), random.choice(cls._LAST), cls._num()
+            return random.choice((f"{f}.{l}", f"{f}.{l}{n}", f"{f}{l}{n}", f"{f}_{l}", f"{f}_{l}{n}",
+                                  f"{f[0]}.{l}{n}", f"{f}.{l[0]}{n}", f"{l}.{f}", f"{f}{n}.{l}"))
+        a, w, n = random.choice(cls._ADJ), random.choice(cls._NOUN), cls._num()
+        return random.choice((f"{a}{w}", f"{a}{w}{n}", f"{a}.{w}", f"{a}_{w}{n}", f"{w}.{a}{n}",
+                              f"the{a}{w}", f"{a}{w}.{random.choice(cls._FIRST)}", f"{random.choice(cls._FIRST)}.{a}{w}"))
+
+
     def __init__(self, domain=None, logger_instance=None):
         self.logger = logger_instance or logging.getLogger(__name__)
         self.domain = (os.environ.get('ZAI_MAIL_DOMAIN') or domain
@@ -1484,18 +1518,23 @@ class CatchAllMail:
     def _pick_domain(self) -> str:
         """Pick a domain for this signup.
 
-        ZAI_MAIL_DOMAINS (set by the dashboard) is the exact routed set and is
-        used as-is; otherwise rotate across CONFIG['mail_domains'] plus the
-        primary domain."""
-        env_domains = [d.strip().lower() for d in
-                       (os.environ.get('ZAI_MAIL_DOMAINS') or '').split(',') if d.strip()]
-        if env_domains:
-            return random.choice(env_domains)
-        domains = [d.strip() for d in CONFIG.get('mail_domains') or [] if d.strip()]
-        if self.domain not in domains:
-            domains.insert(0, self.domain)
-        domains = [d for d in domains if d]
-        return random.choice(domains) if domains else self.domain
+        ZAI_MAIL_DOMAINS (set by the dashboard) is the exact routed set; otherwise rotate
+        across CONFIG['mail_domains'] plus the primary domain."""
+        domains = [d.strip().lower() for d in
+                   (os.environ.get('ZAI_MAIL_DOMAINS') or '').split(',') if d.strip()]
+        if not domains:
+            domains = [d.strip() for d in CONFIG.get('mail_domains') or [] if d.strip()]
+            if self.domain not in domains:
+                domains.insert(0, self.domain)
+        # LOCAL PATCH: domains listed in mail_domains_off.txt (one per line) are out of rotation:
+        # z.ai stopped granting the Start Plan to them. All off -> '' and the signup is refused.
+        try:
+            off = {l.strip().lower() for l in (Path(CONFIG.get('data_dir') or '.') / 'mail_domains_off.txt')
+                   .read_text().splitlines() if l.strip() and not l.startswith('#')}
+        except OSError:
+            off = set()
+        domains = [d for d in domains if d and d.lower() not in off]
+        return random.choice(domains) if domains else ''
 
     def create_account(self) -> bool:
         if not self.domain:
@@ -1505,8 +1544,13 @@ class CatchAllMail:
                 "to sign up: without a domain you own, the verification "
                 "mail goes nowhere and the account is burned.")
             return False
-        local = 'zai' + ''.join(random.choices(string.ascii_lowercase + string.digits, k=10))
-        self.email = f"{local}@{self._pick_domain()}"
+        local = self._human_local()  # LOCAL PATCH: was 'zai' + 10 random chars
+        domain = self._pick_domain()
+        if not domain:
+            self.logger.error("Every mail domain is switched off in mail_domains_off.txt — "
+                              "add a new domain in the Email tab. Refusing to sign up.")
+            return False
+        self.email = f"{local}@{domain}"
         self.password = ''.join(random.choices(
             string.ascii_letters + string.digits + "!@#$%*", k=16))
         return True
