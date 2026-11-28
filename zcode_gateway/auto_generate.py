@@ -25,7 +25,7 @@ DEFAULT_CONFIG = {
     "timeout_seconds": 900, "failure_limit": 5,
     "browser_display": "background",
 }
-IP_SOURCES = ("pool", "direct", "pin", "psiphon", "surfshark")
+IP_SOURCES = ("pool", "local", "direct", "pin", "psiphon", "surfshark")
 _BOUNDS = {
     "target": (1, 1000), "attempt_limit": (1, 10000), "concurrency": (1, 100),
     "cooldown_seconds": (0, 3600), "timeout_seconds": (60, 3600),

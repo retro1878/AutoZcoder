@@ -927,7 +927,8 @@ class GenWorker:
             _px = None
         _ptypes = env.get("ZAI_PROXY_TYPES", "").strip()
         self.proxy = _px or (
-            "pool" + (f" ({_ptypes})" if _ptypes else
+            ("zc-xray exits" if env.get("ZAI_POOL_SCOPE") == "local" else "pool")
+            + (f" ({_ptypes})" if _ptypes else
                       (" (socks)" if env.get("ZAI_SOCKS_ONLY") == "1" else ""))
             if env.get("ZAI_USE_POOL") == "1" else "direct IP")
         self.captcha = "manual" if env.get("ZAI_MANUAL") == "1" else "auto"
@@ -1141,6 +1142,13 @@ class GenWorker:
         }
 
 
+def _is_local_proxy(url: str) -> bool:
+    """A proxy on this machine (127.x / localhost), such as a zc-xray exit."""
+    m = re.search(r"://(?:[^@/]+@)?([^:/]+)", url)
+    host = (m.group(1) if m else "").lower()
+    return host == "localhost" or host.startswith("127.")
+
+
 class ProxyChecker:
     """Runs `proxy_pool.py <action>` and tracks the funnel in live state.
 
@@ -1150,7 +1158,7 @@ class ProxyChecker:
     """
 
     ACTIONS = ("fetch", "verify", "recheck", "all", "countries", "stats", "prune",
-               "clear-bad", "clear-used", "clear-dead")
+               "clear-bad", "clear-used", "clear-dead", "reputation")
 
     def __init__(self, gen_dir: Path, python_exe: str = "", data_dir: Path | None = None):
         self.gen_dir = gen_dir
@@ -1164,6 +1172,8 @@ class ProxyChecker:
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self.stats: dict = {}
+        # set by the dashboard from config `reputation` (AbuseIPDB key and limits)
+        self.extra_env: dict[str, str] = {}
         # background auto-verify (feature: pool never goes stale)
         self.auto_verify = False
         self.auto_interval_min = 45
@@ -1249,6 +1259,7 @@ class ProxyChecker:
                 env["PROXY_RETRY_FAILED"] = "1" if retry_failed else "0"
             if dead_cache_hours is not None:
                 env["PROXY_DEAD_HOURS"] = str(dead_cache_hours)
+            env.update(self.extra_env)
             self.proc = subprocess.Popen(
                 [self.python_exe, "-u", "proxy_pool.py", action],
                 cwd=str(self.gen_dir), env=external_process_env(env),
@@ -1291,6 +1302,8 @@ class ProxyChecker:
                 self.stats["labels"] = ev["labels"]
         elif t == "second_chance":
             self.stats["second_chance"] = ev.get("count", 0)
+        elif t == "reputation":
+            self.stats["reputation"] = {k: v for k, v in ev.items() if k != "t"}
         elif t == "summary":
             self.stats.update(total=ev.get("total", 0), alive=ev.get("alive", 0),
                               pool=ev.get("pool"), slow=ev.get("slow", 0),
@@ -3446,7 +3459,9 @@ class GeneratorManager:
 
     # Every selectable IP source, in the order the picker offers them.
     VPN_SOURCE_IDS = ("psiphon", "surfshark")
-    IP_SOURCE_IDS = ("pool", "direct", "pin", *VPN_SOURCE_IDS)
+    # "pool" = scraped proxies; "local" = local tunnels in the same pool
+    # (127.x, e.g. zc-xray exits), kept apart so each can be chosen on its own
+    IP_SOURCE_IDS = ("pool", "local", "direct", "pin", *VPN_SOURCE_IDS)
 
     @classmethod
     def normalize_proxy_types(cls, value: str, *, legacy_socks_only: bool | None = None) -> str:
@@ -3542,7 +3557,7 @@ class GeneratorManager:
             self.custom_ai_key = str(kw["custom_ai_key"] or "").strip()
         if "custom_ai_model" in kw:
             self.custom_ai_model = str(kw["custom_ai_model"] or "").strip()
-        if "ip_source" in kw and kw["ip_source"] in ("socks", "pool", "direct", "pin",
+        if "ip_source" in kw and kw["ip_source"] in ("socks", "pool", "local", "direct", "pin",
                                                      "psiphon", "surfshark"):
             # 'socks' was the old socks-only pool entry — now the pool with the
             # proxy_types filter applied; normalize so the UI shows one option
@@ -3661,9 +3676,10 @@ class GeneratorManager:
                     counts[cc] += 1
         return dict(counts.most_common(20))
 
-    def _pool_type_counts(self) -> dict[str, int]:
+    def _pool_type_counts(self, scope: str | None = None) -> dict[str, int]:
         """Distinct usable proxies per scheme in the live pool (bad/used
-        excluded, country-filtered). Scheme keys: http/https/socks4/socks5."""
+        excluded, country-filtered). Scheme keys: http/https/socks4/socks5.
+        scope: 'local' = 127.x tunnels only, 'external' = everything else."""
         bad = self._load_bad()
         used = self._load_used()
         excluded = bad | used
@@ -3693,6 +3709,8 @@ class GeneratorManager:
                 v = ln.strip()
                 if not v or v in excluded or "://" not in v:
                     continue
+                if scope and (_is_local_proxy(v) != (scope == "local")):
+                    continue
                 if target_country != "ALL":
                     m = re.search(r"://(?:[^@/]+@)?([^:/]+)", v)
                     if not m or cache.get(m.group(1), "") != target_country:
@@ -3703,9 +3721,9 @@ class GeneratorManager:
             pass
         return counts
 
-    def _types_counts(self) -> dict[str, int]:
+    def _types_counts(self, scope: str | None = None) -> dict[str, int]:
         """Usable pool size for each proxy_types keyword (for the dropdown)."""
-        c = self._pool_type_counts()
+        c = self._pool_type_counts(scope)
         return {
             "all": sum(c.values()),
             "socks": c.get("socks4", 0) + c.get("socks5", 0),
@@ -3719,7 +3737,7 @@ class GeneratorManager:
         return self._types_counts()["socks"]
 
     def options(self) -> dict:
-        tc = self._types_counts()
+        tc = self._types_counts("external")
         return {"captcha": self.captcha, "ip_source": self.ip_source,
                 "ip_sources": self.ip_source_list(), "ip_mode": self.ip_mode,
                 "ip_pick": self.ip_pick, "ip_exits": self.ip_exit_choices(),
@@ -3733,6 +3751,7 @@ class GeneratorManager:
                 "types_counts": tc,
                 "pool_available": tc.get(
                     self.normalize_proxy_types(self.proxy_types), tc["all"]),
+                "local_available": self._types_counts("local")["all"],
                 "country": getattr(self, "country", "ALL"),
                 "countries_available": self._country_counts(),
                 "pin_proxy": self.pin_proxy, "retries": self.retries,
@@ -4183,9 +4202,13 @@ class GeneratorManager:
         source = exit_pick["source"]
         if source == "pool":
             env["ZAI_USE_POOL"] = "1"
+            env["ZAI_POOL_SCOPE"] = "external"
             schemes = self._proxy_type_schemes()
             if schemes:
                 env["ZAI_PROXY_TYPES"] = ",".join(schemes)
+        elif source == "local":
+            env["ZAI_USE_POOL"] = "1"
+            env["ZAI_POOL_SCOPE"] = "local"
         elif source == "direct":
             env["ZAI_PROXY"] = "0"
         elif source == "pin":
@@ -4213,7 +4236,10 @@ class GeneratorManager:
         return ["pool" if self.ip_source in ("socks", "pool") else self.ip_source]
 
     def _pool_available(self) -> bool:
-        return bool(self._types_counts().get(self.normalize_proxy_types(self.proxy_types), 0))
+        return bool(self._types_counts("external").get(self.normalize_proxy_types(self.proxy_types), 0))
+
+    def _local_available(self) -> bool:
+        return bool(self._types_counts("local").get("all", 0))
 
     @staticmethod
     def _exit_key(exit_: dict) -> str:
@@ -4231,6 +4257,8 @@ class GeneratorManager:
             if self._pool_available() or self.ip_source_list() == ["pool"]:
                 return [{"source": "pool", "label": "Proxy pool"}]
             return []
+        if source == "local":
+            return [{"source": "local", "label": "zc-xray exits"}] if self._local_available() else []
         pool = getattr(self, source, None)
         if pool is None:
             return []
@@ -4286,6 +4314,8 @@ class GeneratorManager:
                 reasons.append(getattr(self, source).unavailable())
             elif source == "pool":
                 reasons.append("Proxy pool has no usable proxies.")
+            elif source == "local":
+                reasons.append("No zc-xray exit (127.0.0.1) is usable in the pool.")
             elif source == "pin":
                 reasons.append("Pinned proxy address is empty.")
         return "No selected IP source has a usable exit. " + " ".join(reasons)

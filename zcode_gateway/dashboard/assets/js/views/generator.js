@@ -209,7 +209,7 @@ export async function mount({ root, signal }) {
   function ipField(o) {
     const known = Array.isArray(o.ip_sources) && o.ip_sources.length
       ? o.ip_sources : [["socks", "pool"].includes(o.ip_source) ? "pool" : o.ip_source || "direct"];
-    ipSources = known.filter((s) => ["pool", "direct", "pin", "psiphon", "surfshark"].includes(s));
+    ipSources = known.filter((s) => ["pool", "local", "direct", "pin", "psiphon", "surfshark"].includes(s));
     if (!ipSources.length) ipSources = ["direct"];
     ipMode = o.ip_mode === "single" ? "single" : "spread";
     ipPick = o.ip_pick || "";
@@ -271,7 +271,8 @@ export async function mount({ root, signal }) {
     const field = el("div", { class: "field ip-field" }, [
       el("div", { class: "row ip-line" }, [
         el("span", { class: "field__label ip-label", text: "IP sources" }),
-        card("pool", "Proxy pool (" + (o.pool_available || 0) + ")", "Rotates proxies from the pool"),
+        card("pool", "Proxy pool (" + (o.pool_available || 0) + ")", "Rotates scraped proxies from the pool"),
+        card("local", "zc-xray exits (" + (o.local_available || 0) + ")", "Rotates the local zc-xray tunnels"),
         card("direct", "My network", "No proxy"),
         card("pin", "Pinned proxy", "One fixed proxy address"),
         card("psiphon", "Psiphon", "Connected Psiphon regions"),

@@ -6,7 +6,7 @@ import { platform } from "../core/caps.js";
 
 const PATH = "/admin/dash/generator/auto";
 const VPN_SOURCES = ["psiphon", "surfshark"];
-const SOURCES = ["pool", "direct", "pin", ...VPN_SOURCES];
+const SOURCES = ["pool", "local", "direct", "pin", ...VPN_SOURCES];
 const DEFAULTS = {
   mode: "goal", target: 20, attempt_limit: 100, concurrency: 1,
   cooldown_seconds: 60, ip_source: "direct", ip_sources: [], ip_mode: "spread", ip_pick: "",
@@ -16,7 +16,7 @@ const DEFAULTS = {
 const TERMINAL = new Set(["idle", "completed", "stopped", "failed"]);
 let nextID = 0;
 
-const SOURCE_LABELS = { pool: "Proxy pool", direct: "My network", pin: "Pinned proxy",
+const SOURCE_LABELS = { pool: "Proxy pool", local: "zc-xray exits", direct: "My network", pin: "Pinned proxy",
   psiphon: "Psiphon", surfshark: "Surfshark" };
 const CAPTCHA_LABELS = { auto: "CV + AI vote", ai: "AI judge", classic: "CV solver", mint: "Mint token" };
 function routeLabel(config) {
@@ -192,7 +192,8 @@ export function createAutoGenerate({ signal } = {}) {
   const ipBlock = el("div", { class: "field ip-field" }, [
     el("div", { class: "row ip-line" }, [
       el("span", { class: "field__label ip-label", text: "IP sources" }),
-      chip("pool", poolLabel, "Rotates verified proxies from the pool"),
+      chip("pool", poolLabel, "Rotates verified scraped proxies from the pool"),
+      chip("local", "zc-xray exits", "Rotates the local zc-xray tunnels (127.0.0.1) in the pool"),
       chip("direct", "My network", "No proxy; uses the system connection"),
       chip("pin", "Pinned proxy", "The fixed proxy from the generator settings"),
       chip("psiphon", "Psiphon", "Rotates connected Psiphon regions"),

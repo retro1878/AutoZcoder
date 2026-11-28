@@ -1392,6 +1392,7 @@ def _generator_for_state(state):
             utc_offset_hours=float(getattr(cc, "daily_utc_offset_hours", 8.0)),
             state_path=data_dir / "claim_schedule.json")
         mgr.claim_scheduler = scheduler
+        mgr.checker.extra_env = _reputation_env(state.cfg.reputation)
         existing_setup = getattr(state, "_env_setup", None)
         if existing_setup is not None:
             mgr.env_setup = existing_setup
@@ -1788,6 +1789,7 @@ def _auto_public(controller, manager=None) -> dict:
     if manager is not None:
         body.update(ip_exits=manager.ip_exit_choices(), pin_set=bool(manager.pin_proxy),
                     pool_available=int(manager._pool_available()),
+                    local_available=int(manager._local_available()),
                     workers=manager.auto_worker_public(status.get("id", "")))
     return body
 
@@ -2003,6 +2005,69 @@ async def generator_proxies_run(request: Request, body: dict = Body(default={}),
         probe_timeout=_num("probe_timeout"),
         probe_concurrency=_num("probe_concurrency", int),
     )
+
+
+def _reputation_env(rep) -> dict[str, str]:
+    """What proxy_pool.py needs for `reputation` (and for the check after `all`)."""
+    return {"ZAI_ABUSEIPDB_KEY": rep.abuseipdb_key or "",
+            "ZAI_ABUSE_MAX": str(rep.max_reports),
+            "ZAI_REPUTATION_AFTER": "1" if rep.after_scrape else "0"}
+
+
+def _reputation_view(rep) -> dict:
+    key = rep.abuseipdb_key or ""
+    return {"key_set": bool(key), "key_hint": key[-4:] if len(key) >= 8 else "",
+            "max_reports": rep.max_reports, "after_scrape": rep.after_scrape}
+
+
+@router.get("/admin/dash/reputation")
+async def reputation_get(request: Request, key: str = Depends(admin_key)) -> dict:
+    """The AbuseIPDB settings; the key itself never leaves the server."""
+    return _reputation_view(get_state(request).cfg.reputation)
+
+
+@router.put("/admin/dash/reputation")
+@_config_transaction
+async def reputation_put(request: Request, body: dict = Body(...),
+                         key: str = Depends(admin_key)) -> dict:
+    """Change the AbuseIPDB key and options. An absent or blank `abuseipdb_key`
+    keeps the saved one; `clear_key: true` removes it."""
+    from .config import ReputationConfig
+    state = get_state(request)
+    cfg_path = _config_path(state)
+    if cfg_path is None:
+        raise HTTPException(status_code=400, detail="no writable config.yaml found")
+    raw = _read_config_raw(cfg_path)
+    if not raw:
+        raise HTTPException(status_code=409, detail="config.yaml is missing or unparsable — "
+                                                    "fix or restore it before saving")
+    new = state.cfg.reputation.model_dump()
+    new_key = body.get("abuseipdb_key")
+    if new_key is not None and not isinstance(new_key, str):
+        raise HTTPException(status_code=400, detail="abuseipdb_key must be a string")
+    if body.get("clear_key") is True:
+        new["abuseipdb_key"] = ""
+    elif new_key and new_key.strip():
+        if not new_key.strip().isalnum() or len(new_key.strip()) > 200:
+            raise HTTPException(status_code=400, detail="that does not look like an AbuseIPDB key")
+        new["abuseipdb_key"] = new_key.strip()
+    if "max_reports" in body:
+        mr = body["max_reports"]
+        if isinstance(mr, bool) or not isinstance(mr, int) or not 0 <= mr <= 1000:
+            raise HTTPException(status_code=400, detail="max_reports must be a whole number 0-1000")
+        new["max_reports"] = mr
+    if "after_scrape" in body:
+        if not isinstance(body["after_scrape"], bool):
+            raise HTTPException(status_code=400, detail="after_scrape must be true or false")
+        new["after_scrape"] = body["after_scrape"]
+    rep = ReputationConfig(**new)
+    raw["reputation"] = rep.model_dump()
+    _atomic_write_yaml(cfg_path, raw)
+    state.cfg.reputation = rep
+    manager = getattr(state, "generator", None)
+    if manager is not None:
+        manager.checker.extra_env = _reputation_env(rep)
+    return _reputation_view(rep)
 
 
 @router.post("/admin/dash/generator/proxies/stop")

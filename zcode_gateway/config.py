@@ -423,6 +423,17 @@ class ClaimsConfig(BaseModel):
     campaign_gate: bool = True
 
 
+class ReputationConfig(BaseModel):
+    """AbuseIPDB check over the proxy pool (Proxy pool page).
+
+    The key is a secret: the dashboard only ever shows its last four characters."""
+    abuseipdb_key: str = ""
+    # a proxy whose exit has more reports than this is removed
+    max_reports: int = Field(default=2, ge=0)
+    # run the check at the end of every "Scrape + verify"
+    after_scrape: bool = True
+
+
 class Config(BaseModel):
     server: ServerConfig = Field(default_factory=ServerConfig)
     upstream: UpstreamConfig = Field(default_factory=UpstreamConfig)
@@ -434,6 +445,7 @@ class Config(BaseModel):
     claims: ClaimsConfig = Field(default_factory=ClaimsConfig)
     store: StoreConfig = Field(default_factory=StoreConfig)
     update: UpdateConfig = Field(default_factory=UpdateConfig)
+    reputation: ReputationConfig = Field(default_factory=ReputationConfig)
 
     # resolved absolute paths (filled by load())
     _root: Path | None = None

@@ -685,9 +685,10 @@ def probe_detailed(purl, timeout=10):
             if (final.scheme != expected.scheme or final.hostname != expected.hostname
                     or final.port not in (None, 443) or 300 <= r.status_code < 400):
                 return None, stage + '_redirect'
-            # LOCAL PATCH: the captcha host root now answers 404 on every route; any non-5xx
-            # reply still proves it is reachable through the proxy.
-            if (r.status_code != 200 if stage == 'page' else not 200 <= r.status_code < 500):
+            # LOCAL PATCH: the captcha host root now answers 404 on every route, so a 404
+            # still proves it is reachable through the proxy (403/429/5xx do not).
+            if (r.status_code != 200 if stage == 'page'
+                    else not (200 <= r.status_code < 300 or r.status_code == 404)):
                 return None, 'bad_status' if stage == 'page' else 'captcha_status'
             body = _probe_body(r, cap, deadline)
             if stage == 'page':
@@ -1278,7 +1279,22 @@ def _country_of(entry: dict, cache: dict) -> str:
     return cc.upper()
 
 
-def pick_verified(tries=30, timeout=8, socks=False, country=None, types=None):
+def is_local_proxy(purl) -> bool:
+    """A proxy on this machine (127.x / localhost): a local tunnel such as a zc-xray exit."""
+    host = (extract_ip(purl) or '').lower()
+    return host == 'localhost' or host.startswith('127.')
+
+
+def filter_scope(urls, scope):
+    """scope 'local' keeps local tunnels only, 'external' drops them, anything else keeps all."""
+    if scope == 'local':
+        return [u for u in urls if is_local_proxy(u)]
+    if scope == 'external':
+        return [u for u in urls if not is_local_proxy(u)]
+    return urls
+
+
+def pick_verified(tries=30, timeout=8, socks=False, country=None, types=None, scope=None):
     """Pick a FAST, live, UNUSED proxy and atomically claim it.
 
     Candidates come from the pooled + historically-good set, healthiest first;
@@ -1292,6 +1308,7 @@ def pick_verified(tries=30, timeout=8, socks=False, country=None, types=None):
         urls = socks_only(urls)
     if types:
         urls = filter_types(urls, types)
+    urls = filter_scope(urls, (scope or os.environ.get('ZAI_POOL_SCOPE', '')).strip().lower())
     target_country = (country or os.environ.get('ZAI_PROXY_COUNTRY', '')).strip().upper()
     if target_country and target_country != 'ALL':
         cache = load_country_cache()

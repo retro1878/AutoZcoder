@@ -49,3 +49,76 @@ def test_reputation_without_a_key_changes_nothing(tmp_path):
     res = proxy_pool.cmd_reputation(key="", lookup=lambda ip, key: 99)
     assert res == {"error": "no_key"}
     assert proxy_pool.load_good() == ["http://8.8.8.8:3128"]
+
+
+# ---- dashboard endpoints -------------------------------------------------
+
+import yaml  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+from zcode_gateway.api_dash import _reputation_env  # noqa: E402
+from zcode_gateway.app import create_app  # noqa: E402
+from zcode_gateway.config import load_config  # noqa: E402
+
+KEY = "a1b2c3d4" * 10
+
+
+def _app(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    conf = tmp_path / "prod.yml"
+    conf.write_text("server:\n  port: 9997\n", encoding="utf-8")
+    cfg = load_config(conf)
+    cfg.update.enabled = False
+    cfg.pool.balance_poll_seconds = 0
+    cfg.accounts.source = "pool_file"
+    cfg.accounts.pool_file = str(tmp_path / "empty.json")
+    (tmp_path / "empty.json").write_text('{"accounts": []}', encoding="utf-8")
+    cfg.store.sqlite_path = str(tmp_path / "g.db")
+    cfg.logging.capture_dir = str(tmp_path / "logs")
+    return cfg, conf, create_app(cfg)
+
+
+def test_key_is_saved_to_config_and_never_returned(tmp_path, monkeypatch):
+    cfg, conf, app = _app(tmp_path, monkeypatch)
+    h = {"Authorization": f"Bearer {cfg.server.admin_key}"}
+    with TestClient(app) as c:
+        assert c.get("/admin/dash/reputation", headers=h).json() == {
+            "key_set": False, "key_hint": "", "max_reports": 2, "after_scrape": True}
+        r = c.put("/admin/dash/reputation", headers=h,
+                  json={"abuseipdb_key": KEY, "max_reports": 3}).json()
+        assert r == {"key_set": True, "key_hint": KEY[-4:], "max_reports": 3, "after_scrape": True}
+        assert KEY not in c.get("/admin/dash/reputation", headers=h).text
+        assert KEY not in c.get("/admin/dash/settings", headers=h).text
+        # blank keeps the saved key; other options still change
+        c.put("/admin/dash/reputation", headers=h, json={"abuseipdb_key": "", "after_scrape": False})
+        assert cfg.reputation.abuseipdb_key == KEY and cfg.reputation.after_scrape is False
+        assert _reputation_env(cfg.reputation) == {
+            "ZAI_ABUSEIPDB_KEY": KEY, "ZAI_ABUSE_MAX": "3", "ZAI_REPUTATION_AFTER": "0"}
+        for bad in ({"max_reports": -1}, {"max_reports": "2"}, {"after_scrape": "yes"},
+                    {"abuseipdb_key": "not a key!"}):
+            assert c.put("/admin/dash/reputation", headers=h, json=bad).status_code == 400
+        assert c.put("/admin/dash/reputation", headers=h,
+                     json={"clear_key": True}).json()["key_set"] is False
+    saved = yaml.safe_load(conf.read_text(encoding="utf-8"))
+    assert saved["server"]["port"] == 9997          # the rest of config.yaml survives
+    assert saved["reputation"] == {"abuseipdb_key": "", "max_reports": 3, "after_scrape": False}
+
+
+def test_pool_scope_keeps_local_tunnels_and_scraped_proxies_apart():
+    urls = ["socks5://127.0.0.1:20001", "socks5://user:pw@localhost:20002",
+            "http://8.8.8.8:3128", "socks5://1.1.1.1:1080"]
+    assert proxy_pool.filter_scope(urls, "local") == urls[:2]
+    assert proxy_pool.filter_scope(urls, "external") == urls[2:]
+    assert proxy_pool.filter_scope(urls, "") == urls
+
+
+def test_reputation_settings_reach_the_proxy_checker(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    cfg, _, app = _app(tmp_path, monkeypatch)
+    h = {"Authorization": f"Bearer {cfg.server.admin_key}"}
+    checker = SimpleNamespace(extra_env={})
+    with TestClient(app) as c:
+        app.state.app_state.generator = SimpleNamespace(checker=checker)
+        c.put("/admin/dash/reputation", headers=h, json={"abuseipdb_key": KEY})
+    assert checker.extra_env == {"ZAI_ABUSEIPDB_KEY": KEY, "ZAI_ABUSE_MAX": "2",
+                                 "ZAI_REPUTATION_AFTER": "1"}

@@ -410,7 +410,8 @@ def pick_verified_proxy():
     Starter gate; HTTP datacenter ranges fail it).
     ZAI_PROXY_TYPES: comma-separated scheme filter (http,https,socks4,socks5)
     — overrides/refines ZAI_SOCKS_ONLY ('all' or empty = every type).
-    ZAI_PROXY_COUNTRY: filter by 2-letter country code (e.g. US)."""
+    ZAI_PROXY_COUNTRY: filter by 2-letter country code (e.g. US).
+    ZAI_POOL_SCOPE: 'local' = local tunnels only (zc-xray exits), 'external' = scraped only."""
     try:
         import proxy_pool
         types = [t.strip().lower() for t in
@@ -421,6 +422,7 @@ def pick_verified_proxy():
             socks=env_on('ZAI_SOCKS_ONLY') and not types,
             country=os.environ.get('ZAI_PROXY_COUNTRY'),
             types=types or None,
+            scope=os.environ.get('ZAI_POOL_SCOPE'),
         )
     except Exception as e:
         logger.warning(f"proxy pick failed: {e}")
