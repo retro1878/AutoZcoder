@@ -37,8 +37,9 @@ jobs:
           tag = os.environ["RELEASE_TAG"]
           if os.environ["RELEASE_REF_TYPE"] != "tag":
               raise SystemExit("Release dispatch must select a tag, not a branch")
-          if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
-              raise SystemExit("Expected a vMAJOR.MINOR.PATCH release tag")
+          # a fourth number is this fork's build on top of an upstream release
+          if not re.fullmatch(r"v\d+\.\d+\.\d+(\.\d+)?", tag):
+              raise SystemExit("Expected a vMAJOR.MINOR.PATCH[.BUILD] release tag")
           notes = Path("docs/releases") / f"{tag[1:]}.md"
           if not notes.is_file():
               raise SystemExit(f"Release notes file is required: {notes}")
@@ -48,7 +49,8 @@ jobs:
                       and any(isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets)]
           if versions != [tag[1:]]:
               raise SystemExit(f"Tag {tag} does not match app version {versions}")
-          expected = tuple(map(int, tag[1:].split("."))) + (0,)
+          parts = tuple(map(int, tag[1:].split(".")))
+          expected = parts + (0,) * (4 - len(parts))
           metadata = ast.parse(Path("scripts/packaging/exe_version.txt").read_text(encoding="utf-8"))
           fixed = {node.arg: ast.literal_eval(node.value) for node in ast.walk(metadata)
                    if isinstance(node, ast.keyword) and node.arg in ("filevers", "prodvers")}

@@ -6,9 +6,9 @@ name: ci
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, deploy]
   pull_request:
-    branches: [main, master]
+    branches: [main, master, deploy]
 
 permissions:
   contents: read
