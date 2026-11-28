@@ -35,6 +35,8 @@ def dashboard():
             "/admin/dash/auth/login/status": {"state": "waiting"},
             "/admin/dash/auth/login/cancel": {"ok": True},
             "/admin/dash/logs": {"records": []},
+            "/admin/dash/reputation": {"key_set": False, "key_hint": "",
+                                       "max_reports": 2, "after_scrape": True},
         }
 
         def handle(route):
