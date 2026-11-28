@@ -170,7 +170,7 @@ jobs:
           if (-not (Test-Path .\tools\captcha-mint\captcha-mint.exe -PathType Leaf)) {
             throw "captcha-mint.exe was not built"
           }
-          $expected = $env:RELEASE_TAG.Substring(1) + ".0"
+          $expected = (($env:RELEASE_TAG.Substring(1).Split(".") + @("0", "0", "0"))[0..3]) -join "."
           $version = (Get-Item .\.local\dist\ZcodeGateway.exe).VersionInfo
           if ($version.FileVersion -ne $expected -or $version.ProductVersion -ne $expected) {
             throw "Built executable version does not match $expected"
