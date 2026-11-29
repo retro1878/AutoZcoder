@@ -361,7 +361,10 @@ class UpstreamClient:
             UpstreamClient._pace_lock = asyncio.Lock()
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(cfg.timeout_read, connect=cfg.timeout_connect),
-            limits=httpx.Limits(max_connections=200, max_keepalive_connections=50),
+            # keep idle upstream sockets past the usual pause between turns: the
+            # 5 s default made most requests pay a fresh TCP + TLS handshake
+            limits=httpx.Limits(max_connections=200, max_keepalive_connections=50,
+                                keepalive_expiry=60.0),
             headers={},          # never inject a default User-Agent
             follow_redirects=False,
             http2=False,
@@ -455,10 +458,11 @@ class UpstreamClient:
                     break
 
             try:
+                send_client = self._client
                 if relay_url and relay_entry.get("type") == "vpn":
                     # The exit is a tunnel, not a forwarder: post straight to
                     # the real upstream through it.
-                    client = await self._relay_client(relay_url)
+                    client = send_client = await self._relay_client(relay_url)
                     req = client.build_request(
                         "POST", self.cfg.chat_url, headers=headers, json=wire_body,
                     )
@@ -483,7 +487,9 @@ class UpstreamClient:
                     req = self._client.build_request(
                         "POST", self.cfg.chat_url, headers=headers, json=wire_body,
                     )
-                resp = await self._client.send(req, stream=stream)
+                # the client that built the request sends it: a VPN request sent
+                # by self._client would leave without its tunnel
+                resp = await send_client.send(req, stream=stream)
             except (httpx.HTTPError, OSError) as exc:
                 # relay (or direct) transport failure: mark + rotate. OSError
                 # covers a dead socks port from a dropped VPN exit.

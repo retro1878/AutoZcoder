@@ -291,3 +291,30 @@ async def test_vpn_relay_gets_its_own_socks_client():
     assert first is again and first is not client._client
     await client.aclose()
     assert client._relay_clients == {}
+
+
+@pytest.mark.asyncio
+async def test_vpn_relay_request_is_sent_through_the_tunnel(tmp_path: Path):
+    import httpx
+    mgr = MagicMock()
+    mgr.get_relay_count.return_value = 1
+    mgr.pick_relay_for_model.return_value = {
+        "url": "socks5://127.0.0.1:47190", "type": "vpn", "secret": ""}
+    client = UpstreamClient(UpstreamConfig(), relay_manager=mgr)
+    seen = []
+
+    def tunnel(request):
+        seen.append(str(request.url))
+        return httpx.Response(200, json={"ok": True})
+
+    def direct(request):
+        raise AssertionError("a VPN relay request left without its tunnel")
+
+    async def relay_client(url):
+        return httpx.AsyncClient(transport=httpx.MockTransport(tunnel))
+
+    client._relay_client = relay_client
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(direct))
+    await client.send({}, {"model": "GLM-5.4", "messages": []}, stream=False)
+    assert seen == [UpstreamConfig().chat_url]
+    await client._client.aclose()
