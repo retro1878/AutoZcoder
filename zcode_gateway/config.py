@@ -368,6 +368,9 @@ class GeneratorConfig(BaseModel):
     # zc-xray's manifest of local SOCKS exits (IP source "zc-xray exits");
     # '' = not used, and the dashboard hides the source.
     local_exits_manifest: str = ""
+    # systemd unit the zc-xray page's "Refresh now" starts (through a path unit
+    # watching generator-data/zc-xray-refresh.request); '' = no button
+    local_exits_refresh_unit: str = ""
     # '' = auto-detect (searched near the exe, cwd, home and common clone
     # locations). Never ship one machine's absolute path as the default.
     zcodeauto_dir: str = ""

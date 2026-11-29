@@ -1397,7 +1397,8 @@ def _generator_for_state(state):
         mgr.claim_scheduler = scheduler
         mgr.checker.extra_env = _reputation_env(state.cfg.reputation)
         from .local_exits import LocalExitPool
-        mgr.local_exits = LocalExitPool(getattr(gc, "local_exits_manifest", "") or None, data_dir)
+        mgr.local_exits = LocalExitPool(getattr(gc, "local_exits_manifest", "") or None, data_dir,
+                                        refresh_unit=getattr(gc, "local_exits_refresh_unit", ""))
         existing_setup = getattr(state, "_env_setup", None)
         if existing_setup is not None:
             mgr.env_setup = existing_setup
@@ -2030,6 +2031,15 @@ def _reputation_view(rep) -> dict:
 async def local_exits_status(request: Request, key: str = Depends(admin_key)) -> dict:
     """zc-xray exits as the gateway sees them: ready / used / down per exit."""
     return await asyncio.to_thread(_generator(request).local_exits.status)
+
+
+@router.post("/admin/dash/local-exits/refresh")
+async def local_exits_refresh(request: Request, key: str = Depends(admin_key)) -> dict:
+    """Ask zc-xray-refresh to run now (it replaces the exits and retires spent ones)."""
+    result = await asyncio.to_thread(_generator(request).local_exits.request_refresh)
+    if "error" in result:
+        raise HTTPException(status_code=409, detail=result["error"])
+    return result
 
 
 @router.get("/admin/dash/reputation")

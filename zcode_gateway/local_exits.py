@@ -16,6 +16,8 @@ import logging
 import os
 import random
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -25,6 +27,9 @@ from typing import Callable
 log = logging.getLogger(__name__)
 
 LEDGER = "zc_xray_used.json"
+# Touching this file asks for a refresh: a root systemd path unit watches it and
+# starts the refresh service, so the gateway never needs root itself.
+REFRESH_REQUEST = "zc-xray-refresh.request"
 CHECK_URL = "https://zcode.z.ai/auth"
 DOWN_SECONDS = 600          # an exit that failed its check sits out this long
 
@@ -51,9 +56,11 @@ def _listening(port: int, timeout: float = 0.3) -> bool:
 
 class LocalExitPool:
     def __init__(self, manifest: str | os.PathLike | None, data_dir: Path,
-                 check: Callable[[int], bool] = _check_exit) -> None:
+                 check: Callable[[int], bool] = _check_exit, refresh_unit: str = "") -> None:
         self.manifest = Path(manifest) if manifest else None
         self.ledger = Path(data_dir) / LEDGER
+        self.request_file = Path(data_dir) / REFRESH_REQUEST
+        self.refresh_unit = refresh_unit
         self._check = check
         self._lock = threading.Lock()
         self._down: dict[str, float] = {}
@@ -120,6 +127,48 @@ class LocalExitPool:
             self._down[exit_["exit_ip"]] = time.time() + DOWN_SECONDS
         return None
 
+    # ---- manual refresh -----------------------------------------------------
+    def refresh_state(self) -> dict | None:
+        """The refresh service as systemd reports it (readable without root);
+        None when no unit is configured or this is not a systemd host."""
+        if not self.refresh_unit or not sys.platform.startswith("linux"):
+            return None
+        try:
+            out = subprocess.run(
+                ["systemctl", "show", self.refresh_unit, "--timestamp=unix",
+                 "-p", "ActiveState,Result,ExecMainStartTimestamp,ExecMainExitTimestamp"],
+                capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        kv = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+        def ts(key):
+            v = kv.get(key, "").lstrip("@").strip()
+            return float(v) if v.isdigit() else None
+
+        return {"running": kv.get("ActiveState") in ("activating", "active", "reloading"),
+                "result": kv.get("Result", ""), "started_at": ts("ExecMainStartTimestamp"),
+                "finished_at": ts("ExecMainExitTimestamp")}
+
+    def request_refresh(self) -> dict:
+        state = self.refresh_state()
+        if state is None:
+            return {"error": "Manual refresh is not set up on this host "
+                             "(generator.local_exits_refresh_unit)."}
+        if state["running"]:
+            return {"error": "A refresh is already running."}
+        self.request_file.write_text(f"{time.time()}\n", encoding="utf-8")
+        return {"requested": True}
+
+    def refresh_log(self, lines: int = 60) -> list[str]:
+        if not self.manifest:
+            return []
+        try:
+            text = (self.manifest.parent / "refresh.log").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return []
+        return [l for l in text.splitlines() if "dropping a vless config" not in l][-lines:]
+
     # ---- reporting ----------------------------------------------------------
     def unavailable(self) -> str:
         if not self.manifest:
@@ -147,6 +196,8 @@ class LocalExitPool:
             rows.append({**e, "state": state, "used_at": used.get(ip)})
         return {
             "configured": True,
+            "refresh": self.refresh_state(),
+            "log": self.refresh_log(),
             "manifest": str(self.manifest),
             "refreshed_at": self.manifest.stat().st_mtime,
             "ready": sum(r["state"] == "ready" for r in rows),

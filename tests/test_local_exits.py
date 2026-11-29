@@ -76,3 +76,38 @@ def test_signup_on_local_source_gets_a_checked_exit_never_the_pool(tmp_path):
     assert env["_GW_WORKER_ROUTE_LABEL"] == "zc-xray · 1.1.1.1"
     with pytest.raises(VpnUnavailable, match="already served a signup"):
         mgr._worker_env("w2")
+
+
+def test_manual_refresh_writes_the_trigger_and_refuses_while_running(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    import zcode_gateway.local_exits as le
+    pool = LocalExitPool(_manifest(tmp_path, ROWS), tmp_path, refresh_unit="zc-xray-refresh.service")
+    monkeypatch.setattr(sys, "platform", "linux")
+    state = {"ActiveState": "inactive"}
+
+    def show(cmd, **kw):
+        assert cmd[:3] == ["systemctl", "show", "zc-xray-refresh.service"]
+        body = (f"ActiveState={state['ActiveState']}\nResult=success\n"
+                "ExecMainStartTimestamp=@1795900000\nExecMainExitTimestamp=@1795900300\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout=body, stderr="")
+
+    monkeypatch.setattr(le.subprocess, "run", show)
+    assert pool.refresh_state() == {"running": False, "result": "success",
+                                    "started_at": 1795900000.0, "finished_at": 1795900300.0}
+    assert pool.request_refresh() == {"requested": True}
+    assert (tmp_path / "zc-xray-refresh.request").is_file()
+    state["ActiveState"] = "activating"
+    assert "already running" in pool.request_refresh()["error"]
+
+
+def test_refresh_is_unavailable_without_a_unit(tmp_path):
+    pool = LocalExitPool(_manifest(tmp_path, ROWS), tmp_path)
+    assert pool.refresh_state() is None and "not set up" in pool.request_refresh()["error"]
+
+
+def test_refresh_log_is_read_from_beside_the_manifest(tmp_path):
+    (tmp_path / "refresh.log").write_text(
+        "2432 links\ndropping a vless config xray rejects: x\nkeeping 29\n", encoding="utf-8")
+    pool = LocalExitPool(_manifest(tmp_path, ROWS), tmp_path)
+    assert pool.refresh_log() == ["2432 links", "keeping 29"]
