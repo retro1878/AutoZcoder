@@ -1387,6 +1387,8 @@ class ProxyChecker:
             if m:
                 self.stats["failure_line"] = m.group(1)
         self.proc.wait()
+        # a stopped or crashed check never sends its final event: drop the live counter
+        self.stats.pop("reputation_progress", None)
         self.state = "exited" if self.proc.returncode == 0 else "failed"
         if self.state == "exited" and self.action in ("verify", "recheck", "all"):
             self.last_verified_at = time.time()

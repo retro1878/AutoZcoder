@@ -348,9 +348,9 @@ class StoreConfig(BaseModel):
 
 
 class UpdateConfig(BaseModel):
-    # on by default: users get the update badge automatically. Set false only
-    # to run fully offline.
-    enabled: bool = True
+    # off in this fork: its release feed is a private repo the unauthenticated
+    # check cannot read, so polling it would only fail quietly every few hours
+    enabled: bool = False
     # this fork's own builds: the upstream feed would offer to replace them
     repo: str = "retro1878/autozcoder-ops"     # GitHub releases feed
     interval_hours: float = 6.0
