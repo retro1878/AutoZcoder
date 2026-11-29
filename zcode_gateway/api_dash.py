@@ -1788,8 +1788,9 @@ def _auto_public(controller, manager=None) -> dict:
     }}
     if manager is not None:
         body.update(ip_exits=manager.ip_exit_choices(), pin_set=bool(manager.pin_proxy),
-                    pool_available=int(manager._pool_available()),
-                    local_available=int(manager._local_available()),
+                    pool_available=manager._types_counts("external").get(
+                        manager.normalize_proxy_types(manager.proxy_types), 0),
+                    local_available=manager._types_counts("local")["all"],
                     workers=manager.auto_worker_public(status.get("id", "")))
     return body
 

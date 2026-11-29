@@ -141,7 +141,7 @@ async def lifespan(app: FastAPI):
     if update_repo in getattr(cfg.update, "legacy_repos", ()):
         # config written before the repo rename: follow the current feed so
         # existing installs receive updates without a manual config edit
-        update_repo = "B3hnamR/AutoZcoder"
+        update_repo = type(cfg.update)().repo
     updater = UpdateChecker(update_repo, __version__,
                             enabled=cfg.update.enabled,
                             interval_hours=cfg.update.interval_hours)

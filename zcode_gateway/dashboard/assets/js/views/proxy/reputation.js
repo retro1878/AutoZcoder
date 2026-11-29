@@ -38,19 +38,23 @@ export function createReputationCard(runCheck) {
     } catch (e) { msg.textContent = e.message; }
   }
 
-  const saveButton = button({ label: "Save", variant: "primary", onClick: () => save({
-    abuseipdb_key: keyInput.value.trim(),
-    max_reports: parseInt(maxInput.value, 10),
-    after_scrape: afterScrape.checked,
-  }) });
+  const saveButton = button({ label: "Save", variant: "primary", onClick: () => {
+    const max = Number(maxInput.value);
+    if (maxInput.value.trim() === "" || !Number.isInteger(max) || max < 0 || max > 1000) {
+      msg.textContent = "Max reports must be a whole number from 0 to 1000.";
+      return;
+    }
+    save({ abuseipdb_key: keyInput.value.trim(), max_reports: max, after_scrape: afterScrape.checked });
+  } });
   const clearButton = button({ label: "Remove key", variant: "quiet", onClick: () => {
     if (confirm("Remove the saved AbuseIPDB key?")) save({ clear_key: true });
   } });
 
   const node = card({
     title: "Reputation (AbuseIPDB)",
-    desc: "Scores each usable proxy's exit address and removes those reported more than the limit, "
-      + "or that could not be scored. Scores are cached for 7 days; the free plan allows 1,000 lookups a day. "
+    desc: "Scores each usable proxy's exit address and removes those reported more than the limit. "
+      + "Proxies that could not be scored (quota, errors) stay and are scored next time. "
+      + "Scores are cached for 7 days; the free plan allows 1,000 lookups a day. "
       + "Local exits (127.0.0.1) are left alone.",
     body: el("div", { class: "stack" }, [
       el("div", { class: "row" }, [keyInput, keyState]),
@@ -73,9 +77,13 @@ export function createReputationCard(runCheck) {
     load,
     paint(stats) {
       const r = stats && stats.reputation;
-      result.textContent = !r ? ""
+      const p = stats && stats.reputation_progress;
+      result.textContent = p && !r ? "Checking " + num(p.done) + " / " + num(p.total)
+          + " (" + num(p.removed) + " to remove)…"
+        : !r ? ""
         : r.error === "no_key" ? "Last check: no key saved."
-        : "Last check: removed " + num(r.removed) + " (" + num(r.unscored) + " unscored), "
+        : r.error === "auth" ? "Last check: AbuseIPDB refused the key; nothing was removed."
+        : "Last check: removed " + num(r.removed) + ", " + num(r.unscored) + " not scored yet (kept), "
           + num(r.kept) + " usable left, " + num(r.lookups) + " lookups.";
     },
   };

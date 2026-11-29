@@ -1143,10 +1143,13 @@ class GenWorker:
 
 
 def _is_local_proxy(url: str) -> bool:
-    """A proxy on this machine (127.x / localhost), such as a zc-xray exit."""
-    m = re.search(r"://(?:[^@/]+@)?([^:/]+)", url)
-    host = (m.group(1) if m else "").lower()
-    return host == "localhost" or host.startswith("127.")
+    """A proxy on this machine (127.x, ::1, localhost), such as a zc-xray exit."""
+    from urllib.parse import urlsplit
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in ("localhost", "::1") or host.startswith("127.")
 
 
 class ProxyChecker:
@@ -1236,6 +1239,10 @@ class ProxyChecker:
                         "second_chance", "prefilter", "prefilter_phase",
                         "countries_resolved", "countries_missing", "elapsed", "network_warning"):
                 self.stats.pop(key, None)
+            if action in ("reputation", "all"):
+                # a result from an earlier run must not read as this run's
+                self.stats.pop("reputation", None)
+                self.stats.pop("reputation_progress", None)
             self.refresh_stats()
             env = os.environ.copy()
             env.update({"PYTHONUNBUFFERED": "1",
@@ -1304,6 +1311,10 @@ class ProxyChecker:
             self.stats["second_chance"] = ev.get("count", 0)
         elif t == "reputation":
             self.stats["reputation"] = {k: v for k, v in ev.items() if k != "t"}
+            self.stats.pop("reputation_progress", None)
+        elif t == "reputation_progress":
+            # its own counters: Scrape + verify's probed/total/alive stay as verify left them
+            self.stats["reputation_progress"] = {k: v for k, v in ev.items() if k != "t"}
         elif t == "summary":
             self.stats.update(total=ev.get("total", 0), alive=ev.get("alive", 0),
                               pool=ev.get("pool"), slow=ev.get("slow", 0),
@@ -3687,6 +3698,8 @@ class GeneratorManager:
         cache_file = self.data_dir / "ip_country.json"
         cache = {}
         target_country = str(getattr(self, "country", "ALL") or "ALL").upper()
+        if scope == "local":
+            target_country = "ALL"      # a local tunnel's host says nothing about its exit
         if target_country != "ALL" and cache_file.exists():
             try:
                 raw = json.loads(cache_file.read_text(encoding="utf-8", errors="ignore"))
@@ -4004,7 +4017,7 @@ class GeneratorManager:
         legacy = config.get("ip_source", "direct")
         legacy = "pool" if legacy in ("proxy", "pool", "socks") else legacy
         sources = list(config.get("ip_sources") or [legacy])
-        if sources == ["pool"] and not self._pool_has_candidates():
+        if sources == ["pool"] and not self._pool_available():
             raise ValueError("No proxy candidates available; verify the pool or choose another IP source")
         snapshot.ip_sources = sources
         snapshot.ip_mode = config.get("ip_mode", "spread")
@@ -4209,6 +4222,7 @@ class GeneratorManager:
         elif source == "local":
             env["ZAI_USE_POOL"] = "1"
             env["ZAI_POOL_SCOPE"] = "local"
+            env["ZAI_PROXY_COUNTRY"] = "ALL"     # the country filter is for scraped proxies
         elif source == "direct":
             env["ZAI_PROXY"] = "0"
         elif source == "pin":

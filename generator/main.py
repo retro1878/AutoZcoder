@@ -1485,11 +1485,14 @@ class CatchAllMail:
     def _human_local(cls):
         if random.random() < .5:
             f, l, n = random.choice(cls._FIRST), random.choice(cls._LAST), cls._num()
-            return random.choice((f"{f}.{l}", f"{f}.{l}{n}", f"{f}{l}{n}", f"{f}_{l}", f"{f}_{l}{n}",
-                                  f"{f[0]}.{l}{n}", f"{f}.{l[0]}{n}", f"{l}.{f}", f"{f}{n}.{l}"))
+            # every pattern carries a number: without one, a few thousand names would
+            # start repeating within a couple of hundred signups on one domain
+            return random.choice((f"{f}.{l}{n}", f"{f}{l}{n}", f"{f}_{l}{n}", f"{f}.{l}.{n}",
+                                  f"{f[0]}.{l}{n}", f"{f}.{l[0]}{n}", f"{l}.{f}{n}", f"{f}{n}.{l}"))
         a, w, n = random.choice(cls._ADJ), random.choice(cls._NOUN), cls._num()
-        return random.choice((f"{a}{w}", f"{a}{w}{n}", f"{a}.{w}", f"{a}_{w}{n}", f"{w}.{a}{n}",
-                              f"the{a}{w}", f"{a}{w}.{random.choice(cls._FIRST)}", f"{random.choice(cls._FIRST)}.{a}{w}"))
+        f = random.choice(cls._FIRST)
+        return random.choice((f"{a}{w}{n}", f"{a}.{w}{n}", f"{a}_{w}{n}", f"{w}.{a}{n}",
+                              f"the{a}{w}{n}", f"{a}{w}.{f}{n}", f"{f}.{a}{w}{n}"))
 
 
     def __init__(self, domain=None, logger_instance=None):
@@ -1532,8 +1535,9 @@ class CatchAllMail:
         # z.ai stopped granting the Start Plan to them. All off -> '' and the signup is refused.
         try:
             off = {l.strip().lower() for l in (Path(CONFIG.get('data_dir') or '.') / 'mail_domains_off.txt')
-                   .read_text().splitlines() if l.strip() and not l.startswith('#')}
-        except OSError:
+                   .read_text(encoding='utf-8-sig').splitlines()
+                   if l.strip() and not l.strip().startswith('#')}
+        except (OSError, UnicodeError):
             off = set()
         domains = [d for d in domains if d and d.lower() not in off]
         return random.choice(domains) if domains else ''

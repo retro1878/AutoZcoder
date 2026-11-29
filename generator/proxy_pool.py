@@ -1280,9 +1280,12 @@ def _country_of(entry: dict, cache: dict) -> str:
 
 
 def is_local_proxy(purl) -> bool:
-    """A proxy on this machine (127.x / localhost): a local tunnel such as a zc-xray exit."""
-    host = (extract_ip(purl) or '').lower()
-    return host == 'localhost' or host.startswith('127.')
+    """A proxy on this machine (127.x, ::1, localhost): a local tunnel such as a zc-xray exit."""
+    try:
+        host = (urlsplit(purl or '').hostname or '').lower()
+    except ValueError:
+        return False
+    return host in ('localhost', '::1') or host.startswith('127.')
 
 
 def filter_scope(urls, scope):
@@ -1308,8 +1311,11 @@ def pick_verified(tries=30, timeout=8, socks=False, country=None, types=None, sc
         urls = socks_only(urls)
     if types:
         urls = filter_types(urls, types)
-    urls = filter_scope(urls, (scope or os.environ.get('ZAI_POOL_SCOPE', '')).strip().lower())
+    scope = (scope or os.environ.get('ZAI_POOL_SCOPE', '')).strip().lower()
+    urls = filter_scope(urls, scope)
     target_country = (country or os.environ.get('ZAI_PROXY_COUNTRY', '')).strip().upper()
+    if scope == 'local':
+        target_country = ''         # a local tunnel's host says nothing about its exit
     if target_country and target_country != 'ALL':
         cache = load_country_cache()
         keep = []
@@ -1773,10 +1779,13 @@ def _exit_ip(purl):
 
 
 def _abuse_lookup(ip, key, timeout=15):
-    """AbuseIPDB report count for one IP: int, or the string 'quota' / 'error'."""
+    """AbuseIPDB report count for one IP: int, or 'auth' (key refused), 'quota'
+    (daily limit) or 'error' (anything transient)."""
     try:
         r = requests.get(ABUSE_API, params={'ipAddress': ip, 'maxAgeInDays': 90},
                          headers={'Key': key, 'Accept': 'application/json'}, timeout=timeout)
+        if r.status_code in (401, 403):
+            return 'auth'
         if r.status_code == 429:
             return 'quota'
         r.raise_for_status()
@@ -1787,10 +1796,12 @@ def _abuse_lookup(ip, key, timeout=15):
 
 def cmd_reputation(key=None, max_reports=None, budget=None, lookup=_abuse_lookup):
     """Score every usable, non-loopback proxy's exit IP on AbuseIPDB and blacklist
-    those with more than `max_reports` reports (or that could not be scored).
+    those with more than `max_reports` reports.
 
-    Scores are cached for ABUSE_TTL_DAYS in abuse_scores.json, so a re-run after
-    a scrape only spends lookups on new addresses."""
+    Only a real score removes a proxy: one that could not be scored (daily quota,
+    lookup budget, network error) stays usable and is scored on a later run, and
+    a refused key stops the run without touching the pool. Scores are cached for
+    ABUSE_TTL_DAYS in abuse_scores.json, saved every 25 lookups and on exit."""
     key = (key if key is not None else os.environ.get('ZAI_ABUSEIPDB_KEY', '')).strip()
     max_reports = _env_int('ZAI_ABUSE_MAX', 2) if max_reports is None else int(max_reports)
     budget = _env_int('ZAI_ABUSE_BUDGET', 900) if budget is None else int(budget)
@@ -1811,40 +1822,52 @@ def cmd_reputation(key=None, max_reports=None, budget=None, lookup=_abuse_lookup
     print(f'reputation: {len(usable)} usable, {len(checked)} to score '
           f'({len(usable) - len(checked)} local or unresolvable left alone), '
           f'max {max_reports} reports', flush=True)
-    emit(t='start', total=len(checked))
-    lookups, quota_hit, rejects = 0, False, []
-    for n, url in enumerate(checked, 1):
-        ip = exits[url]
-        hit = cache.get(ip)
-        if not (hit and now - hit.get('at', 0) < ABUSE_TTL_DAYS * 86400):
-            hit = None
-            if not quota_hit and lookups < budget:
-                res = lookup(ip, key)
-                lookups += 1
-                if res == 'quota':
-                    quota_hit = True
-                    print('reputation: AbuseIPDB daily quota reached; the rest stay unscored', flush=True)
-                elif res != 'error':
-                    hit = cache[ip] = {'reports': res, 'at': now}
-        if hit is None:
-            rejects.append((url, 'abuse:unscored'))
-        elif hit['reports'] > max_reports:
-            rejects.append((url, f"abuse:{hit['reports']} reports"))
-        if n % 25 == 0:
-            emit(t='reasons', probed=n, total=len(checked), alive=n - len(rejects))
-    _atomic_write(_abuse_cache_path(), json.dumps(cache))
+    lookups, stop, rejects, unscored, failed = 0, '', [], 0, set()
+    try:
+        for n, url in enumerate(checked, 1):
+            ip = exits[url]
+            hit = cache.get(ip)
+            if not (hit and now - hit.get('at', 0) < ABUSE_TTL_DAYS * 86400):
+                hit = None
+                # an address that already failed this run is not asked again (several
+                # proxies can share one exit address)
+                if not stop and lookups < budget and ip not in failed:
+                    res = lookup(ip, key)
+                    lookups += 1
+                    if res == 'auth':
+                        print('reputation: AbuseIPDB refused the key (HTTP 401/403); '
+                              'nothing removed — check the key on the Proxy pool page', flush=True)
+                        emit(t='reputation', error='auth', lookups=lookups)
+                        return {'error': 'auth', 'lookups': lookups}
+                    if res == 'quota':
+                        stop = 'quota'
+                        print('reputation: AbuseIPDB daily quota reached; the rest stay '
+                              'unscored and usable until a later run', flush=True)
+                    elif res == 'error':
+                        failed.add(ip)
+                    else:
+                        hit = cache[ip] = {'reports': res, 'at': now}
+                    if lookups % 25 == 0:
+                        _atomic_write(_abuse_cache_path(), json.dumps(cache))
+            if hit is None:
+                unscored += 1
+            elif hit['reports'] > max_reports:
+                rejects.append((url, f"abuse:{hit['reports']} reports"))
+            if n % 25 == 0 or n == len(checked):
+                emit(t='reputation_progress', done=n, total=len(checked), removed=len(rejects))
+    finally:
+        _atomic_write(_abuse_cache_path(), json.dumps(cache))
     if rejects:
         with _lock():
             with open(BAD_FILE, 'a', encoding='utf-8') as f:
                 for url, why in rejects:
                     f.write(f'{url}\t{int(now)}\t{why}\n')
             _write_exports(_load_pool_map())
-    unscored = sum(1 for _, why in rejects if why == 'abuse:unscored')
     summary = {'scored': len(checked) - unscored, 'lookups': lookups,
                'removed': len(rejects), 'unscored': unscored,
                'kept': len(usable) - len(rejects)}
-    print(f"reputation: {lookups} lookups, removed {len(rejects)} "
-          f"({unscored} unscored), {summary['kept']} usable left", flush=True)
+    print(f"reputation: {lookups} lookups, removed {len(rejects)}, "
+          f"{unscored} unscored (kept), {summary['kept']} usable left", flush=True)
     emit(t='reputation', **summary)
     return summary
 

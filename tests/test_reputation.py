@@ -19,7 +19,12 @@ def _seed(tmp_path, urls):
     (tmp_path / "pool.json").write_text(json.dumps(pool), encoding="utf-8")
 
 
-def test_reputation_removes_reported_and_unscored_and_leaves_local_exits(tmp_path):
+def _bad_lines(tmp_path):
+    f = tmp_path / "proxies_bad.txt"
+    return f.read_text(encoding="utf-8").splitlines() if f.exists() else []
+
+
+def test_reputation_removes_reported_keeps_unscored_and_leaves_local_exits(tmp_path):
     clean, dirty, quota = ("http://8.8.8.8:3128", "socks5://1.1.1.1:1080",
                            "socks5://9.9.9.9:1080")
     local = "socks5://127.0.0.1:20001"
@@ -32,16 +37,45 @@ def test_reputation_removes_reported_and_unscored_and_leaves_local_exits(tmp_pat
         return answers[ip]
 
     res = proxy_pool.cmd_reputation(key="k", max_reports=2, budget=100, lookup=lookup)
-    assert res == {"scored": 2, "lookups": 3, "removed": 2, "unscored": 1, "kept": 2}
+    assert res == {"scored": 2, "lookups": 3, "removed": 1, "unscored": 1, "kept": 3}
     assert "127.0.0.1" not in asked
-    usable = set(proxy_pool.load_good())
-    assert usable == {clean, local}
+    # only a real score blacklists: the quota-hit proxy stays usable
+    assert [l.split("\t")[0] for l in _bad_lines(tmp_path)] == [dirty]
+    assert set(proxy_pool.load_good()) == {clean, quota, local}
 
-    # cached scores are reused: a second run spends a lookup only on the unscored one
+    # cached scores are reused: a second run looks up only the unscored one
     asked.clear()
     answers["9.9.9.9"] = 0
-    proxy_pool.cmd_reputation(key="k", max_reports=2, budget=100, lookup=lookup)
-    assert asked == []          # the clean one is cached; the others are blacklisted now
+    res = proxy_pool.cmd_reputation(key="k", max_reports=2, budget=100, lookup=lookup)
+    assert asked == ["9.9.9.9"] and res["unscored"] == 0 and res["removed"] == 0
+
+
+def test_a_refused_key_stops_the_run_and_removes_nothing(tmp_path):
+    _seed(tmp_path, ["http://8.8.8.8:3128", "socks5://1.1.1.1:1080"])
+    asked = []
+
+    def lookup(ip, key):
+        asked.append(ip)
+        return "auth"
+
+    assert proxy_pool.cmd_reputation(key="k", lookup=lookup) == {"error": "auth", "lookups": 1}
+    assert len(asked) == 1 and _bad_lines(tmp_path) == []
+
+
+def test_scores_spent_before_a_crash_are_kept(tmp_path):
+    _seed(tmp_path, ["http://8.8.8.8:3128", "socks5://1.1.1.1:1080"])
+
+    def lookup(ip, key):
+        if ip == "1.1.1.1":
+            raise KeyboardInterrupt
+        return 0
+
+    try:
+        proxy_pool.cmd_reputation(key="k", lookup=lookup)
+    except KeyboardInterrupt:
+        pass
+    cache = json.loads((tmp_path / "abuse_scores.json").read_text(encoding="utf-8"))
+    assert cache["8.8.8.8"]["reports"] == 0
 
 
 def test_reputation_without_a_key_changes_nothing(tmp_path):
@@ -122,3 +156,67 @@ def test_reputation_settings_reach_the_proxy_checker(tmp_path, monkeypatch):
         c.put("/admin/dash/reputation", headers=h, json={"abuseipdb_key": KEY})
     assert checker.extra_env == {"ZAI_ABUSEIPDB_KEY": KEY, "ZAI_ABUSE_MAX": "2",
                                  "ZAI_REPUTATION_AFTER": "1"}
+
+
+def test_country_filter_never_hides_local_exits_and_counts_are_real(tmp_path):
+    from zcode_gateway.generator import GeneratorManager
+    data = tmp_path / "data"
+    data.mkdir()
+    mgr = GeneratorManager(tmp_path, data_dir=data)
+    mgr.pool_file.write_text("\n".join([
+        "socks5://127.0.0.1:20001", "socks5://127.0.0.1:20002",
+        "socks5://8.8.8.8:1080", "socks5://1.1.1.1:1080", "http://4.4.4.4:80"]) + "\n",
+        encoding="utf-8")
+    (data / "ip_country.json").write_text('{"8.8.8.8": "US", "1.1.1.1": "DE"}', encoding="utf-8")
+    mgr.country = "US"
+    assert mgr._types_counts("local")["all"] == 2          # not filtered by country
+    assert mgr._types_counts("external")["all"] == 1       # only the US one
+    mgr.ip_sources, mgr.proxy_types = ["local"], "all"
+    env = mgr._worker_env("w1")
+    assert env["ZAI_POOL_SCOPE"] == "local" and env["ZAI_PROXY_COUNTRY"] == "ALL"
+
+
+def test_ipv6_loopback_counts_as_local():
+    from zcode_gateway.generator import _is_local_proxy
+    for url in ("socks5://[::1]:20001", "socks5://u:p@127.0.0.1:20002", "http://localhost:1"):
+        assert proxy_pool.is_local_proxy(url) and _is_local_proxy(url), url
+    for url in ("socks5://[2001:db8::1]:1080", "http://8.8.8.8:80", "garbage"):
+        assert not proxy_pool.is_local_proxy(url) and not _is_local_proxy(url), url
+
+
+def test_an_address_that_failed_is_not_looked_up_again_in_the_same_run(tmp_path):
+    _seed(tmp_path, ["http://8.8.8.8:3128", "socks5://8.8.8.8:1080", "socks4://8.8.8.8:4145"])
+    asked = []
+
+    def lookup(ip, key):
+        asked.append(ip)
+        return "error"
+
+    res = proxy_pool.cmd_reputation(key="k", lookup=lookup)
+    assert asked == ["8.8.8.8"] and res["unscored"] == 3 and res["removed"] == 0
+
+
+def test_mail_off_list_tolerates_a_bom_and_non_ascii(tmp_path, monkeypatch):
+    from tests.test_mail_multi_domain import _catch_all_mail_class
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "mail_domains_off.txt").write_text(
+        "\ufeffbad.com\n  # کامنت فارسی\nworse.org\n", encoding="utf-8")
+    mail = _catch_all_mail_class({"ZAI_MAIL_DOMAINS": "bad.com,good.net,worse.org"})()
+    assert {mail._pick_domain() for _ in range(50)} == {"good.net"}
+
+
+def test_every_mailbox_name_carries_a_number():
+    import re
+    from tests.test_mail_multi_domain import _catch_all_mail_class
+    mail = _catch_all_mail_class({})
+    assert all(re.search(r"\d", mail._human_local()) for _ in range(500))
+
+
+def test_an_empty_captcha_model_falls_back_to_the_default(monkeypatch):
+    import importlib.util
+    monkeypatch.setenv("ZAI_CAPTCHA_MODEL", "")
+    monkeypatch.delenv("ZAI_CUSTOM_AI", raising=False)
+    spec = importlib.util.spec_from_file_location("gen_config_under_test", GEN / "config.py")
+    gen_config = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen_config)
+    assert gen_config.CONFIG["gateway_ai_model"] == "GLM-5.4"

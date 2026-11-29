@@ -133,6 +133,7 @@ export function createAutoGenerate({ signal } = {}) {
   const ipInputs = [];
   const modeInputs = [];
   const poolLabel = el("span", { text: "Proxy pool (0)" });
+  const localLabel = el("span", { text: "zc-xray exits (0)" });
   const chip = (value, text, detail) => {
     const input = el("input", { type: "checkbox", checked: ipSources.includes(value) });
     input.value = value;
@@ -193,7 +194,7 @@ export function createAutoGenerate({ signal } = {}) {
     el("div", { class: "row ip-line" }, [
       el("span", { class: "field__label ip-label", text: "IP sources" }),
       chip("pool", poolLabel, "Rotates verified scraped proxies from the pool"),
-      chip("local", "zc-xray exits", "Rotates the local zc-xray tunnels (127.0.0.1) in the pool"),
+      chip("local", localLabel, "Rotates the local zc-xray tunnels (127.0.0.1) in the pool"),
       chip("direct", "My network", "No proxy; uses the system connection"),
       chip("pin", "Pinned proxy", "The fixed proxy from the generator settings"),
       chip("psiphon", "Psiphon", "Rotates connected Psiphon regions"),
@@ -336,6 +337,7 @@ export function createAutoGenerate({ signal } = {}) {
     ipChoices = data.ip_exits || [];
     poolAvailable = data.pool_available || 0;
     poolLabel.textContent = "Proxy pool (" + poolAvailable + ")";
+    localLabel.textContent = "zc-xray exits (" + (data.local_available || 0) + ")";
     if (!hydrated) {
       writeConfig(data.config);
       hydrated = true;

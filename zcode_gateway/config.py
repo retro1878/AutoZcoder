@@ -356,7 +356,10 @@ class UpdateConfig(BaseModel):
     interval_hours: float = 6.0
     # legacy repos this tool shipped under before the rename; a config that
     # still points at one is migrated to the current repo at runtime
-    legacy_repos: tuple[str, ...] = ("B3hnamR/ZcodeGate", "B3hnamR/AutoZCoder-old")
+    # (this fork adds upstream itself: an install still pointed there must never be
+    # offered an upstream binary that would replace this build)
+    legacy_repos: tuple[str, ...] = ("B3hnamR/ZcodeGate", "B3hnamR/AutoZCoder-old",
+                                     "B3hnamR/AutoZcoder")
 
 
 class GeneratorConfig(BaseModel):
