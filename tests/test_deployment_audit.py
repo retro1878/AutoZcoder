@@ -397,7 +397,7 @@ curl() {
         shift
     done
     case "$url" in
-      */releases/latest) printf 'https://github.com/B3hnamR/AutoZcoder/releases/tag/v2.0.0' ;;
+      */releases/latest) printf 'https://github.com/retro1878/autozcoder-ops/releases/tag/v2.0.0' ;;
       */checksums-linux.sha256)
         printf '%s  ZcodeGateway\n%s  install-linux.sh\n' \
           "$(printf binary | sha256sum | cut -d' ' -f1)" \
