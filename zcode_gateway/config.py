@@ -365,6 +365,9 @@ class UpdateConfig(BaseModel):
 class GeneratorConfig(BaseModel):
     """ZCODEAUTO account-generator integration (optional)."""
     enabled: bool = False
+    # zc-xray's manifest of local SOCKS exits (IP source "zc-xray exits");
+    # '' = not used, and the dashboard hides the source.
+    local_exits_manifest: str = ""
     # '' = auto-detect (searched near the exe, cwd, home and common clone
     # locations). Never ship one machine's absolute path as the default.
     zcodeauto_dir: str = ""

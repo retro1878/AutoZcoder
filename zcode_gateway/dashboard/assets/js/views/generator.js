@@ -272,7 +272,9 @@ export async function mount({ root, signal }) {
       el("div", { class: "row ip-line" }, [
         el("span", { class: "field__label ip-label", text: "IP sources" }),
         card("pool", "Proxy pool (" + (o.pool_available || 0) + ")", "Rotates scraped proxies from the pool"),
-        card("local", "zc-xray exits (" + (o.local_available || 0) + ")", "Rotates the local zc-xray tunnels"),
+        can("local_exits") || ipSources.includes("local")
+          ? card("local", "zc-xray exits (" + (o.local_available || 0) + ")", "One checked zc-xray exit per signup")
+          : null,
         card("direct", "My network", "No proxy"),
         card("pin", "Pinned proxy", "One fixed proxy address"),
         card("psiphon", "Psiphon", "Connected Psiphon regions"),

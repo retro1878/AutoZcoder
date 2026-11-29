@@ -28,6 +28,8 @@ const SECTIONS = [
     ] },
     { title: "IP Routes", icon: "swap", children: [
       { name: "proxy", title: "Proxy pool", poll: 3000, load: () => import("./views/proxy.js") },
+      { name: "ip-routes/zc-xray", title: "zc-xray", poll: 10000,
+        load: () => import("./views/generator/zc-xray.js") },
       ...[["psiphon", "Psiphon"], ["surfshark", "Surfshark"]].map(([provider, title]) => ({
         name: "ip-routes/" + provider, title, poll: 3000,
         load: async () => {
@@ -212,6 +214,10 @@ async function startApp() {
   appStarted = true;
   // Capabilities first: views ask what this host can do while they build.
   await caps.load();
+  // zc-xray exists only where its manifest is configured
+  for (const a of document.querySelectorAll('.nav-item[data-route="ip-routes/zc-xray"]')) {
+    a.hidden = !caps.can("local_exits");
+  }
   paintVersion();
 
   fill($("#btn-notify"), [icon(ICONS.bell), $("#notify-dot")]);

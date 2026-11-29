@@ -927,8 +927,7 @@ class GenWorker:
             _px = None
         _ptypes = env.get("ZAI_PROXY_TYPES", "").strip()
         self.proxy = _px or (
-            ("zc-xray exits" if env.get("ZAI_POOL_SCOPE") == "local" else "pool")
-            + (f" ({_ptypes})" if _ptypes else
+            "pool" + (f" ({_ptypes})" if _ptypes else
                       (" (socks)" if env.get("ZAI_SOCKS_ONLY") == "1" else ""))
             if env.get("ZAI_USE_POOL") == "1" else "direct IP")
         self.captcha = "manual" if env.get("ZAI_MANUAL") == "1" else "auto"
@@ -1951,6 +1950,10 @@ class GeneratorManager:
         self.claims: dict[str, ClaimJob] = {}
         self.checker = ProxyChecker(self.gen_dir, self.python_exe,
                                     data_dir=self.data_dir)
+        # zc-xray exits (IP source "local"): read from zc-xray's manifest, never
+        # from the proxy pool. The dashboard sets the manifest path from config.
+        from .local_exits import LocalExitPool
+        self.local_exits = LocalExitPool(None, self.data_dir)
         # Prefetched claim tickets (0 = off): the minter thread lives as long
         # as this manager, so it is stopped with the gateway.
         self._captcha_tickets = CaptchaTicketPool(
@@ -3481,8 +3484,8 @@ class GeneratorManager:
 
     # Every selectable IP source, in the order the picker offers them.
     VPN_SOURCE_IDS = ("psiphon", "surfshark")
-    # "pool" = scraped proxies; "local" = local tunnels in the same pool
-    # (127.x, e.g. zc-xray exits), kept apart so each can be chosen on its own
+    # "pool" = the scraped proxy pool; "local" = zc-xray exits from their own
+    # manifest (self.local_exits), never mixed into the pool
     IP_SOURCE_IDS = ("pool", "local", "direct", "pin", *VPN_SOURCE_IDS)
 
     @classmethod
@@ -3775,7 +3778,8 @@ class GeneratorManager:
                 "types_counts": tc,
                 "pool_available": tc.get(
                     self.normalize_proxy_types(self.proxy_types), tc["all"]),
-                "local_available": self._types_counts("local")["all"],
+                "local_available": len(self.local_exits.ready()),
+                "local_configured": self.local_exits.configured(),
                 "country": getattr(self, "country", "ALL"),
                 "countries_available": self._country_counts(),
                 "pin_proxy": self.pin_proxy, "retries": self.retries,
@@ -4230,9 +4234,13 @@ class GeneratorManager:
             if schemes:
                 env["ZAI_PROXY_TYPES"] = ",".join(schemes)
         elif source == "local":
-            env["ZAI_USE_POOL"] = "1"
-            env["ZAI_POOL_SCOPE"] = "local"
-            env["ZAI_PROXY_COUNTRY"] = "ALL"     # the country filter is for scraped proxies
+            # checked end to end and recorded as spent before the worker starts
+            exit_ = self.local_exits.take(prefer_ip=exit_pick.get("region", ""))
+            if exit_ is None:
+                raise VpnUnavailable(self.local_exits.unavailable())
+            env["ZAI_PROXY"] = f"socks5://127.0.0.1:{exit_['port']}"
+            env["ZAI_REQUIRE_PROXY"] = "1"
+            env["_GW_WORKER_ROUTE_LABEL"] = f"zc-xray · {exit_['exit_ip']}"
         elif source == "direct":
             env["ZAI_PROXY"] = "0"
         elif source == "pin":
@@ -4263,7 +4271,7 @@ class GeneratorManager:
         return bool(self._types_counts("external").get(self.normalize_proxy_types(self.proxy_types), 0))
 
     def _local_available(self) -> bool:
-        return bool(self._types_counts("local").get("all", 0))
+        return bool(self.local_exits.ready())
 
     @staticmethod
     def _exit_key(exit_: dict) -> str:
@@ -4282,7 +4290,8 @@ class GeneratorManager:
                 return [{"source": "pool", "label": "Proxy pool"}]
             return []
         if source == "local":
-            return [{"source": "local", "label": "zc-xray exits"}] if self._local_available() else []
+            return [{"source": "local", "region": e["exit_ip"], "port": e["port"],
+                     "label": f"zc-xray · {e['exit_ip']}"} for e in self.local_exits.ready()]
         pool = getattr(self, source, None)
         if pool is None:
             return []
@@ -4339,7 +4348,7 @@ class GeneratorManager:
             elif source == "pool":
                 reasons.append("Proxy pool has no usable proxies.")
             elif source == "local":
-                reasons.append("No zc-xray exit (127.0.0.1) is usable in the pool.")
+                reasons.append(self.local_exits.unavailable())
             elif source == "pin":
                 reasons.append("Pinned proxy address is empty.")
         return "No selected IP source has a usable exit. " + " ".join(reasons)

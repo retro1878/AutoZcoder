@@ -158,22 +158,17 @@ def test_reputation_settings_reach_the_proxy_checker(tmp_path, monkeypatch):
                                  "ZAI_REPUTATION_AFTER": "1"}
 
 
-def test_country_filter_never_hides_local_exits_and_counts_are_real(tmp_path):
+def test_country_filter_applies_to_scraped_proxies(tmp_path):
     from zcode_gateway.generator import GeneratorManager
     data = tmp_path / "data"
     data.mkdir()
     mgr = GeneratorManager(tmp_path, data_dir=data)
     mgr.pool_file.write_text("\n".join([
-        "socks5://127.0.0.1:20001", "socks5://127.0.0.1:20002",
         "socks5://8.8.8.8:1080", "socks5://1.1.1.1:1080", "http://4.4.4.4:80"]) + "\n",
         encoding="utf-8")
     (data / "ip_country.json").write_text('{"8.8.8.8": "US", "1.1.1.1": "DE"}', encoding="utf-8")
     mgr.country = "US"
-    assert mgr._types_counts("local")["all"] == 2          # not filtered by country
     assert mgr._types_counts("external")["all"] == 1       # only the US one
-    mgr.ip_sources, mgr.proxy_types = ["local"], "all"
-    env = mgr._worker_env("w1")
-    assert env["ZAI_POOL_SCOPE"] == "local" and env["ZAI_PROXY_COUNTRY"] == "ALL"
 
 
 def test_ipv6_loopback_counts_as_local():

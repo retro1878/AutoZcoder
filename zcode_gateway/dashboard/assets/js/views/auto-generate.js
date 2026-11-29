@@ -2,7 +2,7 @@ import { el, fill, copyText } from "../core/dom.js";
 import { toast } from "../core/toast.js";
 import { api } from "../core/api.js";
 import { card, button, stateBadge, badge } from "../core/ui.js";
-import { platform } from "../core/caps.js";
+import { can, platform } from "../core/caps.js";
 
 const PATH = "/admin/dash/generator/auto";
 const VPN_SOURCES = ["psiphon", "surfshark"];
@@ -194,7 +194,9 @@ export function createAutoGenerate({ signal } = {}) {
     el("div", { class: "row ip-line" }, [
       el("span", { class: "field__label ip-label", text: "IP sources" }),
       chip("pool", poolLabel, "Rotates verified scraped proxies from the pool"),
-      chip("local", localLabel, "Rotates the local zc-xray tunnels (127.0.0.1) in the pool"),
+      can("local_exits") || ipSources.includes("local")
+        ? chip("local", localLabel, "One checked zc-xray exit per signup")
+        : null,
       chip("direct", "My network", "No proxy; uses the system connection"),
       chip("pin", "Pinned proxy", "The fixed proxy from the generator settings"),
       chip("psiphon", "Psiphon", "Rotates connected Psiphon regions"),

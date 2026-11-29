@@ -252,6 +252,7 @@ async def dash_capabilities(request: Request, key: str = Depends(admin_key)) -> 
     except Exception:
         zcode_app_present = False
 
+    manifest = getattr(get_state(request).cfg.generator, "local_exits_manifest", "")
     return {
         "os": "windows" if windows else ("linux" if linux else sys.platform),
         "frozen": frozen,
@@ -260,6 +261,8 @@ async def dash_capabilities(request: Request, key: str = Depends(admin_key)) -> 
             # Swapping the running binary is implemented for the Windows exe
             # only; on Linux the installer/package replaces it.
             "self_update": windows and frozen,
+            # zc-xray exits: shown only where a manifest is configured and present
+            "local_exits": bool(manifest) and Path(manifest).is_file(),
             # Reads the desktop app's credential store.
             "import_from_app": zcode_app_present,
             # Killing the process from the UI makes sense for the windowed exe;
@@ -1393,6 +1396,8 @@ def _generator_for_state(state):
             state_path=data_dir / "claim_schedule.json")
         mgr.claim_scheduler = scheduler
         mgr.checker.extra_env = _reputation_env(state.cfg.reputation)
+        from .local_exits import LocalExitPool
+        mgr.local_exits = LocalExitPool(getattr(gc, "local_exits_manifest", "") or None, data_dir)
         existing_setup = getattr(state, "_env_setup", None)
         if existing_setup is not None:
             mgr.env_setup = existing_setup
@@ -1790,7 +1795,7 @@ def _auto_public(controller, manager=None) -> dict:
         body.update(ip_exits=manager.ip_exit_choices(), pin_set=bool(manager.pin_proxy),
                     pool_available=manager._types_counts("external").get(
                         manager.normalize_proxy_types(manager.proxy_types), 0),
-                    local_available=manager._types_counts("local")["all"],
+                    local_available=len(manager.local_exits.ready()),
                     workers=manager.auto_worker_public(status.get("id", "")))
     return body
 
@@ -2019,6 +2024,12 @@ def _reputation_view(rep) -> dict:
     key = rep.abuseipdb_key or ""
     return {"key_set": bool(key), "key_hint": key[-4:] if len(key) >= 8 else "",
             "max_reports": rep.max_reports, "after_scrape": rep.after_scrape}
+
+
+@router.get("/admin/dash/local-exits")
+async def local_exits_status(request: Request, key: str = Depends(admin_key)) -> dict:
+    """zc-xray exits as the gateway sees them: ready / used / down per exit."""
+    return await asyncio.to_thread(_generator(request).local_exits.status)
 
 
 @router.get("/admin/dash/reputation")
