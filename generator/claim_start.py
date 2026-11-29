@@ -356,7 +356,9 @@ def _verified_pool_proxy(log) -> str:
         if out:
             proxy_pool.set_output_dir(out)
         for socks in (True, False):
-            picked = proxy_pool.pick_verified(tries=10, timeout=8, socks=socks)
+            # scraped proxies only: zc-xray exits are for signups, never claims
+            picked = proxy_pool.pick_verified(tries=10, timeout=8, socks=socks,
+                                              scope='external')
             if picked:
                 return picked
     except Exception as e:

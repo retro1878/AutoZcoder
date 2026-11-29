@@ -223,12 +223,12 @@ def test_verified_pool_proxy_asks_the_pool_to_verify_first(monkeypatch, tmp_path
     asked = []
     fake_pool = types.SimpleNamespace(
         set_output_dir=lambda p: asked.append(("dir", p)),
-        pick_verified=lambda tries, timeout, socks: asked.append(("pick", socks)) or (
+        pick_verified=lambda tries, timeout, socks, scope=None: asked.append(("pick", socks, scope)) or (
             None if socks else "http://5.5.5.5:80"))
     monkeypatch.setitem(sys.modules, "proxy_pool", fake_pool)
     monkeypatch.setenv("ZAI_OUTPUT_DIR", str(tmp_path))
     assert c._verified_pool_proxy(lambda m: None) == "http://5.5.5.5:80"
-    assert ("dir", str(tmp_path)) in asked and asked[1:] == [("pick", True), ("pick", False)]
+    assert ("dir", str(tmp_path)) in asked and asked[1:] == [("pick", True, "external"), ("pick", False, "external")]
 
 
 # --------------------------------------------------------------------------- #

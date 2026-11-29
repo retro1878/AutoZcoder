@@ -1142,6 +1142,15 @@ class GenWorker:
         }
 
 
+def _pick_scraped(pool, **kw):
+    """pick_verified() limited to scraped proxies: zc-xray exits are for signups,
+    never claims. An older generator folder without `scope` gets the plain pick."""
+    try:
+        return pool.pick_verified(scope="external", **kw)
+    except TypeError:
+        return pool.pick_verified(**kw)
+
+
 def _is_local_proxy(url: str) -> bool:
     """A proxy on this machine (127.x, ::1, localhost), such as a zc-xray exit."""
     from urllib.parse import urlsplit
@@ -3811,9 +3820,8 @@ class GeneratorManager:
         try:
             proxy_pool = self._proxy_pool()
             schemes = self._proxy_type_schemes()
-            return proxy_pool.pick_verified(tries=tries, socks=socks_only,
-                                            country=self.country,
-                                            types=schemes or None)
+            return _pick_scraped(proxy_pool, tries=tries, socks=socks_only,
+                                 country=self.country, types=schemes or None)
         except Exception as e:
             log.warning("proxy_pool.pick_verified failed: %s", e)
         return None
@@ -4772,7 +4780,7 @@ class GeneratorManager:
                 progress(f"testing proxies live ({'socks' if socks else 'any type'}, "
                          f"round {n}/{len(waves)})…")
             try:
-                picked = pool.pick_verified(tries=tries, socks=socks)
+                picked = _pick_scraped(pool, tries=tries, socks=socks)
             except Exception as e:
                 log.warning("claim pool pick failed: %s", e)
                 picked = None

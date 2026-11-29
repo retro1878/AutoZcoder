@@ -220,3 +220,21 @@ def test_an_empty_captcha_model_falls_back_to_the_default(monkeypatch):
     gen_config = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gen_config)
     assert gen_config.CONFIG["gateway_ai_model"] == "GLM-5.4"
+
+
+def test_claim_picks_ask_for_scraped_proxies_only():
+    from zcode_gateway.generator import _pick_scraped
+    asked = []
+
+    class New:
+        def pick_verified(self, **kw):
+            asked.append(kw)
+            return "socks5://8.8.8.8:1080"
+
+    class Old:                      # a generator folder from before `scope`
+        def pick_verified(self, tries, socks):
+            return "socks5://9.9.9.9:1080"
+
+    assert _pick_scraped(New(), tries=3, socks=True) == "socks5://8.8.8.8:1080"
+    assert asked == [{"scope": "external", "tries": 3, "socks": True}]
+    assert _pick_scraped(Old(), tries=3, socks=True) == "socks5://9.9.9.9:1080"
