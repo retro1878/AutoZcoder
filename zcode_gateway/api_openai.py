@@ -115,7 +115,11 @@ async def chat_completions(
                 {"request_id": stream_err.get("request_id")} if stream_err.get("request_id") else None)
 
         fallback = f"chatcmpl-{uuid.uuid4().hex[:24]}"
-        completion = aggregate_openai_stream(text, upstream_model, fallback)
+        try:
+            completion = aggregate_openai_stream(text, upstream_model, fallback)
+        except ValueError:                  # json.JSONDecodeError too: a truncated frame
+            return _error_response(502, "bad_upstream_stream",
+                                   "the upstream stream could not be read")
         return JSONResponse(completion)
 
     except NoAccountsAvailable:
