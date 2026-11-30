@@ -77,9 +77,8 @@ CONFIG = {
     'gateway_key': (os.environ.get('ZAI_AI_KEY', '') if os.environ.get('ZAI_CUSTOM_AI') == '1'
                     else os.environ.get('ZAI_GATEWAY_KEY', '')),
     'gateway_ai_model': (os.environ.get('ZAI_AI_MODEL', 'gpt-4o-mini') if os.environ.get('ZAI_CUSTOM_AI') == '1'
-                         # LOCAL PATCH: ZAI_GATEWAY_AI_MODEL is ignored here: the gateway always passes
-                         # a hardcoded GLM-5.3-Flash (zcode_gateway/generator.py). Empty means the default.
-                         else os.environ.get('ZAI_CAPTCHA_MODEL') or 'GLM-5.4'),
+                         # the gateway passes GLM-5.3-Flash (zcode_gateway/generator.py); empty = default
+                         else os.environ.get('ZAI_GATEWAY_AI_MODEL') or 'GLM-5.3-Flash'),
     'gateway_ca_file': os.environ.get('ZAI_GATEWAY_CA_FILE', ''),
     'enable_gateway_ai': True,
 }

@@ -215,12 +215,12 @@ def test_every_mailbox_name_carries_a_number():
 
 def test_an_empty_captcha_model_falls_back_to_the_default(monkeypatch):
     import importlib.util
-    monkeypatch.setenv("ZAI_CAPTCHA_MODEL", "")
+    monkeypatch.setenv("ZAI_GATEWAY_AI_MODEL", "")
     monkeypatch.delenv("ZAI_CUSTOM_AI", raising=False)
     spec = importlib.util.spec_from_file_location("gen_config_under_test", GEN / "config.py")
     gen_config = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gen_config)
-    assert gen_config.CONFIG["gateway_ai_model"] == "GLM-5.4"
+    assert gen_config.CONFIG["gateway_ai_model"] == "GLM-5.3-Flash"
 
 
 def test_claim_picks_ask_for_scraped_proxies_only():
