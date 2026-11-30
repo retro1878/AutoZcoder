@@ -16,9 +16,9 @@ export function createCountryPicker({ onChange, disabled = () => false } = {}) {
   const node = el("details", { class: "country-picker" }, [summary, list]);
 
   function paintSummary() {
-    summary.textContent = selected.length
-      ? "Countries: " + selected.map((cc) => flag(cc) + " " + cc).join(", ")
-      : "Countries: any";
+    fill(summary, selected.length
+      ? ["Countries: ", ...selected.flatMap((cc, i) => [i ? ", " : "", el("span", { class: "flag", text: flag(cc) }), " " + cc])]
+      : "Countries: any");
     summary.title = "Exits must be in one of these countries (all IP sources). "
       + "My network and Pinned proxy are not filtered.";
   }
@@ -36,7 +36,8 @@ export function createCountryPicker({ onChange, disabled = () => false } = {}) {
           selected = e.target.checked ? [...selected, cc] : selected.filter((c) => c !== cc);
           changed();
         } } }),
-      el("span", { text: flag(cc) + " " + name(cc) + " (" + (counts[cc] || 0) + ")" }),
+      el("span", {}, [el("span", { class: "flag", text: flag(cc) }),
+        " " + name(cc) + " (" + (counts[cc] || 0) + ")"]),
     ]))]);
     if (!codes.length) list.append(el("div", { class: "faint text-xs", text: "No exit countries known yet." }));
   }

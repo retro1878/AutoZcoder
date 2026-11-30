@@ -6,11 +6,12 @@ import { toast, confirmDialog } from "../../core/toast.js";
 import { card, table, badge, metric, button, logPane } from "../../core/ui.js";
 import { num, relative } from "../../core/format.js";
 import { createSubsCard } from "./zc-xray-subs.js";
+import { flag as emojiFlag } from "./country-picker.js";
 
 const TONE = { ready: "ok", used: "", down: "err", "not listening": "warn" };
-// "DE" -> flag emoji + code (Windows shows the two letters instead of a flag)
+// "DE" -> flag (bundled flag font, so Windows shows it too) + code
 const flag = (cc) => !/^[A-Z]{2}$/.test(cc || "") ? "—"
-  : String.fromCodePoint(...[...cc].map((c) => 0x1f1e6 + c.charCodeAt(0) - 65)) + " " + cc;
+  : el("span", {}, [el("span", { class: "flag", text: emojiFlag(cc) }), " " + cc]);
 
 export async function mount({ root, signal }) {
   const log = logPane({ height: "260px" });
