@@ -197,3 +197,109 @@ def test_rejection_message_names_the_run_rules_not_only_abuseipdb(tmp_path):
     pool = LocalExitPool(manifest, tmp_path, check=lambda port: True)
     assert pool.take(accept=lambda ip: (False, "exit in JP")) is None
     assert "matched this run's rules" in pool.unavailable() and "exit in JP" in pool.unavailable()
+
+
+# ---- deeper review (3.0.0.13) -----------------------------------------------
+
+def test_a_batch_that_cannot_get_every_exit_starts_none_and_gives_exits_back(tmp_path, monkeypatch):
+    from zcode_gateway.generator import VpnUnavailable
+    mgr = _manager(tmp_path)
+    monkeypatch.setattr(mgr, "_ensure_display", lambda **kw: None)
+    monkeypatch.setattr(mgr, "_mail_ready", lambda cfg: True)
+    mgr.captcha_strategy = "classic"
+    manifest = tmp_path / "selected.json"
+    manifest.write_text(json.dumps([{"port": 20001, "exit_ip": "10.2.0.1"},
+                                    {"port": 20002, "exit_ip": "10.2.0.2"}]))
+    mgr.local_exits = LocalExitPool(manifest, mgr.data_dir, check=lambda port: True)
+    mgr.ip_sources = ["local"]
+    real = mgr._worker_env
+
+    def env_for(name):
+        assert not mgr._lock.locked()                 # exit checks happen outside the lock
+        return real(name)
+
+    monkeypatch.setattr(mgr, "_worker_env", env_for)
+    started = []
+    monkeypatch.setattr("zcode_gateway.generator.GenWorker.start", lambda self: started.append(self.name))
+    r = mgr.start_workers(3)                          # only 2 exits for 3 browsers
+    assert "error" in r and started == [] and not mgr.workers
+    assert mgr.local_exits.used() == {}               # the 2 taken exits were given back
+
+def test_scores_from_parallel_processes_are_merged_not_overwritten(tmp_path):
+    proxy_pool.set_output_dir(str(tmp_path))
+    (tmp_path / "abuse_scores.json").write_text("{}")
+
+    def lookup_writing_behind_our_back(ip, key):
+        # another worker process saves its own score while our lookup is in flight
+        proxy_pool._merge_abuse_cache({"9.9.9.9": {"reports": 0, "at": time.time()}})
+        return 1
+
+    proxy_pool.reputation_ok("1.1.1.1", key="k", lookup=lookup_writing_behind_our_back,
+                             rules=proxy_pool.reputation_rules(mode="reports", max_reports=2,
+                                                               max_confidence=25, skip_datacenter=False))
+    cache = json.loads((tmp_path / "abuse_scores.json").read_text())
+    assert set(cache) == {"1.1.1.1", "9.9.9.9"}
+
+
+def test_a_spent_quota_stops_the_pool_pick_at_once(tmp_path, monkeypatch):
+    proxy_pool.set_output_dir(str(tmp_path))
+    now = int(time.time())
+    urls = [f"socks5://{i}.{i}.{i}.{i}:1080" for i in range(1, 6)]
+    pool = {u: {"url": u, "last_ok": now, "last_check": now, "last_result": "ok", "fails": 0} for u in urls}
+    (tmp_path / "pool.json").write_text(json.dumps(pool))
+    monkeypatch.setenv("ZAI_REPUTATION", "1")
+    monkeypatch.setenv("ZAI_ABUSEIPDB_KEY", "k")
+    monkeypatch.setattr(proxy_pool, "probe_detailed", lambda p, t: (0.3, "ok"))
+    asked = []
+
+    def quota(ip, key):
+        asked.append(ip)
+        return "quota"
+
+    monkeypatch.setattr(proxy_pool, "_abuse_lookup", quota)
+    monkeypatch.setattr(proxy_pool.reputation_ok, "__defaults__",
+                        (None, None, quota, None))
+    assert proxy_pool.pick_verified(tries=5) is None
+    assert len(asked) == 1
+
+
+def test_a_refused_key_stops_a_zc_xray_pick_with_a_clear_reason(tmp_path, monkeypatch):
+    from zcode_gateway.generator import VpnUnavailable
+    mgr = _manager(tmp_path)
+    manifest = tmp_path / "selected.json"
+    manifest.write_text(json.dumps([{"port": 20001 + i, "exit_ip": f"10.1.0.{i}"} for i in range(3)]))
+    mgr.local_exits = LocalExitPool(manifest, mgr.data_dir, check=lambda port: True)
+    asked = []
+
+    class Pool:
+        @staticmethod
+        def reputation_ok(ip, key=None, rules=None):
+            asked.append(ip)
+            raise proxy_pool.ReputationUnavailable("AbuseIPDB refused the key")
+
+    monkeypatch.setattr(mgr, "_proxy_pool", lambda: Pool)
+    mgr.ip_sources, mgr.reputation_check = ["local"], True
+    with pytest.raises(VpnUnavailable, match="refused the key"):
+        mgr._worker_env("w1")
+    assert len(asked) == 1 and mgr.local_exits.used() == {}
+
+
+def test_a_pinned_proxy_is_checked_and_my_network_is_not_claimed_as_checked(tmp_path):
+    from zcode_gateway.generator import VpnUnavailable
+    mgr = _manager(tmp_path)
+    (mgr.data_dir / "abuse_scores.json").write_text(json.dumps({"8.8.8.8": {"reports": 9, "at": time.time()}}))
+    mgr.reputation_check, mgr.ip_sources, mgr.pin_proxy = True, ["pin"], "socks5://8.8.8.8:1080"
+    with pytest.raises(VpnUnavailable, match="Pinned proxy"):
+        mgr._worker_env("w1")
+    mgr.ip_sources = ["direct"]
+    assert "ZAI_REPUTATION" not in mgr._worker_env("w2")
+
+
+def test_a_vpn_signup_without_an_address_still_records_its_country(tmp_path):
+    mgr = _manager(tmp_path)
+    w = SimpleNamespace(env={"ZAI_PROXY": "socks5://127.0.0.1:41001"}, stopped=False, email="a@b.c",
+                        start_plan=True, starter=False, proxy="", route_label="Psiphon \u00b7 Germany (DE)",
+                        route_country="DE")
+    mgr._record_outcome(w)
+    by = {r["key"]: r["signups"] for r in mgr.outcomes_summary()["groups"]["country"]}
+    assert by == {"DE": 1}

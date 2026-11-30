@@ -369,11 +369,12 @@ export function createAutoGenerate({ signal } = {}) {
     repLimit.textContent = "Only use exits with " + (data.reputation_label || "\u2264 2 AbuseIPDB reports");
     repWarn.hidden = !!data.reputation_key_set;
     countriesBySource = data.countries_by_source || {};
-    countryPicker.setOptions(countriesBySource, ipSources);
     if (!hydrated) {
       writeConfig(data.config);
       hydrated = true;
     }
+    // after writeConfig: on first load ipSources only now holds the saved sources
+    countryPicker.setOptions(countriesBySource, ipSources);
     // Another dashboard can save a different profile. Never start that unseen
     // profile under the label of this form; require an explicit save again.
     if (saved) {
@@ -461,6 +462,7 @@ export function createAutoGenerate({ signal } = {}) {
       if (disposed) return;
       paint(data);
       writeConfig(data.config);
+      countryPicker.setOptions(countriesBySource, ipSources);
       dirty = false;
       saved = true;
     } catch (exception) { saved = false; showError("Configuration was not saved", exception); }

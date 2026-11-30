@@ -1389,7 +1389,13 @@ def pick_verified(tries=30, timeout=8, socks=False, country=None, types=None, sc
             if lat is not None and lat <= max_lat:
                 if reputation:
                     ip = _exit_ip(purl)
-                    ok, why = reputation_ok(ip) if ip else (True, 'local')
+                    try:
+                        ok, why = reputation_ok(ip) if ip else (True, 'local')
+                    except ReputationUnavailable as e:
+                        print(f'[proxy_pool] stopping the pick: {e}', flush=True)
+                        for f in futs:
+                            f.cancel()
+                        return None
                     if not ok:
                         print(f'[proxy_pool] skipping {pp.redact(purl)}: {why}', flush=True)
                         continue
@@ -1809,7 +1815,6 @@ def _abuse_lookup(ip, key, timeout=15):
         return 'error'
 
 
-_ABUSE_LOCK = threading.Lock()
 DATA_CENTRE = 'Data Center/Web Hosting/Transit'
 
 
@@ -1894,6 +1899,30 @@ def countries_for(ips, budget_s=8.0, lookup=None):
     return out
 
 
+class ReputationUnavailable(RuntimeError):
+    """AbuseIPDB refused the key or the daily quota is spent: every further lookup
+    would fail the same way, so a scan stops instead of trying the next address."""
+
+
+def _read_abuse_cache() -> dict:
+    try:
+        data = json.loads(_read_text(_abuse_cache_path()) or '{}')
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _merge_abuse_cache(entries: dict) -> None:
+    """Add scores under the cross-process pool lock: workers are separate processes,
+    and a plain rewrite of a stale copy would drop what another one just learned."""
+    if not entries:
+        return
+    with _lock():
+        cache = _read_abuse_cache()
+        cache.update(entries)
+        _atomic_write(_abuse_cache_path(), json.dumps(cache))
+
+
 def reputation_ok(ip, key=None, max_reports=None, lookup=_abuse_lookup, rules=None):
     """(ok, reason) for one exit address against AbuseIPDB, through the shared 7-day
     cache (abuse_scores.json). Only a real score within the run's rules passes: an
@@ -1903,19 +1932,17 @@ def reputation_ok(ip, key=None, max_reports=None, lookup=_abuse_lookup, rules=No
     rules = rules or reputation_rules(max_reports=max_reports)
     if not key:
         return False, 'no AbuseIPDB key set'
-    with _ABUSE_LOCK:
-        try:
-            cache = json.loads(_read_text(_abuse_cache_path()) or '{}')
-        except ValueError:
-            cache = {}
-        hit = cache.get(ip)
-        if not _fresh(hit, rules):
-            res = lookup(ip, key)
-            if res in ('auth', 'quota', 'error'):
-                return False, {'auth': 'AbuseIPDB refused the key', 'quota': 'AbuseIPDB daily quota reached',
-                               'error': 'AbuseIPDB lookup failed'}[res]
-            hit = cache[ip] = _as_hit(res, time.time())
-            _atomic_write(_abuse_cache_path(), json.dumps(cache))
+    hit = _read_abuse_cache().get(ip)
+    if not _fresh(hit, rules):
+        res = lookup(ip, key)                  # the network call holds no lock
+        if res == 'auth':
+            raise ReputationUnavailable('AbuseIPDB refused the key')
+        if res == 'quota':
+            raise ReputationUnavailable('AbuseIPDB daily quota reached')
+        if res == 'error':
+            return False, 'AbuseIPDB lookup failed'
+        hit = _as_hit(res, time.time())
+        _merge_abuse_cache({ip: hit})
     return judge(hit, rules)
 
 
@@ -1935,10 +1962,8 @@ def cmd_reputation(key=None, max_reports=None, budget=None, lookup=_abuse_lookup
         print('reputation: no AbuseIPDB key set — add it on the Proxy pool page', flush=True)
         emit(t='reputation', error='no_key')
         return {'error': 'no_key'}
-    try:
-        cache = json.loads(_read_text(_abuse_cache_path()) or '{}')
-    except ValueError:
-        cache = {}
+    cache = _read_abuse_cache()
+    learned = {}
     now = time.time()
     bad, used = _bad_set(), _used_set()
     pool = _load_pool_map()
@@ -1972,9 +1997,9 @@ def cmd_reputation(key=None, max_reports=None, budget=None, lookup=_abuse_lookup
                     elif res == 'error':
                         failed.add(ip)
                     else:
-                        hit = cache[ip] = _as_hit(res, now)
+                        hit = cache[ip] = learned[ip] = _as_hit(res, now)
                     if lookups % 25 == 0:
-                        _atomic_write(_abuse_cache_path(), json.dumps(cache))
+                        _merge_abuse_cache(learned)
             if hit is None:
                 unscored += 1
             elif not judge(hit, rules)[0]:
@@ -1982,7 +2007,7 @@ def cmd_reputation(key=None, max_reports=None, budget=None, lookup=_abuse_lookup
             if n % 25 == 0 or n == len(checked):
                 emit(t='reputation_progress', done=n, total=len(checked), removed=len(rejects))
     finally:
-        _atomic_write(_abuse_cache_path(), json.dumps(cache))
+        _merge_abuse_cache(learned)
     if rejects:
         with _lock():
             with open(BAD_FILE, 'a', encoding='utf-8') as f:

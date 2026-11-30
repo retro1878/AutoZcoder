@@ -255,7 +255,8 @@ def test_reputation_ok_passes_only_a_real_score_within_the_limit(tmp_path):
     assert proxy_pool.reputation_ok("1.1.1.1", key="k", max_reports=2, lookup=lookup)[0] is True
     assert proxy_pool.reputation_ok("2.2.2.2", key="k", max_reports=2, lookup=lookup) == (
         False, "3 AbuseIPDB reports (limit 2)")
-    assert proxy_pool.reputation_ok("3.3.3.3", key="k", max_reports=2, lookup=lookup)[0] is False
+    with pytest.raises(proxy_pool.ReputationUnavailable, match="quota"):
+        proxy_pool.reputation_ok("3.3.3.3", key="k", max_reports=2, lookup=lookup)
     assert proxy_pool.reputation_ok("1.1.1.1", key="k", max_reports=2, lookup=lookup)[0] is True
     assert asked == ["1.1.1.1", "2.2.2.2", "3.3.3.3"]          # the second 1.1.1.1 came from the cache
     assert proxy_pool.reputation_ok("1.1.1.1", key="", lookup=lookup) == (False, "no AbuseIPDB key set")

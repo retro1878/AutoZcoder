@@ -915,6 +915,7 @@ class GenWorker:
         self.argv = argv
         self.env = env
         self.route_label = env.pop("_GW_WORKER_ROUTE_LABEL", "")
+        self.route_country = env.pop("_GW_WORKER_COUNTRY", "")
         self.gen_dir = gen_dir
         self.on_exit = on_exit
         self.proc: subprocess.Popen | None = None
@@ -4008,21 +4009,39 @@ class GeneratorManager:
                             f"to AI. Or configure a custom AI endpoint below."
                         )
                     }
-            launch = []
-            for _ in range(max(1, min(count, 8))):
+            wanted = max(1, min(count, 8))
+            names = []
+            for _ in range(wanted):
                 self._seq += 1
-                name = f"g{self._seq}"
-                try:
-                    env = self._worker_env(name)
-                except VpnUnavailable as exc:
-                    return {"error": str(exc)}
-                w = GenWorker(name, [self.python_exe, "-u", "main.py", "1"], env,
-                              self.gen_dir, on_exit=self._worker_finished)
-                launch.append(w)
+                names.append(f"g{self._seq}")
+        # Outside the lock: an environment may check an exit over the network (zc-xray,
+        # AbuseIPDB, VPN trace), and status polls and Stop must not wait for that.
+        # A batch is all or nothing: if one browser cannot get an exit, none start, and
+        # the zc-xray exits already taken for the others are given back unused.
+        launch = []
+        for name in names:
+            try:
+                env = self._worker_env(name)
+            except VpnUnavailable as exc:
+                self._release_exits(launch)
+                return {"error": str(exc)}
+            launch.append(GenWorker(name, [self.python_exe, "-u", "main.py", "1"], env,
+                                    self.gen_dir, on_exit=self._worker_finished))
+        with self._lock:
+            if self._closed.is_set():
+                self._release_exits(launch)
+                return {"error": "generator is shut down"}
             self.workers.update((worker.name, worker) for worker in launch)
         for worker in launch:
             worker.start()
         return {"started": [worker.name for worker in launch]}
+
+    def _release_exits(self, workers) -> None:
+        """Give back zc-xray exits taken for browsers that will never start."""
+        for w in workers:
+            label = w.route_label or ""
+            if label.startswith("zc-xray"):
+                self.local_exits.release(label.rsplit(" ", 1)[-1])
 
     def _mint_available(self) -> bool:
         """Mirror claim_start's sidecar lookup without importing the child tree."""
@@ -4304,14 +4323,22 @@ class GeneratorManager:
             env["_GW_WORKER_ROUTE_LABEL"] = f"zc-xray · {exit_['exit_ip']}"
         elif source == "direct":
             env["ZAI_PROXY"] = "0"
+            env.pop("ZAI_REPUTATION", None)     # nothing to check: this machine's own address
         elif source == "pin":
             env["ZAI_PROXY"] = self.pin_proxy
+            if rep:
+                # a pinned proxy cannot be swapped for another: check it, refuse if it fails
+                ip = self._proxy_pool()._exit_ip(self.pin_proxy)
+                ok, why = rep(ip) if ip else (True, "")
+                if not ok:
+                    raise VpnUnavailable(f"Pinned proxy ({ip}) failed the run's AbuseIPDB check: {why}")
         else:
             if rep:
                 exit_pick = self._vpn_exit_checked(exit_pick, rep)
             env["ZAI_PROXY"] = f"socks5://127.0.0.1:{exit_pick['port']}"
             env["ZAI_REQUIRE_PROXY"] = "1"
             env["_GW_WORKER_ROUTE_LABEL"] = exit_pick["label"]
+            env["_GW_WORKER_COUNTRY"] = exit_pick.get("country", "")
         return env
 
     # ---- countries ------------------------------------------------------------
@@ -4374,7 +4401,15 @@ class GeneratorManager:
                                  "(Settings > IP reputation).")
         pool = self._proxy_pool()
         rules = self._reputation_rules()
-        return lambda ip: pool.reputation_ok(ip, key=key, rules=rules)
+
+        def check(ip):
+            try:
+                return pool.reputation_ok(ip, key=key, rules=rules)
+            except Exception as e:     # ReputationUnavailable: refused key, spent quota
+                if type(e).__name__ == "ReputationUnavailable":
+                    raise VpnUnavailable(f"{e}; the run cannot check exits") from None
+                raise
+        return check
 
     def _reputation_rules(self) -> dict:
         env = self.checker.extra_env
@@ -4585,6 +4620,7 @@ class GeneratorManager:
         except ValueError:
             ip = ""                      # a VPN exit traced only when the run checks reputation
         row = {"ts": round(time.time()), "source": source, "ip": ip,
+               "country": getattr(w, "route_country", "") or "",
                "plan": bool(w.start_plan or w.starter),
                "reputation_check": env.get("ZAI_REPUTATION") == "1"}
         with self._lock:
@@ -4627,7 +4663,8 @@ class GeneratorManager:
                                   [(0, "0"), (2, "1-2"), (10, "3-10"), (10 ** 9, "over 10")]),
                 "confidence": bucket(f.get("confidence") if "confidence" in f else None,
                                      [(0, "0"), (25, "1-25"), (50, "26-50"), (100, "51-100")]),
-                "country": (f.get("country") or countries.get(r.get("ip") or "", "") or "unknown"),
+                "country": (f.get("country") or countries.get(r.get("ip") or "", "")
+                            or r.get("country") or "unknown"),
             }
             for g, k in keys.items():
                 cell = groups[g].setdefault(k, [0, 0])

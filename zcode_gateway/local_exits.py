@@ -118,6 +118,20 @@ class LocalExitPool:
             finally:
                 Path(tmp).unlink(missing_ok=True)
 
+    def release(self, ip: str) -> None:
+        """Undo mark_used for an exit whose signup never started."""
+        with self._lock:
+            used = self.used()
+            if used.pop(ip, None) is None:
+                return
+            fd, tmp = tempfile.mkstemp(prefix=LEDGER + ".", dir=self.ledger.parent)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(used, f)
+                os.replace(tmp, self.ledger)
+            finally:
+                Path(tmp).unlink(missing_ok=True)
+
     def take(self, prefer_ip: str = "", accept: Callable[[str], tuple] | None = None) -> dict | None:
         """Check and spend one ready exit, `prefer_ip` first; None if none passes.
         An exit that fails its check is skipped for DOWN_SECONDS. `accept(exit_ip)` ->
