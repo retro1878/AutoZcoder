@@ -57,6 +57,13 @@ class RelayManager:
         # VPN rows are rebuilt from the live pools and never saved, so their
         # last test result lives here (keyed by socks url)
         self._vpn_health: dict[str, dict[str, Any]] = {}
+        # provider API tokens per relay id, for Re-deploy. A separate 0600
+        # file that no API response ever includes (rows only say has_token).
+        self._token_path = self.data_dir / "relay_tokens.json"
+        self._tokens: dict[str, str] | None = None
+        # () -> (token, account_id): the Mail-domains Cloudflare token, used
+        # for a relay that lives in that same account
+        self._cf_fallback = None
         # notification center (optional, attached in app setup): relay
         # cooldowns surface in the bell
         self._notify = None
@@ -174,6 +181,82 @@ class RelayManager:
     def set_vpn_resolver(self, resolver) -> None:
         self._vpn_resolver = resolver
 
+    def set_cf_fallback(self, fallback) -> None:
+        self._cf_fallback = fallback
+
+    # ------------------------------------------------------------ tokens --
+    def _token_map(self) -> dict[str, str]:
+        with self._lock:
+            if self._tokens is None:
+                try:
+                    data = json.loads(self._token_path.read_text(encoding="utf-8"))
+                    self._tokens = ({str(k): str(v) for k, v in data.items() if v}
+                                    if isinstance(data, dict) else {})
+                except (OSError, ValueError):
+                    self._tokens = {}
+            return self._tokens
+
+    def _write_tokens(self, tokens: dict[str, str]) -> None:
+        import tempfile
+        with self._lock:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix="relay_tokens.", dir=self.data_dir)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(tokens, f, indent=1)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, self._token_path)
+            finally:
+                Path(tmp).unlink(missing_ok=True)
+            self._tokens = dict(tokens)
+
+    def _remember_token(self, relay_id: str, token: str) -> None:
+        token = (token or "").strip()
+        if token and self._token_map().get(relay_id) != token:
+            self._write_tokens({**self._token_map(), relay_id: token})
+
+    def _forget_tokens(self, keep_ids) -> None:
+        tokens = self._token_map()
+        kept = {k: v for k, v in tokens.items() if k in keep_ids}
+        if kept != tokens:
+            self._write_tokens(kept)
+
+    @staticmethod
+    def _token_param(relay_type: str, params: dict[str, Any]) -> str:
+        keys = {"cloudflare": ("api_token", "apiToken"), "vercel": ("vercelToken", "token"),
+                "deno": ("denoToken", "token"), "netlify": ("netlifyToken", "token")}
+        for k in keys.get(relay_type, ("token",)):
+            if str(params.get(k) or "").strip():
+                return str(params[k]).strip()
+        return ""
+
+    def _mail_token_for(self, row: dict[str, Any]) -> tuple[str, str]:
+        """The Mail-domains Cloudflare token, if this relay lives in its
+        account: same account id, or (no id stored) the account's
+        workers.dev subdomain is the one in the relay's URL."""
+        if self._cf_fallback is None:
+            return "", ""
+        try:
+            token, account = self._cf_fallback() or ("", "")
+        except Exception:
+            return "", ""
+        if not token or not account:
+            return "", ""
+        if row.get("account_id"):
+            same = str(row["account_id"]).lower() == account.lower()
+            return (token, account) if same else ("", "")
+        host = (urlparse(row.get("url") or "").hostname or "").split(".")
+        if len(host) != 4 or host[2:] != ["workers", "dev"]:
+            return "", ""
+        from .relay_deploy import _call
+        try:
+            res = _call("get", f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/subdomain",
+                        headers={"Authorization": f"Bearer {token}"}, timeout=20)
+            sub = ((res.json() or {}).get("result") or {}).get("subdomain") if res.ok else ""
+        except Exception:
+            return "", ""
+        return (token, account) if sub and sub.lower() == host[1].lower() else ("", "")
+
     @staticmethod
     def _vpn_ids(ids) -> list[str]:
         out = []
@@ -208,6 +291,9 @@ class RelayManager:
 
     def _merged(self, settings: dict[str, Any]) -> dict[str, Any]:
         out = copy.deepcopy(settings)
+        tokens = self._token_map()
+        for r in out.get("relays") or []:
+            r["has_token"] = r.get("id") in tokens
         out["relays"] = [*(out.get("relays") or []), *self._vpn_entries(settings)]
         out["vpn_exits"] = self._vpn_available()
         return out
@@ -227,8 +313,8 @@ class RelayManager:
             clean = copy.deepcopy(settings)
             clean.pop("vpn_exits", None)
             clean["vpn_ids"] = self._vpn_ids(clean.get("vpn_ids"))
-            clean["relays"] = [r for r in clean.get("relays") or []
-                               if r.get("type") != "vpn"]
+            clean["relays"] = [{k: v for k, v in r.items() if k != "has_token"}
+                               for r in clean.get("relays") or [] if r.get("type") != "vpn"]
             self._cache = clean
             self.data_dir.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
@@ -420,6 +506,7 @@ class RelayManager:
             st["relays"] = [r for r in st["relays"] if r.get("id") != relay_id]
             if len(st["relays"]) == orig_len:
                 return False
+            self._forget_tokens({r.get("id") for r in st["relays"]})
             if st.get("active_id") == relay_id:
                 if st["relays"]:
                     st["active_id"] = st["relays"][0]["id"]
@@ -453,6 +540,7 @@ class RelayManager:
                     st["active_id"] = ""
                     st["active_url"] = ""
             keep = {r.get("id") for r in st["relays"]} | {r.get("url") for r in st["relays"]}
+            self._forget_tokens(keep)
             for key in list(self._failed):          # cooldown keys are ids AND urls
                 if key not in keep:
                     self._failed.pop(key, None)
@@ -543,6 +631,95 @@ class RelayManager:
         # is the only way to use the relay. Override via params for redeploys
         # of an existing relay that already has a secret.
         secret = params.get("secret") or self._new_relay_secret()
+        res = self._deploy(relay_type, params, secret)
+        entry = self.add_relay(
+            name=res.get("name", f"{relay_type}-relay"),
+            url=res.get("url", ""),
+            type_name=relay_type,
+            secret=secret,
+        )
+        self._remember_token(entry["id"], self._token_param(relay_type, params))
+        locator = self._locator(relay_type, params)
+        if locator:
+            with self._lock:
+                st = self.get_settings()
+                for r in st["relays"]:
+                    if r.get("id") == entry["id"]:
+                        r.update(locator)
+                        entry = dict(r)
+                self.save_settings(st)
+        return {"ok": True, "relay": entry}
+
+    @staticmethod
+    def _locator(relay_type: str, params: dict[str, Any]) -> dict[str, str]:
+        """Where the worker lives (not a credential): kept on the row so a
+        re-deploy needs only the API token."""
+        if relay_type == "cloudflare":
+            acc = str(params.get("accountId") or params.get("account_id") or "").strip()
+            return {"account_id": acc} if acc else {}
+        if relay_type == "deno":
+            org = str(params.get("orgDomain") or params.get("org_domain") or "").strip()
+            return {"org_domain": org} if org else {}
+        return {}
+
+    @staticmethod
+    def project_name_of(relay: dict[str, Any]) -> str:
+        """The worker/project name a relay was deployed under: the first label
+        of its host (name.sub.workers.dev, name.vercel.app, name.netlify.app,
+        name.deno.dev), else its stored name."""
+        host = (urlparse(relay.get("url") or "").hostname or "").split(".")
+        return host[0] if len(host) > 2 else str(relay.get("name") or "")
+
+    def redeploy(self, relay_id: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Upload the current worker code over an existing relay: same name,
+        same secret, same row. Only the provider's API token is asked for."""
+        st = self.get_settings()
+        row = next((r for r in st["relays"] if r.get("id") == relay_id), None)
+        if row is None:
+            raise ValueError("Relay not found")
+        relay_type = str(row.get("type") or "").lower()
+        if relay_type not in ("cloudflare", "vercel", "deno", "netlify"):
+            raise ValueError("Only relays deployed from this panel can be re-deployed")
+        merged = {**{k: v for k, v in row.items() if k in ("account_id", "org_domain")},
+                  **{k: v for k, v in params.items() if v not in (None, "")}}
+        merged["projectName"] = (str(params.get("projectName") or "").strip()
+                                 or self.project_name_of(row))
+        token = self._token_param(relay_type, merged) or self._token_map().get(relay_id, "")
+        borrowed = False
+        if not token and relay_type == "cloudflare":
+            token, account = self._mail_token_for(row)
+            borrowed = bool(token)
+            if token and not merged.get("account_id"):
+                merged["account_id"] = account
+        need_account = ((relay_type == "cloudflare" and not merged.get("account_id"))
+                        or (relay_type == "deno" and not merged.get("org_domain")))
+        if not token or need_account:
+            return {"ok": False, "needs_token": not token, "needs_account": need_account,
+                    "project_name": merged["projectName"]}
+        merged["api_token" if relay_type == "cloudflare" else "token"] = token
+        secret = row.get("secret") or self._new_relay_secret()
+        res = self._deploy(relay_type, merged, secret)
+        with self._lock:
+            st = self.get_settings()
+            target = next((r for r in st["relays"] if r.get("id") == relay_id), None)
+            if target is None:
+                raise ValueError("Relay was deleted during the re-deploy")
+            old_url = target.get("url")
+            new_url = self._validate_relay_url(res.get("url") or old_url)
+            target.update(url=new_url, secret=secret, redeployed_at=time.time(),
+                          last_status=None, last_error=None, last_latency_ms=None,
+                          last_tested_at=None, **self._locator(relay_type, merged))
+            if st.get("active_id") == relay_id:
+                st["active_url"] = new_url
+            self.save_settings(st)
+            entry = dict(target)
+        if not borrowed:            # the Mail-domains token stays owned there
+            self._remember_token(relay_id, token)
+        self.mark_relay_ok(old_url)
+        self.mark_relay_ok(new_url)
+        return {"ok": True, "relay": entry}
+
+    def _deploy(self, relay_type: str, params: dict[str, Any], secret: str) -> dict[str, Any]:
         if relay_type == "cloudflare":
             res = deploy_cloudflare(
                 account_id=params.get("accountId") or params.get("account_id") or "",
@@ -571,11 +748,4 @@ class RelayManager:
             )
         else:
             raise ValueError(f"Unknown relay type: {relay_type}")
-
-        entry = self.add_relay(
-            name=res.get("name", f"{relay_type}-relay"),
-            url=res.get("url", ""),
-            type_name=relay_type,
-            secret=secret,
-        )
-        return {"ok": True, "relay": entry}
+        return res

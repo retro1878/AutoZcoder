@@ -2242,6 +2242,12 @@ def _relay_mgr(request: Request):
         if getattr(state, "client", None) and not getattr(state.client, "relay_manager", None):
             state.client.relay_manager = mgr
     mgr.set_vpn_resolver(resolver)
+
+    def mail_cf_token():
+        cfg = getattr(_generator_for_state(state), "mail_cfg", None) or {}
+        return (str(cfg.get("cf_api_token") or "").strip(),
+                str(cfg.get("cf_account_id") or "").strip())
+    mgr.set_cf_fallback(mail_cf_token)
     return mgr
 
 
@@ -2262,6 +2268,25 @@ async def deploy_relay_endpoint(request: Request, body: dict = Body(...),
         from .neterr import friendly
         # the readable sentence goes to the dashboard; the raw cause to the log
         log.warning("relay deploy (%s) failed: %s: %s [%s]", relay_type, type(e).__name__, e,
+                    getattr(e, "detail", ""))
+        raise HTTPException(status_code=400, detail=friendly(e))
+
+
+@router.post("/admin/dash/relays/redeploy")
+async def redeploy_relay_endpoint(request: Request, body: dict = Body(...),
+                                  key: str = Depends(admin_key)) -> dict:
+    """Upload the current worker code over an existing relay (same name,
+    same secret, same row): {"id": ..., token / api_token, account_id?}."""
+    mgr = _relay_mgr(request)
+    relay_id = str(body.get("id") or "").strip()
+    if not relay_id:
+        raise HTTPException(status_code=400, detail="Relay ID is required")
+    params = {k: v for k, v in body.items() if k != "id"}
+    try:
+        return await asyncio.to_thread(mgr.redeploy, relay_id, params)
+    except Exception as e:
+        from .neterr import friendly
+        log.warning("relay redeploy (%s) failed: %s: %s [%s]", relay_id, type(e).__name__, e,
                     getattr(e, "detail", ""))
         raise HTTPException(status_code=400, detail=friendly(e))
 

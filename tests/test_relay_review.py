@@ -168,3 +168,81 @@ async def test_an_evicted_vpn_client_is_not_closed_under_a_live_stream():
     assert first in client._retired_clients and not first.is_closed
     await client.aclose()
     assert first.is_closed and client._retired_clients == []
+
+
+# --------------------------------------------------------------- re-deploy --
+def _cf_row(mgr, **extra):
+    st = mgr.get_settings()
+    st.update(enabled=True, relays=[{"id": "r1", "name": "vigo", "type": "cloudflare",
+                                     "url": "https://vigo.vigozel.workers.dev",
+                                     "secret": "zr_keep", **extra}])
+    mgr.save_settings(st)
+
+
+def test_redeploy_asks_for_a_token_when_none_is_stored(tmp_path: Path):
+    mgr = RelayManager(data_dir=tmp_path)
+    _cf_row(mgr)
+    res = mgr.redeploy("r1", {})
+    assert res == {"ok": False, "needs_token": True, "needs_account": True, "project_name": "vigo"}
+
+
+def test_redeploy_keeps_row_and_secret_and_stores_the_token_privately(tmp_path: Path, monkeypatch):
+    mgr = RelayManager(data_dir=tmp_path)
+    _cf_row(mgr)
+    calls = []
+
+    def fake_deploy(relay_type, params, secret):
+        calls.append((relay_type, params["projectName"], params["api_token"], params["account_id"], secret))
+        return {"ok": True, "url": "https://vigo.vigozel.workers.dev"}
+
+    monkeypatch.setattr(mgr, "_deploy", fake_deploy)
+    mgr.mark_relay_failed("https://vigo.vigozel.workers.dev")
+    res = mgr.redeploy("r1", {"api_token": "tok-1", "account_id": "acc-1"})
+    assert res["ok"] and calls == [("cloudflare", "vigo", "tok-1", "acc-1", "zr_keep")]
+    st = mgr.get_settings()
+    assert [r["id"] for r in st["relays"]] == ["r1"]
+    assert st["relays"][0]["has_token"] is True and st["relays"][0]["account_id"] == "acc-1"
+    assert "tok-1" not in mgr.path.read_text(encoding="utf-8")
+    assert "tok-1" not in json.dumps(st)
+    assert "https://vigo.vigozel.workers.dev" not in mgr._failed_keys()
+    # second time: no prompt, the stored token and account are reused
+    assert mgr.redeploy("r1", {})["ok"] and calls[-1][2:4] == ("tok-1", "acc-1")
+    # deleting the relay forgets its token
+    mgr.delete_relay("r1")
+    assert json.loads(mgr._token_path.read_text(encoding="utf-8")) == {}
+
+
+def test_redeploy_uses_the_mail_token_only_for_its_own_account(tmp_path: Path, monkeypatch):
+    mgr = RelayManager(data_dir=tmp_path)
+    mgr.set_cf_fallback(lambda: ("mail-tok", "acc-mail"))
+    monkeypatch.setattr(mgr, "_deploy", lambda t, p, s: {"ok": True, "url": "https://vigo.vigozel.workers.dev"})
+    _cf_row(mgr, account_id="acc-other")
+    assert mgr.redeploy("r1", {})["needs_token"] is True
+    _cf_row(mgr, account_id="ACC-MAIL")
+    assert mgr.redeploy("r1", {})["ok"] is True
+    assert mgr._token_map() == {}            # a borrowed token is not copied
+    # no stored account id: the account's workers.dev subdomain must match the URL
+    _cf_row(mgr)
+    sub = MagicMock(ok=True)
+    sub.json.return_value = {"result": {"subdomain": "someoneelse"}}
+    monkeypatch.setattr(rd, "_call", lambda *a, **k: sub)
+    assert mgr.redeploy("r1", {})["needs_token"] is True
+    sub.json.return_value = {"result": {"subdomain": "vigozel"}}
+    assert mgr.redeploy("r1", {})["ok"] is True
+
+
+def test_deploy_and_add_stores_token_and_account(tmp_path: Path, monkeypatch):
+    mgr = RelayManager(data_dir=tmp_path)
+    monkeypatch.setattr(mgr, "_deploy", lambda t, p, s: {"ok": True, "name": "z",
+                                                         "url": "https://z.sub.workers.dev"})
+    entry = mgr.deploy_and_add("cloudflare", {"api_token": "tok-9", "account_id": "acc-9"})["relay"]
+    assert entry["account_id"] == "acc-9" and mgr._token_map() == {entry["id"]: "tok-9"}
+    assert "tok-9" not in mgr.path.read_text(encoding="utf-8")
+
+
+def test_redeploy_refuses_custom_and_vpn_rows(tmp_path: Path):
+    mgr = RelayManager(data_dir=tmp_path)
+    mgr.add_relay("mine", "https://relay.example.com", "custom")
+    rid = mgr.get_settings()["relays"][0]["id"]
+    with pytest.raises(ValueError):
+        mgr.redeploy(rid, {"token": "x"})

@@ -143,6 +143,89 @@ export function createRelaysCard() {
     finally { btn.disabled = false; label.textContent = original; }
   }
 
+  /* --------------------------------------------------------- re-deploy --- */
+
+  const DEPLOYABLE = new Set(PROVIDERS.map((p) => p.id));
+
+  // Uploads the current worker code over the relay: same name, same secret,
+  // same row. Uses the stored token when there is one; asks only when not.
+  async function redeployRelay(relay, btn) {
+    const ok = await confirmDialog({
+      title: "Re-deploy " + (relay.name || relay.id) + "?",
+      body: "Uploads the current " + relay.type + " worker code under the same name and secret. "
+          + "Requests through this relay pause for a few seconds.",
+      okLabel: "Re-deploy",
+    });
+    if (!ok) return;
+    await sendRedeploy(relay, {}, btn);
+  }
+
+  async function sendRedeploy(relay, extra, btn) {
+    const label = btn?.querySelector("span:last-child");
+    const original = label?.textContent;
+    if (btn) { btn.disabled = true; label.textContent = "Deploying…"; }
+    try {
+      const r = await api.post("/admin/dash/relays/redeploy", { id: relay.id, ...extra });
+      if (r.ok === false && (r.needs_token || r.needs_account)) {
+        askRedeployToken(relay, r);
+        return null;
+      }
+      if (r.ok === false) throw new Error(r.error || "Re-deploy failed");
+      toast("Relay re-deployed", "ok");
+      refresh();
+      return r;
+    } finally {
+      if (btn) { btn.disabled = false; label.textContent = original; }
+    }
+  }
+
+  function askRedeployToken(relay, need) {
+    const cf = relay.type === "cloudflare";
+    const token = el("input", { class: "input", type: "password", autocomplete: "off", placeholder: "API token" });
+    const account = el("input", { class: "input input--mono", type: "text",
+      placeholder: relay.type === "deno" ? "Your Deno organization domain" : "Account ID" });
+    const errorBox = el("p", { class: "field__error", hidden: true });
+    const submit = button({ label: "Re-deploy", variant: "primary" });
+    const modal = el("div", { class: "modal", role: "dialog", "aria-modal": "true", style: { maxWidth: "520px" } }, [
+      el("div", { class: "modal__head" }, el("div", { class: "modal__title",
+        text: "Re-deploy " + (relay.name || relay.id) })),
+      el("div", { class: "modal__body stack" }, [
+        el("p", { class: "muted text-sm", text: "Worker " + (need.project_name || "") + " is re-uploaded with "
+          + "its current secret. " + (need.needs_token
+            ? "No token is stored for this relay yet; it is kept (on the server only) for the next re-deploy."
+            : "") }),
+        need.needs_token ? el("div", { class: "field" }, [
+          el("label", { class: "field__label", text: "API token" }), token]) : null,
+        need.needs_account ? el("div", { class: "field" }, [
+          el("label", { class: "field__label", text: relay.type === "deno" ? "Organization domain" : "Account ID" }),
+          account]) : null,
+        errorBox,
+      ]),
+      el("div", { class: "modal__foot" }, [
+        button({ label: "Cancel", variant: "ghost", onClick: () => overlay.remove() }),
+        submit,
+      ]),
+    ]);
+    const overlay = el("div", { class: "overlay" }, modal);
+    overlay.addEventListener("mousedown", (e) => { if (e.target === overlay) overlay.remove(); });
+    submit.addEventListener("click", async () => {
+      errorBox.hidden = true;
+      const extra = {};
+      if (need.needs_token) extra[cf ? "api_token" : "token"] = token.value.trim();
+      if (need.needs_account) extra[relay.type === "deno" ? "org_domain" : "account_id"] = account.value.trim();
+      if (Object.values(extra).some((v) => !v)) {
+        errorBox.textContent = "Fill in every field.";
+        errorBox.hidden = false;
+        return;
+      }
+      overlay.remove();
+      try { await sendRedeploy(relay, extra, null); }
+      catch (e) { toast("re-deploy: " + e.message, "err"); }
+    });
+    document.body.append(overlay);
+    (need.needs_token ? token : account).focus();
+  }
+
   async function deleteRelay(relay) {
     const ok = await confirmDialog({
       title: "Delete this relay?",
@@ -187,7 +270,7 @@ export function createRelaysCard() {
           : el("div", { class: "stack" }, [
               el("div", { class: "field" }, [
                 el("label", { class: "field__label", text: "API token" }), fields.token,
-                el("p", { class: "field__help", text: "Used once to deploy. Stored only if the provider needs it again." }),
+                el("p", { class: "field__help", text: "Kept on the server (never shown again) so Re-deploy can reuse it." }),
               ]),
               el("div", { class: "field" }, [
                 el("label", { class: "field__label", text: provider === "deno" ? "Organization domain" : "Account ID" }), fields.account,
@@ -255,7 +338,7 @@ export function createRelaysCard() {
     fill(listBox, table({
       columns: [
         { label: "Relay" }, { label: "Provider" }, { label: "Status" },
-        { label: "Latency", align: "right" }, { label: "Checked", align: "right" }, { label: "", width: "150px" },
+        { label: "Latency", align: "right" }, { label: "Checked", align: "right" }, { label: "", width: "240px" },
       ],
       rows: relays,
       empty: {
@@ -266,6 +349,13 @@ export function createRelaysCard() {
         const isActive = s.active_id === r.id;
         const testBtn = button({ label: "Test" });
         testBtn.addEventListener("click", () => testRelay(r.id, testBtn));
+        const redeployBtn = DEPLOYABLE.has(r.type) ? button({
+          label: "Re-deploy",
+          title: r.has_token ? "Re-upload the current worker code (token stored)"
+                             : "Re-upload the current worker code",
+        }) : null;
+        redeployBtn?.addEventListener("click", () => redeployRelay(r, redeployBtn)
+          .catch((e) => toast("re-deploy: " + e.message, "err")));
         return [
           el("div", {}, [
             el("div", { class: "row row--tight" }, [
@@ -282,6 +372,7 @@ export function createRelaysCard() {
           el("div", { class: "row row--tight", style: { justifyContent: "flex-end" } }, [
             isActive ? null : button({ label: "Use", onClick: () => setActive(r.id) }),
             testBtn,
+            redeployBtn,
             button({ icon: "eyeOff", title: "Delete", variant: "danger", onClick: () => deleteRelay(r) }),
           ]),
         ];
