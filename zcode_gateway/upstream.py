@@ -369,6 +369,17 @@ class UpstreamClient:
             follow_redirects=False,
             http2=False,
         )
+        # HTTPS edge relays get their own client: HTTP/2 multiplexes every
+        # concurrent request to a relay over one warm connection. The direct
+        # client above stays HTTP/1.1 (it talks to the upstream itself).
+        self._edge_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(cfg.timeout_read, connect=cfg.timeout_connect),
+            limits=httpx.Limits(max_connections=200, max_keepalive_connections=50,
+                                keepalive_expiry=60.0),
+            headers={},
+            follow_redirects=False,
+            http2=_relay_http2(cfg),
+        )
         # VPN exits are socks ports; httpx takes a proxy per client, not per
         # request, so keep one client per exit. Streams keep it alive.
         self._relay_clients: dict[str, httpx.AsyncClient] = {}
@@ -398,6 +409,9 @@ class UpstreamClient:
                 pass
         self._relay_clients.clear()
         self._retired_clients.clear()
+        edge = getattr(self, "_edge_client", None)
+        if edge is not None and edge is not self._client:
+            await edge.aclose()
         await self._client.aclose()
 
     async def _relay_client(self, url: str) -> httpx.AsyncClient:
@@ -509,7 +523,8 @@ class UpstreamClient:
                     if relay_secret:
                         # hardened relays require this; legacy relays ignore it
                         fwd_headers["x-relay-secret"] = relay_secret
-                    req = self._client.build_request(
+                    send_client = getattr(self, "_edge_client", None) or self._client
+                    req = send_client.build_request(
                         "POST", relay_url, headers=fwd_headers, json=wire_body,
                     )
                 else:
@@ -608,6 +623,19 @@ class UpstreamClient:
         if last_exc is not None:
             raise last_exc
         raise TransportError("no relay attempt succeeded")
+
+
+def _relay_http2(cfg) -> bool:
+    """HTTP/2 for edge relays when configured and the h2 package is present
+    (httpx raises at client creation without it)."""
+    if not getattr(cfg, "relay_http2", True):
+        return False
+    try:
+        import h2  # noqa: F401
+    except ImportError:
+        log.warning("relay_http2 is on but the h2 package is missing; relays use HTTP/1.1")
+        return False
+    return True
 
 
 class TransportError(Exception):

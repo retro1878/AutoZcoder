@@ -2,6 +2,8 @@
 fastapi>=0.115,<1.0
 uvicorn[standard]>=0.32,<1.0
 httpx>=0.27,<1.0
+# HTTP/2 to the edge relays (one multiplexed connection per relay)
+h2>=4.1,<5
 pydantic>=2.9,<3.0
 PyYAML>=6.0,<7.0
 # used at runtime by the generator bridge (generator/plan_check.py) when the

@@ -91,7 +91,8 @@ def _two_relays(tmp_path, strategy="round_robin"):
 async def _send(mgr, handler):
     client = UpstreamClient(UpstreamConfig(), relay_manager=mgr)
     await client._client.aclose()
-    client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    await client._edge_client.aclose()
+    client._client = client._edge_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     try:
         return await client.send({}, {"model": "GLM-5.4", "messages": []}, stream=False)
     finally:
@@ -246,3 +247,55 @@ def test_redeploy_refuses_custom_and_vpn_rows(tmp_path: Path):
     rid = mgr.get_settings()["relays"][0]["id"]
     with pytest.raises(ValueError):
         mgr.redeploy(rid, {"token": "x"})
+
+
+# ------------------------------------------------------------------ http/2 --
+def _http2_of(client: httpx.AsyncClient) -> bool:
+    return bool(getattr(client._transport._pool, "_http2", False))
+
+
+@pytest.mark.asyncio
+async def test_edge_relays_use_http2_and_the_direct_path_stays_http11():
+    client = UpstreamClient(UpstreamConfig(), relay_manager=None)
+    try:
+        assert _http2_of(client._edge_client) is True
+        assert _http2_of(client._client) is False
+    finally:
+        await client.aclose()
+    assert client._edge_client.is_closed
+
+
+@pytest.mark.asyncio
+async def test_relay_http2_can_be_switched_off():
+    client = UpstreamClient(UpstreamConfig(relay_http2=False), relay_manager=None)
+    try:
+        assert _http2_of(client._edge_client) is False
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_relay_requests_go_through_the_edge_client(tmp_path: Path):
+    mgr = _two_relays(tmp_path)
+    client = UpstreamClient(UpstreamConfig(), relay_manager=mgr)
+    seen = {"edge": 0, "direct": 0}
+
+    def edge(request):
+        seen["edge"] += 1
+        return httpx.Response(200, json={}, headers={"x-relay-hop": "zcode-relay"})
+
+    def direct(request):
+        seen["direct"] += 1
+        return httpx.Response(200, json={})
+
+    await client._client.aclose()
+    await client._edge_client.aclose()
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(direct))
+    client._edge_client = httpx.AsyncClient(transport=httpx.MockTransport(edge))
+    try:
+        await client.send({}, {"model": "GLM-5.4", "messages": []}, stream=False)
+        mgr.update_options(enabled=False)
+        await client.send({}, {"model": "GLM-5.4", "messages": []}, stream=False)
+    finally:
+        await client.aclose()
+    assert seen == {"edge": 1, "direct": 1}

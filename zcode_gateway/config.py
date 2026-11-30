@@ -248,6 +248,11 @@ class UpstreamConfig(BaseModel):
     # for every client. False = identity line only, no behavior steering —
     # only flip it off if the upstream still accepts the request shape.
     bootstrap_harness: bool = True
+    # HTTP/2 from the gateway to HTTPS edge relays: concurrent requests share
+    # one warm connection per relay instead of a TCP+TLS handshake each.
+    # Direct and VPN-exit traffic to the upstream stays HTTP/1.1 (its
+    # fingerprint). Set false to go back to HTTP/1.1 without a rebuild.
+    relay_http2: bool = True
     fingerprint: Fingerprint = Field(default_factory=Fingerprint)
 
     @property
