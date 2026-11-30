@@ -299,3 +299,30 @@ async def test_relay_requests_go_through_the_edge_client(tmp_path: Path):
     finally:
         await client.aclose()
     assert seen == {"edge": 1, "direct": 1}
+
+
+def test_redeploy_is_cloudflare_only(tmp_path: Path, monkeypatch):
+    mgr = RelayManager(data_dir=tmp_path)
+    monkeypatch.setattr(mgr, "_deploy", lambda *a: pytest.fail("must not deploy"))
+    for kind, url in (("vercel", "https://my-relay-a1b2c3-team.vercel.app"),
+                      ("deno", "https://relay.deno.dev"), ("netlify", "https://relay.netlify.app")):
+        st = mgr.get_settings()
+        st["relays"] = [{"id": "r", "type": kind, "url": url, "secret": "s"}]
+        mgr.save_settings(st)
+        with pytest.raises(ValueError, match="Cloudflare relays only"):
+            mgr.redeploy("r", {"token": "t"})
+
+
+@pytest.mark.asyncio
+async def test_a_retired_vpn_client_closes_on_a_later_cache_hit():
+    client = UpstreamClient(UpstreamConfig(), relay_manager=None)
+    first = await client._relay_client("socks5://127.0.0.1:40000")
+    busy = {first}
+    client._client_busy = staticmethod(lambda c: c in busy)
+    for port in range(40001, 40018):
+        await client._relay_client(f"socks5://127.0.0.1:{port}")
+    assert first in client._retired_clients
+    busy.clear()                                   # its stream finished
+    await client._relay_client("socks5://127.0.0.1:40017")   # cache hit
+    assert first.is_closed and client._retired_clients == []
+    await client.aclose()

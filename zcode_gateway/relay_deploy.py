@@ -21,36 +21,24 @@ import urllib3
 urllib3.disable_warnings()
 
 # ---------------------------------------------------------------------------
-# HTTP session: verify TLS against the Windows system cert store.
+# TLS: verify against the OS trust store.
 #
 # A frozen PyInstaller build has no certifi bundle next to it, and some AV /
 # corporate proxies re-sign TLS chains — both surface as
 # "CERTIFICATE_VERIFY_FAILED: unable to get local issuer certificate" on the
-# deploy APIs (api.netlify.com etc). truststore makes requests use the OS
-# trust store instead, which is what browsers do.
+# deploy APIs (api.netlify.com etc). truststore patches ssl process-wide, so
+# every plain requests.* call below uses the OS store, as browsers do; without
+# truststore, requests falls back to its certifi bundle by itself. (A
+# requests.Session here used to be dead code: nothing called it.)
 # ---------------------------------------------------------------------------
+import requests
+
 try:
     import truststore
-    import requests
 
     truststore.inject_into_ssl()
-    _DEPLOY_SESSION = requests.Session()
 except Exception:  # truststore not installed or not applicable
-    import requests
-
-    _DEPLOY_SESSION = requests.Session()
-    try:
-        import certifi
-        _DEPLOY_SESSION.verify = certifi.where()
-    except Exception:
-        pass
-
-# back-compat module-level names (deploy code calls requests.* directly)
-get = _DEPLOY_SESSION.get
-post = _DEPLOY_SESSION.post
-put = _DEPLOY_SESSION.put
-patch = _DEPLOY_SESSION.patch
-delete = _DEPLOY_SESSION.delete
+    pass
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 

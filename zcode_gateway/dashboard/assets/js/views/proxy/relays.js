@@ -145,7 +145,7 @@ export function createRelaysCard() {
 
   /* --------------------------------------------------------- re-deploy --- */
 
-  const DEPLOYABLE = new Set(PROVIDERS.map((p) => p.id));
+  const DEPLOYABLE = new Set(["cloudflare"]);   // see RelayManager.redeploy
 
   // Uploads the current worker code over the relay: same name, same secret,
   // same row. Uses the stored token when there is one; asks only when not.
@@ -167,7 +167,7 @@ export function createRelaysCard() {
     try {
       const r = await api.post("/admin/dash/relays/redeploy", { id: relay.id, ...extra });
       if (r.ok === false && (r.needs_token || r.needs_account)) {
-        askRedeployToken(relay, r);
+        askRedeployToken(relay, r, btn);
         return null;
       }
       if (r.ok === false) throw new Error(r.error || "Re-deploy failed");
@@ -179,7 +179,7 @@ export function createRelaysCard() {
     }
   }
 
-  function askRedeployToken(relay, need) {
+  function askRedeployToken(relay, need, btn) {
     const cf = relay.type === "cloudflare";
     const token = el("input", { class: "input", type: "password", autocomplete: "off", placeholder: "API token" });
     const account = el("input", { class: "input input--mono", type: "text",
@@ -219,7 +219,7 @@ export function createRelaysCard() {
         return;
       }
       overlay.remove();
-      try { await sendRedeploy(relay, extra, null); }
+      try { await sendRedeploy(relay, extra, btn); }
       catch (e) { toast("re-deploy: " + e.message, "err"); }
     });
     document.body.append(overlay);

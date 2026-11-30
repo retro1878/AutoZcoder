@@ -678,8 +678,13 @@ class RelayManager:
         if row is None:
             raise ValueError("Relay not found")
         relay_type = str(row.get("type") or "").lower()
-        if relay_type not in ("cloudflare", "vercel", "deno", "netlify"):
-            raise ValueError("Only relays deployed from this panel can be re-deployed")
+        # ponytail: Cloudflare only. Deno/Netlify deploys always CREATE the
+        # app/site (409/422 on an existing one) and a Vercel relay URL is a
+        # deployment URL, not the project name; add update-in-place per
+        # provider when a relay of that kind is actually in use.
+        if relay_type != "cloudflare":
+            raise ValueError("Re-deploy supports Cloudflare relays only; deploy a new "
+                             f"{relay_type or 'custom'} relay and delete this one instead")
         merged = {**{k: v for k, v in row.items() if k in ("account_id", "org_domain")},
                   **{k: v for k, v in params.items() if v not in (None, "")}}
         merged["projectName"] = (str(params.get("projectName") or "").strip()

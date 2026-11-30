@@ -435,6 +435,7 @@ class UpstreamClient:
                     # a stream may still be reading through it: park it and
                     # close it once its pool has no request in flight
                     self._retired_clients.append(self._relay_clients.pop(stale))
+        if self._retired_clients:
             await self._close_idle_retired()
         return client
 
