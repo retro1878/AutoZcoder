@@ -121,3 +121,79 @@ def test_auto_profile_validates_countries():
     for bad in (["DEU"], "DE", [1]):
         with pytest.raises(ValueError, match="countries"):
             validate_config({"countries": bad})
+
+
+# ---- review fixes (3.0.0.12) ------------------------------------------------
+
+def _ready_manager(tmp_path, monkeypatch):
+    mgr = GeneratorManager(tmp_path)
+    mgr.env_setup.check = lambda: {"all_ok": True}
+    mgr.mail_cfg = {"domains": ["example.test"], "active": "example.test", "inbox_url": "https://w.invalid/i",
+                    "inbox_secret": "x", "inbox_ok": True, "routing_done": ["example.test"]}
+    mgr._verify_inbox = lambda *a, **kw: {"ok": True}
+    mgr.auto_ai_ready = lambda: True
+    monkeypatch.setattr("zcode_gateway.generator.sys.platform", "win32")
+    return mgr
+
+
+def test_auto_run_uses_its_own_countries_not_manual_signups(tmp_path, monkeypatch):
+    mgr = _ready_manager(tmp_path, monkeypatch)
+    mgr.country, mgr.countries = "DE", ["DE"]                    # Manual signup's choice
+    mgr._auto_preflight({**mgr.auto_generate.config(), "countries": []})
+    snap = mgr._auto_runtime_snapshot
+    assert snap._country_set() == set() and mgr._country_set() == {"DE"}
+    mgr._auto_preflight({**mgr.auto_generate.config(), "countries": ["NL"]})
+    assert mgr._auto_runtime_snapshot._country_set() == {"NL"}
+
+
+def test_auto_run_with_the_check_but_no_key_is_refused_up_front(tmp_path, monkeypatch):
+    mgr = _ready_manager(tmp_path, monkeypatch)
+    mgr.checker.extra_env = {}
+    with pytest.raises(ValueError, match="no key is saved"):
+        mgr._auto_preflight({**mgr.auto_generate.config(), "reputation_check": True})
+
+
+def test_picker_counts_never_touch_the_live_country_choice(tmp_path, monkeypatch):
+    mgr = _manager(tmp_path)
+    mgr.countries, mgr.country = ["DE", "NL"], "ALL"
+    seen = []
+    monkeypatch.setattr(mgr, "_exit_countries", lambda ips: seen.append(list(mgr.countries)) or {})
+    manifest = tmp_path / "selected.json"
+    manifest.write_text(json.dumps([{"port": 20001, "exit_ip": "1.1.1.1"}]))
+    mgr.local_exits = LocalExitPool(manifest, mgr.data_dir)
+    mgr.countries_by_source()
+    assert seen == [["DE", "NL"]] and mgr.countries == ["DE", "NL"]
+
+
+def test_concurrent_takes_never_share_an_exit(tmp_path):
+    import threading
+    manifest = tmp_path / "selected.json"
+    manifest.write_text(json.dumps([{"port": 20000 + i, "exit_ip": f"10.0.0.{i}"} for i in range(1, 7)]))
+    gate = threading.Barrier(4)
+
+    def slow_check(port):
+        time.sleep(0.05)
+        return True
+
+    pool = LocalExitPool(manifest, tmp_path, check=slow_check)
+    got = []
+
+    def worker():
+        gate.wait()
+        got.append(pool.take()["exit_ip"])
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(got) == 4 and len(set(got)) == 4
+    assert set(pool.used()) == set(got)
+
+
+def test_rejection_message_names_the_run_rules_not_only_abuseipdb(tmp_path):
+    manifest = tmp_path / "selected.json"
+    manifest.write_text(json.dumps([{"port": 20001, "exit_ip": "1.1.1.1"}]))
+    pool = LocalExitPool(manifest, tmp_path, check=lambda port: True)
+    assert pool.take(accept=lambda ip: (False, "exit in JP")) is None
+    assert "matched this run's rules" in pool.unavailable() and "exit in JP" in pool.unavailable()

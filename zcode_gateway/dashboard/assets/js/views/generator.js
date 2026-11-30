@@ -210,6 +210,8 @@ export async function mount({ root, signal }) {
   let ipMode = "spread";
   let ipPick = "";
   let renderIpExits;
+  // mount scope: the country picker and the AbuseIPDB checkbox live outside ipField()
+  const changed = () => { renderIpExits?.(true); syncVisibility(); saveOptions(); };
 
   function ipField(o) {
     const known = Array.isArray(o.ip_sources) && o.ip_sources.length
@@ -219,7 +221,6 @@ export async function mount({ root, signal }) {
     ipMode = o.ip_mode === "single" ? "single" : "spread";
     ipPick = o.ip_pick || "";
 
-    const changed = () => { renderIpExits(true); syncVisibility(); saveOptions(); };
     repCheck = !!o.reputation_check;
     countriesSel = Array.isArray(o.countries) && o.countries.length ? o.countries
       : (o.country && o.country !== "ALL" ? [o.country] : []);

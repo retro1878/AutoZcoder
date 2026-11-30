@@ -162,13 +162,13 @@ export function createAutoGenerate({ signal } = {}) {
   const ipPickSelect = el("select", { class: "select", "aria-label": "Exit in use" });
   // One switch for the whole run: every exit is checked on AbuseIPDB before use.
   const repInput = el("input", { type: "checkbox" });
-  ipInputs.push(repInput);
   repInput.addEventListener("change", () => edited());
   const repLimit = el("span", { text: "Only use exits with \u2264 2 AbuseIPDB reports" });
   const repWarn = el("span", { class: "text-warn text-xs", hidden: true,
     text: " \u2014 no key saved (Settings \u203a IP reputation)" });
   let countriesBySource = {};
-  const countryPicker = createCountryPicker({ onChange: () => edited() });
+  let controlsLocked = false;
+  const countryPicker = createCountryPicker({ onChange: () => edited(), disabled: () => controlsLocked });
   const repLine = el("label", { class: "checkline ip-reputation",
     title: "Each exit's address is checked right before a signup uses it; one over the limit is skipped" },
     [repInput, repLimit, repWarn]);
@@ -329,6 +329,12 @@ export function createAutoGenerate({ signal } = {}) {
     const locked = !hydrated || !!busy || live() || disposed;
     for (const input of Object.values(controls)) input.disabled = locked;
     for (const input of ipInputs) input.disabled = locked;
+    // not IP-source checkboxes: locked on their own (writeConfig restores ipInputs from ip_sources)
+    repInput.disabled = locked;
+    if (controlsLocked !== locked) {
+      controlsLocked = locked;
+      countryPicker.setOptions(countriesBySource, ipSources);   // repaint enabled/disabled
+    }
     for (const input of modeInputs) input.disabled = locked || modeRow.hidden;
     ipPickSelect.disabled = locked || pickSlot.hidden || !pickChoices.length;
     targetField.hidden = controls.mode.value !== "goal";

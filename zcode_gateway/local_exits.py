@@ -68,6 +68,8 @@ class LocalExitPool:
         self._check = check
         self._lock = threading.Lock()
         self._down: dict[str, float] = {}
+        self._claimed: set[str] = set()       # exits being checked for a signup right now
+        self.last_rejections: list[str] = []
 
     # ---- reading ------------------------------------------------------------
     def configured(self) -> bool:
@@ -123,19 +125,30 @@ class LocalExitPool:
         ready = self.ready()
         random.shuffle(ready)
         ready.sort(key=lambda e: e["exit_ip"] != prefer_ip)
-        self.last_rejections = []
+        rejections = []
         for exit_ in ready:
-            if accept is not None:
-                ok, why = accept(exit_["exit_ip"])
-                if not ok:
-                    self.last_rejections.append(f"{exit_['exit_ip']}: {why}")
+            ip = exit_["exit_ip"]
+            # reserve it first: concurrent signups must never share one exit
+            with self._lock:
+                if ip in self._claimed or ip in self.used():
                     continue
-            if self._check(exit_["port"]):
-                self.mark_used(exit_["exit_ip"])
-                return exit_
-            log.warning("zc-xray exit %s (port %s) failed its check; skipping it for %d min",
-                        exit_["exit_ip"], exit_["port"], DOWN_SECONDS // 60)
-            self._down[exit_["exit_ip"]] = time.time() + DOWN_SECONDS
+                self._claimed.add(ip)
+            try:
+                if accept is not None:
+                    ok, why = accept(ip)
+                    if not ok:
+                        rejections.append(f"{ip}: {why}")
+                        continue
+                if self._check(exit_["port"]):
+                    self.mark_used(ip)
+                    return exit_
+                log.warning("zc-xray exit %s (port %s) failed its check; skipping it for %d min",
+                            ip, exit_["port"], DOWN_SECONDS // 60)
+                self._down[ip] = time.time() + DOWN_SECONDS
+            finally:
+                with self._lock:
+                    self._claimed.discard(ip)
+        self.last_rejections = rejections
         return None
 
     # ---- manual refresh -----------------------------------------------------
@@ -190,8 +203,8 @@ class LocalExitPool:
         exits = self.exits()
         if not exits:
             return "The zc-xray manifest lists no exits."
-        if getattr(self, "last_rejections", None) and self.ready():
-            return ("No ready zc-xray exit passed the AbuseIPDB check: "
+        if self.last_rejections and self.ready():
+            return ("No ready zc-xray exit matched this run's rules: "
                     + "; ".join(self.last_rejections[:5]))
         used = self.used()
         n_used = sum(e["exit_ip"] in used for e in exits)

@@ -4073,7 +4073,17 @@ class GeneratorManager:
         legacy = config.get("ip_source", "direct")
         legacy = "pool" if legacy in ("proxy", "pool", "socks") else legacy
         sources = list(config.get("ip_sources") or [legacy])
-        if sources == ["pool"] and not self._pool_available():
+        # the profile's own countries and check, set before any exit is looked at; the
+        # Manual signup page's single country must not leak in through `country`
+        snapshot.country = "ALL"
+        snapshot.countries = normalize_countries(config.get("countries") or [])
+        snapshot.reputation_check = bool(config.get("reputation_check", False))
+        if snapshot.reputation_check:
+            try:
+                snapshot._reputation_gate()
+            except VpnUnavailable as e:
+                raise ValueError(str(e)) from None
+        if sources == ["pool"] and not snapshot._pool_available():
             raise ValueError("No proxy candidates available; verify the pool or choose another IP source")
         snapshot.ip_sources = sources
         snapshot.ip_mode = config.get("ip_mode", "spread")
@@ -4082,8 +4092,6 @@ class GeneratorManager:
         snapshot._ip_last = ""
         if snapshot._pick_ip_exit() is None:
             raise ValueError(snapshot.ip_unavailable())
-        snapshot.reputation_check = bool(config.get("reputation_check", False))
-        snapshot.countries = normalize_countries(config.get("countries") or [])
         snapshot.claim, snapshot.claim500, snapshot.claim_start = False, False, True
         snapshot.retries = 0
         background = config.get("browser_display", "background") == "background"
@@ -4339,26 +4347,24 @@ class GeneratorManager:
     def countries_by_source(self) -> dict[str, dict[str, int]]:
         """Usable exits per country for each IP source, for the country picker.
         Never filtered by the current choice, so every option stays visible."""
-        saved, self.countries, self.country = (self.countries, self.country), [], "ALL"
-        try:
-            pool = self._country_counts()
-            local_ready = self.local_exits.ready()
-            cc = self._exit_countries([e["exit_ip"] for e in local_ready])
-            local: dict[str, int] = {}
-            for e in local_ready:
-                k = cc.get(e["exit_ip"], "")
-                if k:
-                    local[k] = local.get(k, 0) + 1
-            out = {"pool": pool, "local": local}
-            for source in self.VPN_SOURCE_IDS:
-                counts: dict[str, int] = {}
-                for e in self._source_exits(source):
-                    if e.get("country"):
-                        counts[e["country"]] = counts.get(e["country"], 0) + 1
-                out[source] = counts
-            return out
-        finally:
-            self.countries, self.country = saved
+        # read-only: never touches self.countries / self.country (a worker may be
+        # launching with them right now)
+        pool = self._country_counts()
+        local_ready = self.local_exits.ready()
+        cc = self._exit_countries([e["exit_ip"] for e in local_ready])
+        local: dict[str, int] = {}
+        for e in local_ready:
+            k = cc.get(e["exit_ip"], "")
+            if k:
+                local[k] = local.get(k, 0) + 1
+        out = {"pool": pool, "local": local}
+        for source in self.VPN_SOURCE_IDS:
+            counts: dict[str, int] = {}
+            for e in self._source_exits(source, ignore_country=True):
+                if e.get("country"):
+                    counts[e["country"]] = counts.get(e["country"], 0) + 1
+            out[source] = counts
+        return out
 
     def _reputation_gate(self):
         """ip -> (ok, reason) for a run with the AbuseIPDB check on."""
@@ -4439,7 +4445,7 @@ class GeneratorManager:
         region = exit_.get("region")
         return f"{exit_['source']}:{region}" if region else exit_["source"]
 
-    def _source_exits(self, source: str) -> list[dict]:
+    def _source_exits(self, source: str, ignore_country: bool = False) -> list[dict]:
         if source == "direct":
             return [{"source": "direct", "label": "My network"}]
         if source == "pin":
@@ -4469,7 +4475,7 @@ class GeneratorManager:
             else:
                 label = f"Surfshark \u00b7 {pool.pick_label(inst)}"
             country = _vpn_country(source, inst)
-            if self._country_set() and country not in self._country_set():
+            if not ignore_country and self._country_set() and country not in self._country_set():
                 continue
             rows.append({"source": source, "region": inst.region, "country": country,
                          "port": inst.port, "label": label})
