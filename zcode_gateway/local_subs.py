@@ -106,7 +106,9 @@ class Subscriptions:
 
     @staticmethod
     def _public(row: dict) -> dict:
-        return {k: v for k, v in row.items() if k != "url"} | {"url": mask(row["url"])}
+        # the id tells apart subscriptions whose URLs end alike (…/list.txt)
+        return {k: v for k, v in row.items() if k != "url"} | {
+            "url": f"{mask(row['url'])} #{row['id'][:4]}"}
 
     def list(self) -> list[dict]:
         return [self._public(r) for r in self._load()]

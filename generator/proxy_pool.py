@@ -1313,10 +1313,12 @@ def pick_verified(tries=30, timeout=8, socks=False, country=None, types=None, sc
         urls = filter_types(urls, types)
     scope = (scope or os.environ.get('ZAI_POOL_SCOPE', '')).strip().lower()
     urls = filter_scope(urls, scope)
-    target_country = (country or os.environ.get('ZAI_PROXY_COUNTRY', '')).strip().upper()
+    # one country or several ("DE,NL"); ALL or empty = any
+    targets = {c.strip() for c in (country or os.environ.get('ZAI_PROXY_COUNTRY', '')).upper().split(',')
+               if c.strip() and c.strip() != 'ALL'}
     if scope == 'local':
-        target_country = ''         # a local tunnel's host says nothing about its exit
-    if target_country and target_country != 'ALL':
+        targets = set()             # a local tunnel's host says nothing about its exit
+    if targets:
         cache = load_country_cache()
         keep = []
         by_url = {e['url']: e for e in good}
@@ -1331,7 +1333,7 @@ def pick_verified(tries=30, timeout=8, socks=False, country=None, types=None, sc
                 cache.update(found)
                 save_country_cache(cache)
         for u in urls:
-            if _country_of(by_url.get(u, {}), cache) == target_country:
+            if _country_of(by_url.get(u, {}), cache) in targets:
                 keep.append(u)
         urls = keep
     if not urls:
@@ -1865,6 +1867,10 @@ def abuse_facts(ips):
     return {ip: cache[ip] for ip in ips if isinstance(cache.get(ip), dict)}
 
 
+_GEO_MISSES: dict = {}
+GEO_RETRY_SECONDS = 1800
+
+
 def countries_for(ips, budget_s=8.0, lookup=None):
     """{ip: 'DE'} for these addresses: the AbuseIPDB cache first (a check already
     returned the country), then the country cache, then a geo lookup for the rest
@@ -1873,13 +1879,18 @@ def countries_for(ips, budget_s=8.0, lookup=None):
     out = {ip: f['country'] for ip, f in abuse_facts(ips).items() if f.get('country')}
     cache = load_country_cache()
     out.update({ip: cache[ip] for ip in ips if ip not in out and cache.get(ip)})
-    unknown = [ip for ip in ips if ip not in out]
+    now = time.time()
+    # pages poll this: an address no provider could place is not asked again for a while
+    unknown = [ip for ip in ips if ip not in out and now - _GEO_MISSES.get(ip, 0) > GEO_RETRY_SECONDS]
     if unknown:
         found = (lookup or geo.lookup_many)(unknown, budget_s=budget_s) or {}
         if found:
             cache.update(found)
             save_country_cache(cache)
             out.update(found)
+        for ip in unknown:
+            if ip not in found:
+                _GEO_MISSES[ip] = now
     return out
 
 

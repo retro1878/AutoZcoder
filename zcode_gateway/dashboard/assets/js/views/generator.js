@@ -7,6 +7,7 @@ import { card, button, badge, metric } from "../core/ui.js";
 import { locateCard, openEnvSetup, ensureEnvironment } from "./generator/setup.js";
 import { can, isHeadless, platform } from "../core/caps.js";
 import { createClaimBatch } from "./claim-batch.js";
+import { createCountryPicker } from "./generator/country-picker.js";
 
 const WORKER_TONE = {
   running: "ok", starting: "warn", exited: "ok", failed: "err", killed: "err",
@@ -154,7 +155,7 @@ export async function mount({ root, signal }) {
       ip_mode: ipMode,
       ip_pick: ipPick,
       proxy_types: controls.ptypes.value,
-      country: controls.country.value,
+      countries: countriesSel,
       pin_proxy: controls.pin.value.trim(),
       browser_display: controls.display.value,
       reputation_check: repCheck,
@@ -203,6 +204,8 @@ export async function mount({ root, signal }) {
   window.addEventListener("beforeunload", warnUnsaved);
 
   let repCheck = false;
+  let countriesSel = [];
+  const countryPicker = createCountryPicker({ onChange: (v) => { countriesSel = v; changed(); } });
   let ipSources = [];
   let ipMode = "spread";
   let ipPick = "";
@@ -218,6 +221,10 @@ export async function mount({ root, signal }) {
 
     const changed = () => { renderIpExits(true); syncVisibility(); saveOptions(); };
     repCheck = !!o.reputation_check;
+    countriesSel = Array.isArray(o.countries) && o.countries.length ? o.countries
+      : (o.country && o.country !== "ALL" ? [o.country] : []);
+    countryPicker.set(countriesSel);
+    countryPicker.setOptions(o.countries_by_source, ipSources);
     const card = (id, label, detail) => {
       const input = el("input", { type: "checkbox", checked: ipSources.includes(id) });
       input.addEventListener("change", () => {
@@ -227,6 +234,7 @@ export async function mount({ root, signal }) {
           return;
         }
         ipSources = input.checked ? [...ipSources, id] : ipSources.filter((s) => s !== id);
+        countryPicker.setOptions(o.countries_by_source, ipSources);
         changed();
       });
       return el("label", { class: "chip", title: detail }, [input, el("span", { text: label })]);
@@ -284,6 +292,7 @@ export async function mount({ root, signal }) {
         card("surfshark", "Surfshark", "Connected Surfshark locations"),
       ]),
       reputationLine(o),
+      countryPicker.node,
       modeRow,
       help,
     ]);
@@ -348,10 +357,6 @@ export async function mount({ root, signal }) {
         ["socks4", "socks4 only (" + ((o.types_counts || {}).socks4 || 0) + ")"],
         ["http", "http(s) only (" + ((o.types_counts || {}).http || 0) + ")"],
       ], o.proxy_types || "socks")),
-      field("country", "Country", select([
-        ["ALL", "Any country"],
-        ...Object.entries(o.countries_available || {}).map(([c, n]) => [c, c + " (" + n + ")"]),
-      ], o.country || "ALL")),
       field("pin", "Pinned proxy", el("input", {
         class: "input input--mono", type: "text", value: o.pin_proxy || "",
         placeholder: "http://ip:port or socks5://…", on: { input: saveOptions },
@@ -409,7 +414,7 @@ export async function mount({ root, signal }) {
       controls.display.title = "";
     }
 
-    for (const key of ["ptypes", "country"]) {
+    for (const key of ["ptypes"]) {
       if (controls[key]) controls[key].closest(".field").hidden = !ipSources.includes("pool");
     }
     if (controls.pin) {

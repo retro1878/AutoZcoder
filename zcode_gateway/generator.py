@@ -1141,6 +1141,30 @@ class GenWorker:
         }
 
 
+def normalize_countries(values) -> list[str]:
+    """Two-letter codes, upper case, unique, at most 30 ('ALL' means any)."""
+    out = []
+    for v in values if isinstance(values, list) else []:
+        c = str(v or "").strip().upper()
+        if len(c) == 2 and c.isalpha() and c not in out:
+            out.append(c)
+    return out[:30]
+
+
+def _vpn_country(source: str, inst) -> str:
+    """Where a VPN exit leaves from: its traced location first (the real exit),
+    then Surfshark's server country, then a Psiphon region (a country code)."""
+    loc = str(getattr(inst, "location", "") or "").upper()
+    if len(loc) == 2 and loc.isalpha():
+        return loc
+    server = (getattr(inst, "extra", None) or {}).get("server") or {}
+    code = str(server.get("countryCode") or "").upper()
+    if len(code) == 2:
+        return code
+    region = str(getattr(inst, "region", "") or "").upper()
+    return region if source == "psiphon" and len(region) == 2 and region.isalpha() else ""
+
+
 def _pick_scraped(pool, **kw):
     """pick_verified() limited to scraped proxies: zc-xray exits are for signups,
     never claims. An older generator folder without `scope` gets the plain pick."""
@@ -2009,7 +2033,9 @@ class GeneratorManager:
         self.ip_pick = ""                   # single mode: "psiphon:DE" | "surfshark:nl-ams"
         self._ip_last = ""
         self.proxy_types = "socks"          # all | socks | socks5 | socks4 | http | csv
-        self.country = "ALL"                # ALL | US | DE | ...
+        self.country = "ALL"                # ALL | US | DE | ... (older single choice)
+        # countries a run may exit from, for every IP source ([] = any)
+        self.countries: list[str] = []
         self.pin_proxy = ""
         self.retries = 5
         self.claim = False                  # legacy invite Global Build (100M) claim on/off
@@ -3523,7 +3549,8 @@ class GeneratorManager:
                       "country", "proxy_types",
                       "pin_proxy", "retries", "claim", "claim500", "claim_start", "headless",
                       "invite_code", "captcha_strategy", "browser_display",
-                      "custom_ai_url", "custom_ai_key", "custom_ai_model", "reputation_check")
+                      "custom_ai_url", "custom_ai_key", "custom_ai_model", "reputation_check",
+                      "countries")
 
     def save_options(self) -> None:
         """Persist dashboard generator options so they survive restarts."""
@@ -3548,6 +3575,7 @@ class GeneratorManager:
             "browser_display": self.browser_display,
             "invite_code": self._invite_code,
             "reputation_check": self.reputation_check,
+            "countries": self.countries,
         }
         try:
             self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -3650,6 +3678,9 @@ class GeneratorManager:
             self.browser_display = kw["browser_display"]
         if isinstance(kw.get("reputation_check"), bool):
             self.reputation_check = kw["reputation_check"]
+        if "countries" in kw and isinstance(kw["countries"], list):
+            self.countries = normalize_countries(kw["countries"])
+            self.country = self.countries[0] if len(self.countries) == 1 else "ALL"
         # manual captcha means a human must see and solve it — a headless browser
         # makes that impossible, so headless is forced off whenever captcha=manual
         if self.captcha == "manual":
@@ -3718,9 +3749,8 @@ class GeneratorManager:
         counts: dict[str, int] = {}
         cache_file = self.data_dir / "ip_country.json"
         cache = {}
-        target_country = str(getattr(self, "country", "ALL") or "ALL").upper()
-        if scope == "local":
-            target_country = "ALL"      # a local tunnel's host says nothing about its exit
+        targets = set() if scope == "local" else self._country_set()
+        target_country = "ALL" if not targets else ",".join(sorted(targets))
         if target_country != "ALL" and cache_file.exists():
             try:
                 raw = json.loads(cache_file.read_text(encoding="utf-8", errors="ignore"))
@@ -3747,7 +3777,7 @@ class GeneratorManager:
                     continue
                 if target_country != "ALL":
                     m = re.search(r"://(?:[^@/]+@)?([^:/]+)", v)
-                    if not m or cache.get(m.group(1), "") != target_country:
+                    if not m or cache.get(m.group(1), "") not in targets:
                         continue
                 scheme = v.split("://", 1)[0].lower()
                 counts[scheme] = counts.get(scheme, 0) + 1
@@ -3787,6 +3817,8 @@ class GeneratorManager:
                     self.normalize_proxy_types(self.proxy_types), tc["all"]),
                 "local_available": len(self.local_exits.ready()),
                 "reputation_check": self.reputation_check,
+                "countries": self.countries,
+                "countries_by_source": self.countries_by_source(),
                 "reputation_label": self.reputation_label(),
                 "reputation_key_set": bool(self.checker.extra_env.get("ZAI_ABUSEIPDB_KEY")),
                 "local_configured": self.local_exits.configured(),
@@ -3985,7 +4017,7 @@ class GeneratorManager:
                 except VpnUnavailable as exc:
                     return {"error": str(exc)}
                 w = GenWorker(name, [self.python_exe, "-u", "main.py", "1"], env,
-                              self.gen_dir, on_exit=self._worker_done)
+                              self.gen_dir, on_exit=self._worker_finished)
                 launch.append(w)
             self.workers.update((worker.name, worker) for worker in launch)
         for worker in launch:
@@ -4051,6 +4083,7 @@ class GeneratorManager:
         if snapshot._pick_ip_exit() is None:
             raise ValueError(snapshot.ip_unavailable())
         snapshot.reputation_check = bool(config.get("reputation_check", False))
+        snapshot.countries = normalize_countries(config.get("countries") or [])
         snapshot.claim, snapshot.claim500, snapshot.claim_start = False, False, True
         snapshot.retries = 0
         background = config.get("browser_display", "background") == "background"
@@ -4093,7 +4126,7 @@ class GeneratorManager:
         private.mkdir(mode=0o700, exist_ok=True)
         env["ZAI_AUTO_ROUTE_FILE"] = str(private / (name + ".json"))
         worker = GenWorker(name, [self.python_exe, "-u", "main.py", "1"], env,
-                           self.gen_dir, on_exit=self._worker_done)
+                           self.gen_dir, on_exit=self._worker_finished)
         with self._lock:
             if self._closed.is_set():
                 raise ValueError("Generator is shut down")
@@ -4191,7 +4224,7 @@ class GeneratorManager:
             "ZAI_OUTPUT_DIR": str(self.data_dir),
             "ZAI_PROXY": "0", "ZAI_USE_POOL": "0", "ZAI_SOCKS_ONLY": "0",
             "ZAI_REQUIRE_PROXY": "0",
-            "ZAI_PROXY_COUNTRY": self.country or "ALL",
+            "ZAI_PROXY_COUNTRY": ",".join(sorted(self._country_set())) or "ALL",
             "ZAI_MANUAL": "1" if self.captcha == "manual" else "0",
             # Windows background is native headless; Linux background uses
             # headed Chromium on a private Xvfb screen instead.
@@ -4239,6 +4272,8 @@ class GeneratorManager:
             raise VpnUnavailable(self.ip_unavailable())
         source = exit_pick["source"]
         rep = self._reputation_gate() if self.reputation_check else None
+        if rep:
+            env["ZAI_REPUTATION"] = "1"     # the pool worker checks its picks; the outcome log reads it
         if source == "pool":
             env["ZAI_USE_POOL"] = "1"
             env["ZAI_POOL_SCOPE"] = "external"
@@ -4252,7 +4287,8 @@ class GeneratorManager:
                 env["ZAI_PROXY_TYPES"] = ",".join(schemes)
         elif source == "local":
             # checked end to end and recorded as spent before the worker starts
-            exit_ = self.local_exits.take(prefer_ip=exit_pick.get("region", ""), accept=rep)
+            exit_ = self.local_exits.take(prefer_ip=exit_pick.get("region", ""),
+                                          accept=self._local_accept(rep))
             if exit_ is None:
                 raise VpnUnavailable(self.local_exits.unavailable())
             env["ZAI_PROXY"] = f"socks5://127.0.0.1:{exit_['port']}"
@@ -4269,6 +4305,60 @@ class GeneratorManager:
             env["ZAI_REQUIRE_PROXY"] = "1"
             env["_GW_WORKER_ROUTE_LABEL"] = exit_pick["label"]
         return env
+
+    # ---- countries ------------------------------------------------------------
+    def _country_set(self) -> set[str]:
+        if self.countries:
+            return set(self.countries)
+        legacy = str(getattr(self, "country", "ALL") or "ALL").upper()
+        return set() if legacy == "ALL" else {legacy}
+
+    def _exit_countries(self, ips: list[str]) -> dict[str, str]:
+        """{ip: 'DE'} from the caches and the free geo lookup (never AbuseIPDB)."""
+        if not ips:
+            return {}
+        try:
+            return self._proxy_pool().countries_for(ips)
+        except Exception:
+            log.warning("country lookup failed", exc_info=True)
+            return {}
+
+    def _local_accept(self, rep):
+        """zc-xray gate for one pick: the run's countries, then its AbuseIPDB check."""
+        targets = self._country_set()
+        if not targets:
+            return rep
+
+        def accept(ip):
+            cc = self._exit_countries([ip]).get(ip, "")
+            if cc not in targets:
+                return False, f"exit in {cc or 'an unknown country'}"
+            return rep(ip) if rep else (True, "")
+        return accept
+
+    def countries_by_source(self) -> dict[str, dict[str, int]]:
+        """Usable exits per country for each IP source, for the country picker.
+        Never filtered by the current choice, so every option stays visible."""
+        saved, self.countries, self.country = (self.countries, self.country), [], "ALL"
+        try:
+            pool = self._country_counts()
+            local_ready = self.local_exits.ready()
+            cc = self._exit_countries([e["exit_ip"] for e in local_ready])
+            local: dict[str, int] = {}
+            for e in local_ready:
+                k = cc.get(e["exit_ip"], "")
+                if k:
+                    local[k] = local.get(k, 0) + 1
+            out = {"pool": pool, "local": local}
+            for source in self.VPN_SOURCE_IDS:
+                counts: dict[str, int] = {}
+                for e in self._source_exits(source):
+                    if e.get("country"):
+                        counts[e["country"]] = counts.get(e["country"], 0) + 1
+                out[source] = counts
+            return out
+        finally:
+            self.countries, self.country = saved
 
     def _reputation_gate(self):
         """ip -> (ok, reason) for a run with the AbuseIPDB check on."""
@@ -4361,8 +4451,13 @@ class GeneratorManager:
                 return [{"source": "pool", "label": "Proxy pool"}]
             return []
         if source == "local":
+            ready = self.local_exits.ready()
+            countries = self._exit_countries([e["exit_ip"] for e in ready])
+            targets = self._country_set()
             return [{"source": "local", "region": e["exit_ip"], "port": e["port"],
-                     "label": f"zc-xray · {e['exit_ip']}"} for e in self.local_exits.ready()]
+                     "country": countries.get(e["exit_ip"], ""),
+                     "label": f"zc-xray · {e['exit_ip']}"} for e in ready
+                    if not targets or countries.get(e["exit_ip"], "") in targets]
         pool = getattr(self, source, None)
         if pool is None:
             return []
@@ -4373,7 +4468,10 @@ class GeneratorManager:
                 label = f"Psiphon \u00b7 {place} ({inst.region})"
             else:
                 label = f"Surfshark \u00b7 {pool.pick_label(inst)}"
-            rows.append({"source": source, "region": inst.region,
+            country = _vpn_country(source, inst)
+            if self._country_set() and country not in self._country_set():
+                continue
+            rows.append({"source": source, "region": inst.region, "country": country,
                          "port": inst.port, "label": label})
         return rows
 
@@ -4440,6 +4538,98 @@ class GeneratorManager:
             pool = getattr(self, kind, None)
             if pool is not None:
                 pool.autostart()
+
+    OUTCOMES_FILE = "exit_outcomes.jsonl"
+
+    def _worker_finished(self, w: GenWorker) -> None:
+        try:
+            self._worker_done(w)
+        finally:
+            try:
+                self._record_outcome(w)
+            except Exception:
+                log.warning("could not record the signup outcome", exc_info=True)
+
+    def _record_outcome(self, w: GenWorker) -> None:
+        """One line per created account: where it signed up from and whether it got a
+        plan. No email, no lookups: the facts about the exit come from the caches
+        when the summary is read."""
+        if w.stopped or not w.email:
+            return
+        import ipaddress
+        env, label = w.env, (w.route_label or "")
+
+        def host_of(url):
+            m = re.search(r"://(?:[^@/]+@)?([^:/]+)", url or "")
+            return m.group(1) if m else ""
+
+        if env.get("ZAI_USE_POOL") == "1":
+            source, ip = "pool", host_of(w.proxy)
+        elif label.startswith("zc-xray"):
+            source, ip = "local", label.rsplit(" ", 1)[-1]
+        elif env.get("ZAI_PROXY", "0") in ("", "0"):
+            source, ip = "direct", ""
+        elif label:
+            source = "psiphon" if label.startswith("Psiphon") else "surfshark" if label.startswith("Surfshark") else "vpn"
+            ip = label.rsplit(" ", 1)[-1]
+        else:
+            source, ip = "pin", host_of(env.get("ZAI_PROXY", ""))
+        try:
+            ipaddress.ip_address(ip)
+        except ValueError:
+            ip = ""                      # a VPN exit traced only when the run checks reputation
+        row = {"ts": round(time.time()), "source": source, "ip": ip,
+               "plan": bool(w.start_plan or w.starter),
+               "reputation_check": env.get("ZAI_REPUTATION") == "1"}
+        with self._lock:
+            with open(self.data_dir / self.OUTCOMES_FILE, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+
+    def outcomes_summary(self, limit: int = 500) -> dict:
+        """Signups and plans grouped by what we know about their exit (cached facts only)."""
+        try:
+            lines = (self.data_dir / self.OUTCOMES_FILE).read_text(encoding="utf-8").splitlines()[-limit:]
+        except OSError:
+            lines = []
+        rows = []
+        for line in lines:
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+        pool = self._proxy_pool()
+        ips = [r["ip"] for r in rows if r.get("ip")]
+        facts = pool.abuse_facts(ips)
+        countries = pool.load_country_cache()
+
+        def bucket(n, edges):
+            if n is None:
+                return "not scored"
+            for hi, name in edges:
+                if n <= hi:
+                    return name
+            return edges[-1][1]
+
+        groups: dict[str, dict[str, list[int]]] = {k: {} for k in
+                                                   ("source", "usage", "reports", "confidence", "country")}
+        for r in rows:
+            f = facts.get(r.get("ip") or "", {})
+            keys = {
+                "source": r.get("source", "?"),
+                "usage": f.get("usage") or ("not scored" if not f else "unknown"),
+                "reports": bucket(f.get("reports") if f else None,
+                                  [(0, "0"), (2, "1-2"), (10, "3-10"), (10 ** 9, "over 10")]),
+                "confidence": bucket(f.get("confidence") if "confidence" in f else None,
+                                     [(0, "0"), (25, "1-25"), (50, "26-50"), (100, "51-100")]),
+                "country": (f.get("country") or countries.get(r.get("ip") or "", "") or "unknown"),
+            }
+            for g, k in keys.items():
+                cell = groups[g].setdefault(k, [0, 0])
+                cell[0] += 1
+                cell[1] += 1 if r.get("plan") else 0
+        return {"total": len(rows), "with_plan": sum(1 for r in rows if r.get("plan")),
+                "groups": {g: sorted(({"key": k, "signups": v[0], "plans": v[1]} for k, v in d.items()),
+                                     key=lambda x: -x["signups"]) for g, d in groups.items()}}
 
     def _worker_done(self, w: GenWorker):
         if w.stopped or self._closed.is_set():

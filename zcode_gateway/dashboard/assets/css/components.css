@@ -1139,3 +1139,13 @@
 .text-sm { font-size: var(--text-sm); }
 .text-xs { font-size: var(--text-xs); }
 .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Country picker next to IP sources (Manual signup, Auto Generate) */
+.country-picker { position: relative; display: inline-block; }
+.country-picker__summary { cursor: pointer; list-style: none; min-width: 200px; }
+.country-picker__summary::-webkit-details-marker { display: none; }
+.country-picker__list {
+  position: absolute; z-index: 30; top: calc(100% + 4px); left: 0; min-width: 260px;
+  max-height: 300px; overflow: auto; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow-md);
+}

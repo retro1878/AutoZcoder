@@ -1801,6 +1801,7 @@ def _auto_public(controller, manager=None) -> dict:
                         manager.normalize_proxy_types(manager.proxy_types), 0),
                     local_available=len(manager.local_exits.ready()),
                     reputation_label=manager.reputation_label(),
+                    countries_by_source=manager.countries_by_source(),
                     reputation_key_set=bool(manager.checker.extra_env.get("ZAI_ABUSEIPDB_KEY")),
                     workers=manager.auto_worker_public(status.get("id", "")))
     return body
@@ -2081,6 +2082,12 @@ async def local_subs_remove(sub_id: str, request: Request, key: str = Depends(ad
 async def local_subs_recheck(request: Request, key: str = Depends(admin_key)) -> dict:
     """Fetch every subscription again and record what each lists now."""
     return {"subscriptions": await asyncio.to_thread(_generator(request).local_subs.recheck)}
+
+
+@router.get("/admin/dash/exit-outcomes")
+async def exit_outcomes(request: Request, key: str = Depends(admin_key)) -> dict:
+    """Signups and plans by source, usage type, reports, confidence and country."""
+    return await asyncio.to_thread(_generator(request).outcomes_summary)
 
 
 @router.get("/admin/dash/reputation")

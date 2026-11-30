@@ -3,6 +3,7 @@ import { toast } from "../core/toast.js";
 import { api } from "../core/api.js";
 import { card, button, stateBadge, badge } from "../core/ui.js";
 import { can, platform } from "../core/caps.js";
+import { createCountryPicker } from "./generator/country-picker.js";
 
 const PATH = "/admin/dash/generator/auto";
 const VPN_SOURCES = ["psiphon", "surfshark"];
@@ -10,7 +11,7 @@ const SOURCES = ["pool", "local", "direct", "pin", ...VPN_SOURCES];
 const DEFAULTS = {
   mode: "goal", target: 20, attempt_limit: 100, concurrency: 1,
   cooldown_seconds: 60, ip_source: "direct", ip_sources: [], ip_mode: "spread", ip_pick: "",
-  captcha: "ai", browser_display: "background", reputation_check: false,
+  captcha: "ai", browser_display: "background", reputation_check: false, countries: [],
   timeout_seconds: 900, failure_limit: 5,
 };
 const TERMINAL = new Set(["idle", "completed", "stopped", "failed"]);
@@ -145,6 +146,7 @@ export function createAutoGenerate({ signal } = {}) {
         return;
       }
       ipSources = input.checked ? [...ipSources, value] : ipSources.filter((source) => source !== value);
+      countryPicker.setOptions(countriesBySource, ipSources);
       renderIpExits(true);
       edited();
     });
@@ -165,6 +167,8 @@ export function createAutoGenerate({ signal } = {}) {
   const repLimit = el("span", { text: "Only use exits with \u2264 2 AbuseIPDB reports" });
   const repWarn = el("span", { class: "text-warn text-xs", hidden: true,
     text: " \u2014 no key saved (Settings \u203a IP reputation)" });
+  let countriesBySource = {};
+  const countryPicker = createCountryPicker({ onChange: () => edited() });
   const repLine = el("label", { class: "checkline ip-reputation",
     title: "Each exit's address is checked right before a signup uses it; one over the limit is skipped" },
     [repInput, repLimit, repWarn]);
@@ -213,6 +217,7 @@ export function createAutoGenerate({ signal } = {}) {
       chip("surfshark", "Surfshark", "Rotates connected Surfshark locations"),
     ]),
     repLine,
+    countryPicker.node,
     modeRow,
     ipHelp,
   ]);
@@ -290,7 +295,7 @@ export function createAutoGenerate({ signal } = {}) {
       ip_sources: [...ipSources], ip_mode: ipMode, ip_pick: ipPick,
       captcha: controls.captcha.value || DEFAULTS.captcha,
       browser_display: controls.browser_display.value || DEFAULTS.browser_display,
-      reputation_check: repInput.checked };
+      reputation_check: repInput.checked, countries: countryPicker.get() };
     for (const key of ["target", "attempt_limit", "concurrency", "cooldown_seconds", "timeout_seconds", "failure_limit"]) {
       config[key] = Number(controls[key].value);
     }
@@ -300,6 +305,7 @@ export function createAutoGenerate({ signal } = {}) {
   function canonical(config) {
     const value = { ...DEFAULTS, ...config };
     value.ip_sources = [...(value.ip_sources || [])].sort();
+    value.countries = [...(value.countries || [])].sort();
     return value;
   }
   function writeConfig(config) {
@@ -311,6 +317,7 @@ export function createAutoGenerate({ signal } = {}) {
     ipMode = config.ip_mode === "single" ? "single" : "spread";
     ipPick = config.ip_pick || "";
     repInput.checked = !!config.reputation_check;
+    countryPicker.set(config.countries || []);
     for (const input of ipInputs) input.checked = ipSources.includes(input.value);
     for (const input of modeInputs) input.checked = input.value === ipMode;
     renderIpExits();
@@ -355,6 +362,8 @@ export function createAutoGenerate({ signal } = {}) {
     localLabel.textContent = "zc-xray exits (" + (data.local_available || 0) + ")";
     repLimit.textContent = "Only use exits with " + (data.reputation_label || "\u2264 2 AbuseIPDB reports");
     repWarn.hidden = !!data.reputation_key_set;
+    countriesBySource = data.countries_by_source || {};
+    countryPicker.setOptions(countriesBySource, ipSources);
     if (!hydrated) {
       writeConfig(data.config);
       hydrated = true;

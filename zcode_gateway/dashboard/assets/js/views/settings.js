@@ -8,6 +8,7 @@ import { card, button } from "../core/ui.js";
 import { can, why, platform } from "../core/caps.js";
 import { checkNow as checkForUpdates } from "../core/updates.js";
 import { createReputationCard } from "./proxy/reputation.js";
+import { createOutcomesCard } from "./proxy/outcomes.js";
 
 // [path, kind, label, help, opts]  kind: bool | enum | model | int | float | text
 const SECTIONS = [
@@ -295,6 +296,8 @@ export async function mount({ root, signal }) {
     // saves on its own, so it sits outside the settings form and its dirty tracking
     const reputation = createReputationCard();
     reputation.load();
+    const outcomes = createOutcomesCard();
+    outcomes.load();
     fill(root, el("div", { class: "stack" }, [
       el("div", { class: "row" }, [
         search,
@@ -322,6 +325,7 @@ export async function mount({ root, signal }) {
         ]),
       ]),
       reputation.node,
+      outcomes.node,
       bar,
     ]));
 

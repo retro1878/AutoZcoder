@@ -30,6 +30,8 @@ const SECTIONS = [
       { name: "proxy", title: "Proxy pool", poll: 3000, load: () => import("./views/proxy.js") },
       { name: "ip-routes/zc-xray", title: "zc-xray", poll: 10000,
         load: () => import("./views/generator/zc-xray.js") },
+      { name: "ip-routes/relays", title: "Edge relays", poll: 0,
+        load: () => import("./views/proxy/relays-page.js") },
       ...[["psiphon", "Psiphon"], ["surfshark", "Surfshark"]].map(([provider, title]) => ({
         name: "ip-routes/" + provider, title, poll: 3000,
         load: async () => {

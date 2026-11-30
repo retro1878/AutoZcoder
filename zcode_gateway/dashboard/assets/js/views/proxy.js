@@ -1,11 +1,10 @@
-// Proxy tools: the scraper/checker, pool maintenance, health, and edge relays.
+// Proxy pool: the scraper/checker, pool maintenance and health (scraped proxies for signups).
 
 import { el, fill } from "../core/dom.js";
 import { api } from "../core/api.js";
 import { toast } from "../core/toast.js";
 import { card, button, metric } from "../core/ui.js";
 import { locateCard } from "./generator/setup.js";
-import { createRelaysCard } from "./proxy/relays.js";
 import { createSourcesCard } from "./proxy/sources.js";
 import { num, duration } from "../core/format.js";
 
@@ -30,7 +29,6 @@ const COUNTERS = [
 export async function mount({ root, signal }) {
   let built = false;
   const loadWarning = el("div", { class: "notice notice--warn", role: "status", hidden: true });
-  const relays = createRelaysCard();
   const sources = createSourcesCard(() => load());
 
   const autoToggle = el("input", { class: "switch__input", type: "checkbox" });
@@ -218,10 +216,9 @@ export async function mount({ root, signal }) {
     });
 
     fill(root, el("div", { class: "stack" }, [
-      loadWarning, checker, sources.node, maintenance, relays.node,
+      loadWarning, checker, sources.node, maintenance,
     ]));
     applyPreset("balanced");
-    relays.refresh();
     loadAutoVerify();
     built = true;
   }

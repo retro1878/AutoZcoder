@@ -80,16 +80,30 @@ def test_add_saves_only_a_usable_subscription_and_masks_it(tmp_path):
     subs = local_subs.Subscriptions(tmp_path, fetch=fetch)
     ok = subs.add("https://good.example/sub?token=SECRETabcd")
     assert ok["ok"] and ok["subscription"]["usable"] == 3
-    assert ok["subscription"]["url"] == "https://good.example/…abcd"
+    assert ok["subscription"]["url"].startswith("https://good.example/…abcd #")
     assert "SECRET" not in json.dumps(subs.list())
     bad = subs.add("https://empty.example/s")
     assert not bad["ok"] and "No usable links" in bad["error"] and "1 hysteria2" in bad["error"]
     assert "refused" in subs.add("https://down.example/s")["error"]
     assert not subs.add("ftp://x/y")["ok"]
     assert "already" in subs.add("https://good.example/sub?token=SECRETabcd")["error"]
-    assert [s["url"] for s in subs.list()] == ["https://good.example/…abcd"]   # only the good one saved
+    assert [s["url"][:26] for s in subs.list()] == ["https://good.example/…abcd"]   # only the good one saved
 
     bodies["https://good.example/sub?token=SECRETabcd"] = None             # it breaks later
     row = subs.recheck()[0]
     assert row["error"] and row["usable"] == 3                             # kept, marked failing
     assert subs.remove(row["id"]) and subs.list() == []
+
+
+def test_an_unplaceable_address_is_not_looked_up_on_every_poll(tmp_path):
+    proxy_pool.set_output_dir(str(tmp_path))
+    proxy_pool._GEO_MISSES.clear()
+    asked = []
+
+    def geo(ips, budget_s):
+        asked.extend(ips)
+        return {}
+
+    for _ in range(3):
+        assert proxy_pool.countries_for(["9.9.9.9"], lookup=geo) == {}
+    assert asked == ["9.9.9.9"]

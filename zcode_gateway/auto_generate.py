@@ -25,6 +25,7 @@ DEFAULT_CONFIG = {
     "timeout_seconds": 900, "failure_limit": 5,
     "browser_display": "background",
     "reputation_check": False,
+    "countries": [],
 }
 IP_SOURCES = ("pool", "local", "direct", "pin", "psiphon", "surfshark")
 _BOUNDS = {
@@ -81,6 +82,11 @@ def validate_config(config):
         raise ValueError("invalid ip_sources")
     if len(set(selected)) != len(selected):
         raise ValueError("duplicate ip_sources")
+    countries = value["countries"]
+    if (not isinstance(countries, list) or len(countries) > 30
+            or any(not isinstance(c, str) or len(c) != 2 or not c.isalpha() for c in countries)):
+        raise ValueError("countries must be a list of two-letter country codes")
+    value["countries"] = [c.upper() for c in dict.fromkeys(countries)]
     if not isinstance(value["reputation_check"], bool):
         raise ValueError("reputation_check must be true or false")
     if not isinstance(value["ip_pick"], str) or len(value["ip_pick"]) > 64:
