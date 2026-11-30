@@ -1399,6 +1399,9 @@ def _generator_for_state(state):
         from .local_exits import LocalExitPool
         mgr.local_exits = LocalExitPool(getattr(gc, "local_exits_manifest", "") or None, data_dir,
                                         refresh_unit=getattr(gc, "local_exits_refresh_unit", ""))
+        mgr.local_exits.country_of = lambda ips: mgr._proxy_pool().countries_for(ips)
+        from .local_subs import Subscriptions
+        mgr.local_subs = Subscriptions(data_dir)
         existing_setup = getattr(state, "_env_setup", None)
         if existing_setup is not None:
             mgr.env_setup = existing_setup
@@ -1797,7 +1800,7 @@ def _auto_public(controller, manager=None) -> dict:
                     pool_available=manager._types_counts("external").get(
                         manager.normalize_proxy_types(manager.proxy_types), 0),
                     local_available=len(manager.local_exits.ready()),
-                    reputation_max=int(manager.checker.extra_env.get("ZAI_ABUSE_MAX", "2") or 2),
+                    reputation_label=manager.reputation_label(),
                     reputation_key_set=bool(manager.checker.extra_env.get("ZAI_ABUSEIPDB_KEY")),
                     workers=manager.auto_worker_public(status.get("id", "")))
     return body
@@ -2019,14 +2022,19 @@ async def generator_proxies_run(request: Request, body: dict = Body(default={}),
 def _reputation_env(rep) -> dict[str, str]:
     """What proxy_pool.py needs for `reputation` (and for the check after `all`)."""
     return {"ZAI_ABUSEIPDB_KEY": rep.abuseipdb_key or "",
+            "ZAI_ABUSE_MODE": rep.limit_mode,
             "ZAI_ABUSE_MAX": str(rep.max_reports),
+            "ZAI_ABUSE_MAX_CONFIDENCE": str(rep.max_confidence),
+            "ZAI_ABUSE_SKIP_DATACENTER": "1" if rep.skip_datacenter else "0",
             "ZAI_REPUTATION_AFTER": "1" if rep.after_scrape else "0"}
 
 
 def _reputation_view(rep) -> dict:
     key = rep.abuseipdb_key or ""
     return {"key_set": bool(key), "key_hint": key[-4:] if len(key) >= 8 else "",
-            "max_reports": rep.max_reports, "after_scrape": rep.after_scrape}
+            "limit_mode": rep.limit_mode, "max_reports": rep.max_reports,
+            "max_confidence": rep.max_confidence, "skip_datacenter": rep.skip_datacenter,
+            "after_scrape": rep.after_scrape}
 
 
 @router.get("/admin/dash/local-exits")
@@ -2042,6 +2050,37 @@ async def local_exits_refresh(request: Request, key: str = Depends(admin_key)) -
     if "error" in result:
         raise HTTPException(status_code=409, detail=result["error"])
     return result
+
+
+@router.get("/admin/dash/local-exits/subscriptions")
+async def local_subs_list(request: Request, key: str = Depends(admin_key)) -> dict:
+    """zc-xray's subscriptions, URLs masked (they carry secret tokens)."""
+    return {"subscriptions": await asyncio.to_thread(_generator(request).local_subs.list)}
+
+
+@router.post("/admin/dash/local-exits/subscriptions")
+async def local_subs_add(request: Request, body: dict = Body(...), key: str = Depends(admin_key)) -> dict:
+    """Fetch and check a subscription; it is saved only if it lists usable links."""
+    url = body.get("url")
+    if not isinstance(url, str) or not url.strip() or len(url) > 2000:
+        raise HTTPException(status_code=400, detail="url must be a subscription URL")
+    result = await asyncio.to_thread(_generator(request).local_subs.add, url)
+    if not result["ok"]:
+        raise HTTPException(status_code=422, detail=result["error"])
+    return result
+
+
+@router.delete("/admin/dash/local-exits/subscriptions/{sub_id}")
+async def local_subs_remove(sub_id: str, request: Request, key: str = Depends(admin_key)) -> dict:
+    if not await asyncio.to_thread(_generator(request).local_subs.remove, sub_id):
+        raise HTTPException(status_code=404, detail="no such subscription")
+    return {"ok": True}
+
+
+@router.post("/admin/dash/local-exits/subscriptions/recheck")
+async def local_subs_recheck(request: Request, key: str = Depends(admin_key)) -> dict:
+    """Fetch every subscription again and record what each lists now."""
+    return {"subscriptions": await asyncio.to_thread(_generator(request).local_subs.recheck)}
 
 
 @router.get("/admin/dash/reputation")
@@ -2080,10 +2119,20 @@ async def reputation_put(request: Request, body: dict = Body(...),
         if isinstance(mr, bool) or not isinstance(mr, int) or not 0 <= mr <= 1000:
             raise HTTPException(status_code=400, detail="max_reports must be a whole number 0-1000")
         new["max_reports"] = mr
-    if "after_scrape" in body:
-        if not isinstance(body["after_scrape"], bool):
-            raise HTTPException(status_code=400, detail="after_scrape must be true or false")
-        new["after_scrape"] = body["after_scrape"]
+    for flag in ("after_scrape", "skip_datacenter"):
+        if flag in body:
+            if not isinstance(body[flag], bool):
+                raise HTTPException(status_code=400, detail=f"{flag} must be true or false")
+            new[flag] = body[flag]
+    if "limit_mode" in body:
+        if body["limit_mode"] not in ("reports", "confidence"):
+            raise HTTPException(status_code=400, detail="limit_mode must be reports or confidence")
+        new["limit_mode"] = body["limit_mode"]
+    if "max_confidence" in body:
+        mc = body["max_confidence"]
+        if isinstance(mc, bool) or not isinstance(mc, int) or not 0 <= mc <= 100:
+            raise HTTPException(status_code=400, detail="max_confidence must be a whole number 0-100")
+        new["max_confidence"] = mc
     rep = ReputationConfig(**new)
     raw["reputation"] = rep.model_dump()
     _atomic_write_yaml(cfg_path, raw)

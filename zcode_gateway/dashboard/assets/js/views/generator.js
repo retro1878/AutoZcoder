@@ -296,11 +296,11 @@ export async function mount({ root, signal }) {
   function reputationLine(o) {
     const input = el("input", { type: "checkbox", checked: repCheck });
     input.addEventListener("change", () => { repCheck = input.checked; changed(); });
-    const limit = "\u2264 " + (o.reputation_max ?? 2) + " reports";
+    const limit = o.reputation_label || "\u2264 2 AbuseIPDB reports";
     return el("label", { class: "checkline ip-reputation",
       title: "Each exit's address is checked right before a signup uses it; one over the limit is skipped" }, [
       input,
-      el("span", { text: "Only use exits with " + limit + " on AbuseIPDB" }),
+      el("span", { text: "Only use exits with " + limit }),
       o.reputation_key_set ? null
         : el("span", { class: "text-warn text-xs", text: " \u2014 no key saved (Settings \u203a IP reputation)" }),
     ]);
@@ -341,7 +341,7 @@ export async function mount({ root, signal }) {
         ["auto", "auto — CV + AI vote"], ["ai", "ai — AI judge only"], ["classic", "classic — CV solver"],
       ], o.captcha_strategy || "auto"), "How the solver picks the drag distance."),
       ipField(o),
-      field("ptypes", "Proxy types", select([
+      field("ptypes", "Proxy pool: proxy types", select([
         ["all", "All types (" + ((o.types_counts || {}).all || 0) + ")"],
         ["socks", "socks4 + socks5 (" + ((o.types_counts || {}).socks || 0) + ")"],
         ["socks5", "socks5 only (" + ((o.types_counts || {}).socks5 || 0) + ")"],

@@ -5,11 +5,18 @@ import { api } from "../../core/api.js";
 import { toast, confirmDialog } from "../../core/toast.js";
 import { card, table, badge, metric, button, logPane } from "../../core/ui.js";
 import { num, relative } from "../../core/format.js";
+import { createSubsCard } from "./zc-xray-subs.js";
 
 const TONE = { ready: "ok", used: "", down: "err", "not listening": "warn" };
+// "DE" -> flag emoji + code (Windows shows the two letters instead of a flag)
+const flag = (cc) => !/^[A-Z]{2}$/.test(cc || "") ? "—"
+  : String.fromCodePoint(...[...cc].map((c) => 0x1f1e6 + c.charCodeAt(0) - 65)) + " " + cc;
 
 export async function mount({ root, signal }) {
   const log = logPane({ height: "260px" });
+  // created once, so the 10 s page refresh never wipes a URL being typed
+  const subs = createSubsCard();
+  subs.load();
   const refreshButton = button({ label: "Refresh exits now", icon: "refresh", variant: "primary",
     onClick: requestRefresh });
   const refreshNote = el("span", { class: "muted text-sm" });
@@ -46,8 +53,11 @@ export async function mount({ root, signal }) {
     try { st = await api.get("/admin/dash/local-exits", { signal }); }
     catch (e) { fill(root, card({ title: "zc-xray exits", body: el("p", { text: e.message }) })); return; }
     if (!st.configured) {
-      fill(root, card({ title: "zc-xray exits", desc: "Managed externally by zc-xray-refresh.",
-        body: el("p", { class: "muted", text: st.reason }) }));
+      fill(root, el("div", { class: "stack" }, [
+        card({ title: "zc-xray exits", desc: "Managed externally by zc-xray-refresh.",
+          body: el("p", { class: "muted", text: st.reason }) }),
+        subs.node,
+      ]));
       return;
     }
     paintRefresh(st.refresh);
@@ -69,11 +79,11 @@ export async function mount({ root, signal }) {
             metric({ label: "Exits from", value: relative(st.refreshed_at * 1000) }),
           ]),
           table({
-            columns: [{ label: "Port" }, { label: "Exit IP" }, { label: "Protocol" },
+            columns: [{ label: "Port" }, { label: "Exit IP" }, { label: "Country" }, { label: "Protocol" },
               { label: "Latency", align: "right" }, { label: "State" }],
             rows: st.exits,
             render: (e) => [
-              String(e.port), el("span", { class: "mono", text: e.exit_ip }), e.protocol || "—",
+              String(e.port), el("span", { class: "mono", text: e.exit_ip }), flag(e.country), e.protocol || "—",
               e.latency_s == null ? "—" : Number(e.latency_s).toFixed(2) + " s",
               el("span", {}, [badge(e.state, TONE[e.state] || ""),
                 e.used_at ? el("span", { class: "faint text-xs", text: " " + relative(e.used_at * 1000) }) : null]),
@@ -82,6 +92,7 @@ export async function mount({ root, signal }) {
           }),
         ]),
       }),
+      subs.node,
       card({ title: "Last refresh output", body: log.node }),
     ]));
   }

@@ -438,8 +438,14 @@ class ReputationConfig(BaseModel):
 
     The key is a secret: the dashboard only ever shows its last four characters."""
     abuseipdb_key: str = ""
-    # a proxy whose exit has more reports than this is removed
+    # "reports": at most max_reports reports in 90 days (strict);
+    # "confidence": AbuseIPDB's 0-100 score at most max_confidence (looser: it weighs
+    # how recent the reports are and how many people filed them)
+    limit_mode: str = "reports"
     max_reports: int = Field(default=2, ge=0)
+    max_confidence: int = Field(default=25, ge=0, le=100)
+    # also skip addresses AbuseIPDB labels Data Center/Web Hosting/Transit
+    skip_datacenter: bool = False
     # score the whole scraped pool at the end of every "Scrape + verify"; off by
     # default: it spends hundreds of lookups, while a run's check spends one per use
     after_scrape: bool = False

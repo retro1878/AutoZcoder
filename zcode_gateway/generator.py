@@ -1953,7 +1953,9 @@ class GeneratorManager:
         # zc-xray exits (IP source "local"): read from zc-xray's manifest, never
         # from the proxy pool. The dashboard sets the manifest path from config.
         from .local_exits import LocalExitPool
+        from .local_subs import Subscriptions
         self.local_exits = LocalExitPool(None, self.data_dir)
+        self.local_subs = Subscriptions(self.data_dir)
         # per run: check every exit on AbuseIPDB right before a signup uses it
         self.reputation_check = False
         # Prefetched claim tickets (0 = off): the minter thread lives as long
@@ -3785,7 +3787,7 @@ class GeneratorManager:
                     self.normalize_proxy_types(self.proxy_types), tc["all"]),
                 "local_available": len(self.local_exits.ready()),
                 "reputation_check": self.reputation_check,
-                "reputation_max": int(self.checker.extra_env.get("ZAI_ABUSE_MAX", "2") or 2),
+                "reputation_label": self.reputation_label(),
                 "reputation_key_set": bool(self.checker.extra_env.get("ZAI_ABUSEIPDB_KEY")),
                 "local_configured": self.local_exits.configured(),
                 "country": getattr(self, "country", "ALL"),
@@ -4242,9 +4244,9 @@ class GeneratorManager:
             env["ZAI_POOL_SCOPE"] = "external"
             if rep:
                 # the worker checks each candidate it picks (proxy_pool.pick_verified)
-                env.update({"ZAI_REPUTATION": "1",
-                            "ZAI_ABUSEIPDB_KEY": self.checker.extra_env["ZAI_ABUSEIPDB_KEY"],
-                            "ZAI_ABUSE_MAX": self.checker.extra_env.get("ZAI_ABUSE_MAX", "2")})
+                env["ZAI_REPUTATION"] = "1"
+                env.update({k: v for k, v in self.checker.extra_env.items()
+                            if k.startswith("ZAI_ABUSE")})
             schemes = self._proxy_type_schemes()
             if schemes:
                 env["ZAI_PROXY_TYPES"] = ",".join(schemes)
@@ -4274,9 +4276,30 @@ class GeneratorManager:
         if not key:
             raise VpnUnavailable("The AbuseIPDB check is on for this run, but no key is saved "
                                  "(Settings > IP reputation).")
-        max_reports = int(self.checker.extra_env.get("ZAI_ABUSE_MAX", "2") or 2)
         pool = self._proxy_pool()
-        return lambda ip: pool.reputation_ok(ip, key=key, max_reports=max_reports)
+        rules = self._reputation_rules()
+        return lambda ip: pool.reputation_ok(ip, key=key, rules=rules)
+
+    def _reputation_rules(self) -> dict:
+        env = self.checker.extra_env
+
+        def num(name, default):
+            try:
+                return int(env.get(name) or default)
+            except ValueError:
+                return default
+
+        return {"mode": "confidence" if env.get("ZAI_ABUSE_MODE") == "confidence" else "reports",
+                "max_reports": num("ZAI_ABUSE_MAX", 2),
+                "max_confidence": num("ZAI_ABUSE_MAX_CONFIDENCE", 25),
+                "skip_datacenter": env.get("ZAI_ABUSE_SKIP_DATACENTER") == "1"}
+
+    def reputation_label(self) -> str:
+        """What a run's AbuseIPDB check allows, for the checkbox next to IP sources."""
+        r = self._reputation_rules()
+        text = (f"AbuseIPDB confidence \u2264 {r['max_confidence']}" if r["mode"] == "confidence"
+                else f"\u2264 {r['max_reports']} AbuseIPDB reports")
+        return text + (", no data-centre addresses" if r["skip_datacenter"] else "")
 
     def _vpn_exit_checked(self, first: dict, rep) -> dict:
         """The picked VPN exit if its current address passes the check, else another

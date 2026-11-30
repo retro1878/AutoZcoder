@@ -1788,8 +1788,8 @@ def _exit_ip(purl):
 
 
 def _abuse_lookup(ip, key, timeout=15):
-    """AbuseIPDB report count for one IP: int, or 'auth' (key refused), 'quota'
-    (daily limit) or 'error' (anything transient)."""
+    """AbuseIPDB facts for one IP as a dict (reports, confidence, usage, country, isp,
+    tor), or 'auth' (key refused), 'quota' (daily limit) or 'error' (anything transient)."""
     try:
         r = requests.get(ABUSE_API, params={'ipAddress': ip, 'maxAgeInDays': 90},
                          headers={'Key': key, 'Accept': 'application/json'}, timeout=timeout)
@@ -1798,21 +1798,98 @@ def _abuse_lookup(ip, key, timeout=15):
         if r.status_code == 429:
             return 'quota'
         r.raise_for_status()
-        return int((r.json().get('data') or {}).get('totalReports') or 0)
+        d = r.json().get('data') or {}
+        return {'reports': int(d.get('totalReports') or 0),
+                'confidence': int(d.get('abuseConfidenceScore') or 0),
+                'usage': d.get('usageType') or '', 'country': d.get('countryCode') or '',
+                'isp': d.get('isp') or '', 'tor': bool(d.get('isTor'))}
     except (requests.RequestException, ValueError):
         return 'error'
 
 
 _ABUSE_LOCK = threading.Lock()
+DATA_CENTRE = 'Data Center/Web Hosting/Transit'
 
 
-def reputation_ok(ip, key=None, max_reports=None, lookup=_abuse_lookup):
+def reputation_rules(mode=None, max_reports=None, max_confidence=None, skip_datacenter=None):
+    """The limit a run applies, from arguments or the env the gateway passes."""
+    mode = (mode or os.environ.get('ZAI_ABUSE_MODE') or 'reports').strip().lower()
+    return {'mode': 'confidence' if mode == 'confidence' else 'reports',
+            'max_reports': _env_int('ZAI_ABUSE_MAX', 2) if max_reports is None else int(max_reports),
+            'max_confidence': (_env_int('ZAI_ABUSE_MAX_CONFIDENCE', 25) if max_confidence is None
+                               else int(max_confidence)),
+            'skip_datacenter': (_env_bool('ZAI_ABUSE_SKIP_DATACENTER') if skip_datacenter is None
+                                else bool(skip_datacenter))}
+
+
+def _as_hit(res, now):
+    """A lookup result as a cache entry (older fakes and callers return a bare count)."""
+    hit = dict(res) if isinstance(res, dict) else {'reports': int(res)}
+    hit['at'] = now
+    return hit
+
+
+def _fresh(hit, rules):
+    """A cached entry still answers this rule set (entries from before 3.0.0.9 lack the
+    confidence, usage and country fields; those are looked up again when needed)."""
+    if not hit or time.time() - hit.get('at', 0) >= ABUSE_TTL_DAYS * 86400:
+        return False
+    if rules['mode'] == 'confidence' and 'confidence' not in hit:
+        return False
+    if rules['skip_datacenter'] and 'usage' not in hit:
+        return False
+    return True
+
+
+def judge(hit, rules):
+    """(ok, reason) for one scored address under the run's rules."""
+    if rules['skip_datacenter'] and hit.get('usage') == DATA_CENTRE:
+        return False, 'data-centre address'
+    if rules['mode'] == 'confidence':
+        c = hit.get('confidence', 0)
+        if c > rules['max_confidence']:
+            return False, f"AbuseIPDB confidence {c} (limit {rules['max_confidence']})"
+        return True, f"AbuseIPDB confidence {c}"
+    n = hit.get('reports', 0)
+    if n > rules['max_reports']:
+        return False, f"{n} AbuseIPDB reports (limit {rules['max_reports']})"
+    return True, f"{n} AbuseIPDB reports"
+
+
+def abuse_facts(ips):
+    """Cached AbuseIPDB facts for these addresses (no lookups): {ip: entry}."""
+    try:
+        cache = json.loads(_read_text(_abuse_cache_path()) or '{}')
+    except ValueError:
+        return {}
+    return {ip: cache[ip] for ip in ips if isinstance(cache.get(ip), dict)}
+
+
+def countries_for(ips, budget_s=8.0, lookup=None):
+    """{ip: 'DE'} for these addresses: the AbuseIPDB cache first (a check already
+    returned the country), then the country cache, then a geo lookup for the rest
+    (saved to the country cache). Addresses nobody could place are absent."""
+    ips = [ip for ip in dict.fromkeys(ips) if ip]
+    out = {ip: f['country'] for ip, f in abuse_facts(ips).items() if f.get('country')}
+    cache = load_country_cache()
+    out.update({ip: cache[ip] for ip in ips if ip not in out and cache.get(ip)})
+    unknown = [ip for ip in ips if ip not in out]
+    if unknown:
+        found = (lookup or geo.lookup_many)(unknown, budget_s=budget_s) or {}
+        if found:
+            cache.update(found)
+            save_country_cache(cache)
+            out.update(found)
+    return out
+
+
+def reputation_ok(ip, key=None, max_reports=None, lookup=_abuse_lookup, rules=None):
     """(ok, reason) for one exit address against AbuseIPDB, through the shared 7-day
-    cache (abuse_scores.json). Only a real score of at most `max_reports` passes: an
+    cache (abuse_scores.json). Only a real score within the run's rules passes: an
     address that could not be scored (quota, network, refused key) does not, so a run
     that asked for the check never uses an unknown address."""
     key = (key if key is not None else os.environ.get('ZAI_ABUSEIPDB_KEY', '')).strip()
-    max_reports = _env_int('ZAI_ABUSE_MAX', 2) if max_reports is None else int(max_reports)
+    rules = rules or reputation_rules(max_reports=max_reports)
     if not key:
         return False, 'no AbuseIPDB key set'
     with _ABUSE_LOCK:
@@ -1821,16 +1898,14 @@ def reputation_ok(ip, key=None, max_reports=None, lookup=_abuse_lookup):
         except ValueError:
             cache = {}
         hit = cache.get(ip)
-        if not (hit and time.time() - hit.get('at', 0) < ABUSE_TTL_DAYS * 86400):
+        if not _fresh(hit, rules):
             res = lookup(ip, key)
             if res in ('auth', 'quota', 'error'):
                 return False, {'auth': 'AbuseIPDB refused the key', 'quota': 'AbuseIPDB daily quota reached',
                                'error': 'AbuseIPDB lookup failed'}[res]
-            hit = cache[ip] = {'reports': res, 'at': time.time()}
+            hit = cache[ip] = _as_hit(res, time.time())
             _atomic_write(_abuse_cache_path(), json.dumps(cache))
-    if hit['reports'] > max_reports:
-        return False, f"{hit['reports']} AbuseIPDB reports (limit {max_reports})"
-    return True, f"{hit['reports']} AbuseIPDB reports"
+    return judge(hit, rules)
 
 
 def cmd_reputation(key=None, max_reports=None, budget=None, lookup=_abuse_lookup):
@@ -1842,7 +1917,8 @@ def cmd_reputation(key=None, max_reports=None, budget=None, lookup=_abuse_lookup
     a refused key stops the run without touching the pool. Scores are cached for
     ABUSE_TTL_DAYS in abuse_scores.json, saved every 25 lookups and on exit."""
     key = (key if key is not None else os.environ.get('ZAI_ABUSEIPDB_KEY', '')).strip()
-    max_reports = _env_int('ZAI_ABUSE_MAX', 2) if max_reports is None else int(max_reports)
+    rules = reputation_rules(max_reports=max_reports)
+    max_reports = rules['max_reports']
     budget = _env_int('ZAI_ABUSE_BUDGET', 900) if budget is None else int(budget)
     if not key:
         print('reputation: no AbuseIPDB key set — add it on the Proxy pool page', flush=True)
@@ -1866,7 +1942,7 @@ def cmd_reputation(key=None, max_reports=None, budget=None, lookup=_abuse_lookup
         for n, url in enumerate(checked, 1):
             ip = exits[url]
             hit = cache.get(ip)
-            if not (hit and now - hit.get('at', 0) < ABUSE_TTL_DAYS * 86400):
+            if not _fresh(hit, rules):
                 hit = None
                 # an address that already failed this run is not asked again (several
                 # proxies can share one exit address)
@@ -1885,13 +1961,13 @@ def cmd_reputation(key=None, max_reports=None, budget=None, lookup=_abuse_lookup
                     elif res == 'error':
                         failed.add(ip)
                     else:
-                        hit = cache[ip] = {'reports': res, 'at': now}
+                        hit = cache[ip] = _as_hit(res, now)
                     if lookups % 25 == 0:
                         _atomic_write(_abuse_cache_path(), json.dumps(cache))
             if hit is None:
                 unscored += 1
-            elif hit['reports'] > max_reports:
-                rejects.append((url, f"abuse:{hit['reports']} reports"))
+            elif not judge(hit, rules)[0]:
+                rejects.append((url, "abuse:" + judge(hit, rules)[1]))
             if n % 25 == 0 or n == len(checked):
                 emit(t='reputation_progress', done=n, total=len(checked), removed=len(rejects))
     finally:

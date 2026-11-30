@@ -119,25 +119,29 @@ def test_key_is_saved_to_config_and_never_returned(tmp_path, monkeypatch):
     h = {"Authorization": f"Bearer {cfg.server.admin_key}"}
     with TestClient(app) as c:
         assert c.get("/admin/dash/reputation", headers=h).json() == {
-            "key_set": False, "key_hint": "", "max_reports": 2, "after_scrape": False}
+            "key_set": False, "key_hint": "", "limit_mode": "reports", "max_confidence": 25, "skip_datacenter": False, "max_reports": 2, "after_scrape": False}
         r = c.put("/admin/dash/reputation", headers=h,
                   json={"abuseipdb_key": KEY, "max_reports": 3}).json()
-        assert r == {"key_set": True, "key_hint": KEY[-4:], "max_reports": 3, "after_scrape": False}
+        assert r == {"key_set": True, "key_hint": KEY[-4:], "limit_mode": "reports", "max_confidence": 25, "skip_datacenter": False, "max_reports": 3,
+                     "after_scrape": False}
         assert KEY not in c.get("/admin/dash/reputation", headers=h).text
         assert KEY not in c.get("/admin/dash/settings", headers=h).text
         # blank keeps the saved key; other options still change
         c.put("/admin/dash/reputation", headers=h, json={"abuseipdb_key": "", "after_scrape": False})
         assert cfg.reputation.abuseipdb_key == KEY and cfg.reputation.after_scrape is False
         assert _reputation_env(cfg.reputation) == {
-            "ZAI_ABUSEIPDB_KEY": KEY, "ZAI_ABUSE_MAX": "3", "ZAI_REPUTATION_AFTER": "0"}
+            "ZAI_ABUSEIPDB_KEY": KEY, "ZAI_ABUSE_MODE": "reports", "ZAI_ABUSE_MAX_CONFIDENCE": "25", "ZAI_ABUSE_SKIP_DATACENTER": "0", "ZAI_ABUSE_MAX": "3",
+            "ZAI_REPUTATION_AFTER": "0"}
         for bad in ({"max_reports": -1}, {"max_reports": "2"}, {"after_scrape": "yes"},
-                    {"abuseipdb_key": "not a key!"}):
+                    {"abuseipdb_key": "not a key!"}, {"limit_mode": "both"}, {"max_confidence": 101},
+                    {"skip_datacenter": 1}):
             assert c.put("/admin/dash/reputation", headers=h, json=bad).status_code == 400
         assert c.put("/admin/dash/reputation", headers=h,
                      json={"clear_key": True}).json()["key_set"] is False
     saved = yaml.safe_load(conf.read_text(encoding="utf-8"))
     assert saved["server"]["port"] == 9997          # the rest of config.yaml survives
-    assert saved["reputation"] == {"abuseipdb_key": "", "max_reports": 3, "after_scrape": False}
+    assert saved["reputation"] == {"abuseipdb_key": "", "limit_mode": "reports", "max_reports": 3,
+                                   "max_confidence": 25, "skip_datacenter": False, "after_scrape": False}
 
 
 def test_pool_scope_keeps_local_tunnels_and_scraped_proxies_apart():
@@ -156,7 +160,7 @@ def test_reputation_settings_reach_the_proxy_checker(tmp_path, monkeypatch):
     with TestClient(app) as c:
         app.state.app_state.generator = SimpleNamespace(checker=checker)
         c.put("/admin/dash/reputation", headers=h, json={"abuseipdb_key": KEY})
-    assert checker.extra_env == {"ZAI_ABUSEIPDB_KEY": KEY, "ZAI_ABUSE_MAX": "2",
+    assert checker.extra_env == {"ZAI_ABUSEIPDB_KEY": KEY, "ZAI_ABUSE_MODE": "reports", "ZAI_ABUSE_MAX_CONFIDENCE": "25", "ZAI_ABUSE_SKIP_DATACENTER": "0", "ZAI_ABUSE_MAX": "2",
                                  "ZAI_REPUTATION_AFTER": "0"}
 
 

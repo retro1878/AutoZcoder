@@ -63,6 +63,8 @@ class LocalExitPool:
         self.ledger = Path(data_dir) / LEDGER
         self.request_file = Path(data_dir) / REFRESH_REQUEST
         self.refresh_unit = refresh_unit
+        # ips -> {ip: country code}; the manager plugs in proxy_pool.countries_for
+        self.country_of: Callable[[list[str]], dict] | None = None
         self._check = check
         self._lock = threading.Lock()
         self._down: dict[str, float] = {}
@@ -202,11 +204,17 @@ class LocalExitPool:
             return {"configured": False, "reason": self.unavailable(), "exits": []}
         used = self.used()
         rows = []
-        for e in self.exits():
+        exits = self.exits()
+        try:
+            countries = self.country_of([e["exit_ip"] for e in exits]) if self.country_of else {}
+        except Exception:
+            log.warning("zc-xray country lookup failed", exc_info=True)
+            countries = {}
+        for e in exits:
             ip = e["exit_ip"]
             state = ("used" if ip in used else "down" if self._is_down(ip)
                      else "ready" if _listening(e["port"]) else "not listening")
-            rows.append({**e, "state": state, "used_at": used.get(ip)})
+            rows.append({**e, "state": state, "used_at": used.get(ip), "country": countries.get(ip, "")})
         return {
             "configured": True,
             "refresh": self.refresh_state(),

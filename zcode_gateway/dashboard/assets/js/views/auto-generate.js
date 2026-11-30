@@ -162,7 +162,7 @@ export function createAutoGenerate({ signal } = {}) {
   const repInput = el("input", { type: "checkbox" });
   ipInputs.push(repInput);
   repInput.addEventListener("change", () => edited());
-  const repLimit = el("span", { text: "Only use exits with \u2264 2 reports on AbuseIPDB" });
+  const repLimit = el("span", { text: "Only use exits with \u2264 2 AbuseIPDB reports" });
   const repWarn = el("span", { class: "text-warn text-xs", hidden: true,
     text: " \u2014 no key saved (Settings \u203a IP reputation)" });
   const repLine = el("label", { class: "checkline ip-reputation",
@@ -353,7 +353,7 @@ export function createAutoGenerate({ signal } = {}) {
     poolAvailable = data.pool_available || 0;
     poolLabel.textContent = "Proxy pool (" + poolAvailable + ")";
     localLabel.textContent = "zc-xray exits (" + (data.local_available || 0) + ")";
-    repLimit.textContent = "Only use exits with \u2264 " + (data.reputation_max ?? 2) + " reports on AbuseIPDB";
+    repLimit.textContent = "Only use exits with " + (data.reputation_label || "\u2264 2 AbuseIPDB reports");
     repWarn.hidden = !!data.reputation_key_set;
     if (!hydrated) {
       writeConfig(data.config);
