@@ -738,7 +738,9 @@ class DistanceCalculator:
             # most third-party endpoints 400 on it. Send it only when the
             # target IS the local gateway (no custom_ai_url override set).
             is_gateway = not self.config.get('custom_ai', False)
-            body = json.dumps({
+
+            def _body(model):
+              return json.dumps({
                 'model': model,
                 # GLM ALWAYS thinks (zcode_protocol forces it) — 512 total
                 # output tokens had to cover thinking + JSON answer and ran
@@ -751,13 +753,10 @@ class DistanceCalculator:
                     {'type': 'image_url', 'image_url': {'url': _b64(bg)}},
                     {'type': 'image_url', 'image_url': {'url': _b64(plate)}},
                 ]}],
-            }).encode()
+              }).encode()
             endpoint = gw_url.rstrip('/')
             if not endpoint.endswith('/chat/completions'):
                 endpoint += '/chat/completions' if endpoint.endswith('/v1') else '/v1/chat/completions'
-            req = _ur.Request(endpoint, data=body,
-                              headers={'Authorization': f'Bearer {gw_key}',
-                                       'Content-Type': 'application/json'})
             # Hard wall-clock deadline around the whole call. urlopen's
             # timeout is PER SOCKET OPERATION — the gateway retries upstream
             # overloads for up to ~6 minutes, and a fresh socket op resets
@@ -771,26 +770,51 @@ class DistanceCalculator:
                 context.load_verify_locations(cafile=self.config['gateway_ca_file'])
             opener = _ur.build_opener(_ur.ProxyHandler({}), _ur.HTTPSHandler(context=context))
             import threading as _threading
-            box = {}
+            import urllib.error as _ue
 
-            def _fetch():
-                try:
-                    with opener.open(req, timeout=timeout) as resp:
-                        box['out'] = json.loads(resp.read().decode('utf-8', 'replace'))
-                except Exception as e:  # noqa: BLE001 - transported to caller
-                    box['err'] = e
+            def _ask(m):
+                req = _ur.Request(endpoint, data=_body(m),
+                                  headers={'Authorization': f'Bearer {gw_key}',
+                                           'Content-Type': 'application/json'})
+                box = {}
 
-            t = _threading.Thread(target=_fetch, daemon=True)
-            t.start()
-            while t.is_alive() and time.monotonic() < deadline:
-                t.join(0.5)
-            if t.is_alive():
-                self.logger.warning(
-                    f"gateway_ai: no answer within {timeout}s hard deadline — giving up")
-                return None
-            if 'err' in box:
-                raise box['err']
-            out = box['out']
+                def _fetch():
+                    try:
+                        with opener.open(req, timeout=timeout) as resp:
+                            box['out'] = json.loads(resp.read().decode('utf-8', 'replace'))
+                    except Exception as e:  # noqa: BLE001 - transported to caller
+                        box['err'] = e
+
+                t = _threading.Thread(target=_fetch, daemon=True)
+                t.start()
+                while t.is_alive() and time.monotonic() < deadline:
+                    t.join(0.5)
+                if t.is_alive():
+                    return None, None
+                return box.get('out'), box.get('err')
+
+            # LOCAL PATCH: the configured model (GLM-5.4 by default) first;
+            # when the gateway refuses it for quota (429: daily cap) or
+            # entitlement (403), the same captcha goes to GLM-5.3-Flash
+            # instead of failing the attempt.
+            models = [model]
+            if is_gateway and model != 'GLM-5.3-Flash':
+                models.append('GLM-5.3-Flash')
+            out = None
+            for i, m in enumerate(models):
+                out, err = _ask(m)
+                if out is None and err is None:
+                    self.logger.warning(
+                        f"gateway_ai: no answer within {timeout}s hard deadline — giving up")
+                    return None
+                if (err is not None and i + 1 < len(models)
+                        and isinstance(err, _ue.HTTPError) and err.code in (403, 429)):
+                    self.logger.info(f"gateway_ai: {m} refused (HTTP {err.code}) — "
+                                     f"retrying with {models[i + 1]}")
+                    continue
+                if err is not None:
+                    raise err
+                break
             msg = (out.get('choices') or [{}])[0].get('message') or {}
             # answer lives in content; reasoning models may put everything in
             # the reasoning channel when content is empty — check both keys.

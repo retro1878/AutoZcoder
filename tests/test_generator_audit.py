@@ -603,3 +603,51 @@ def test_summary_only_marks_no_plan_when_an_account_was_created(tmp_path, summar
     worker.proc = SimpleNamespace(stdout=iter([summary + "\n"]), wait=lambda **_: 0, returncode=0)
     worker._pump_body()
     assert worker.starter is expected
+
+
+def _gateway_solver(monkeypatch, answers):
+    import urllib.error
+    module = load_script("audit_solver_fb", ROOT / "generator" / "captcha_solver.py")
+    solver_class = next(cls for cls in vars(module).values()
+                        if isinstance(cls, type) and "_method_gateway_ai" in vars(cls))
+    solver = solver_class.__new__(solver_class)
+    solver.config = {"gateway_url": "http://127.0.0.1:8788", "gateway_key": "k",
+                     "gateway_ai_model": "GLM-5.4", "save_captcha_images": False}
+    solver.logger = logging.getLogger("audit-test")
+    solver._ai_seed_refine = lambda *_: None
+    asked = []
+
+    class Opener:
+        def open(self, request, **kwargs):
+            model = json.loads(request.data)["model"]
+            asked.append(model)
+            code = answers.get(model)
+            if code:
+                raise urllib.error.HTTPError(request.full_url, code, "refused", {}, None)
+            return io.BytesIO(json.dumps({"choices": [{"message": {"content": '{"percent": 60}'}}]}).encode())
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *_: Opener())
+    return solver, asked
+
+
+def test_gateway_ai_falls_back_to_flash_when_the_captcha_model_is_capped(monkeypatch):
+    image_module = pytest.importorskip("PIL.Image")
+    pytest.importorskip("playwright.sync_api")
+    image = io.BytesIO()
+    image_module.new("RGBA", (100, 40), (255, 255, 255, 255)).save(image, format="PNG")
+    data = {"bg_bytes": image.getvalue(), "shadow_bytes": image.getvalue(), "bg_css_width": 300}
+
+    solver, asked = _gateway_solver(monkeypatch, {"GLM-5.4": 429})
+    assert solver._method_gateway_ai(dict(data)) is not None
+    assert asked == ["GLM-5.4", "GLM-5.3-Flash"]
+
+    solver, asked = _gateway_solver(monkeypatch, {})
+    assert solver._method_gateway_ai(dict(data)) is not None and asked == ["GLM-5.4"]
+
+    # any other failure is not retried on another model
+    solver, asked = _gateway_solver(monkeypatch, {"GLM-5.4": 500})
+    assert solver._method_gateway_ai(dict(data)) is None and asked == ["GLM-5.4"]
+    # both capped: one try each, then the usual failure
+    solver, asked = _gateway_solver(monkeypatch, {"GLM-5.4": 429, "GLM-5.3-Flash": 429})
+    assert solver._method_gateway_ai(dict(data)) is None
+    assert asked == ["GLM-5.4", "GLM-5.3-Flash"]
