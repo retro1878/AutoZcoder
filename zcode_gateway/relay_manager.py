@@ -54,6 +54,9 @@ class RelayManager:
         self._cache: dict[str, Any] | None = None
         self._rr_index = 0                 # round-robin cursor
         self._failed: dict[str, float] = {}  # relay id -> cooldown-unix-ts
+        # VPN rows are rebuilt from the live pools and never saved, so their
+        # last test result lives here (keyed by socks url)
+        self._vpn_health: dict[str, dict[str, Any]] = {}
         # notification center (optional, attached in app setup): relay
         # cooldowns surface in the bell
         self._notify = None
@@ -111,6 +114,13 @@ class RelayManager:
             st = self.get_settings()
             changed = False
             for original, res, tested_at in results:
+                if original.get('type') == 'vpn':
+                    self._vpn_health[original.get('url') or ''] = dict(
+                        last_status=res.get('status'), last_error=res.get('error'),
+                        last_latency_ms=res.get('elapsed_ms'), last_tested_at=tested_at)
+                    if cooldowns or res.get('ok'):
+                        (self.mark_relay_ok if res.get('ok') else self.mark_relay_failed)(original['url'])
+                    continue
                 target = next((r for r in st['relays'] if r.get('id') == original.get('id')
                                and r.get('url') == original.get('url')
                                and r.get('secret') == original.get('secret')), None)
@@ -118,11 +128,11 @@ class RelayManager:
                     continue
                 target.update(last_status=res.get('status'), last_error=res.get('error'),
                               last_latency_ms=res.get('elapsed_ms'), last_tested_at=tested_at)
-                if cooldowns:
-                    if res.get('ok'):
-                        self.mark_relay_ok(target['url'])
-                    else:
-                        self.mark_relay_failed(target['url'])
+                if res.get('ok'):
+                    # a passing manual test ends the cool-down too
+                    self.mark_relay_ok(target['url'])
+                elif cooldowns:
+                    self.mark_relay_failed(target['url'])
                 changed = True
             if changed:
                 self.save_settings(st)
@@ -192,7 +202,8 @@ class RelayManager:
             if key in wanted and item.get("url"):
                 rows.append({"id": "vpn:" + key, "name": item.get("label") or key,
                              "type": "vpn", "url": item["url"],
-                             "vpn": key.split(":", 1)[0]})
+                             "vpn": key.split(":", 1)[0],
+                             **self._vpn_health.get(item["url"], {})})
         return rows
 
     def _merged(self, settings: dict[str, Any]) -> dict[str, Any]:
@@ -252,11 +263,15 @@ class RelayManager:
         return [r for r in st.get("relays") or []
                 if r.get("id") not in failed and r.get("url") not in failed]
 
-    def _pick_relay(self, st: dict[str, Any]) -> dict[str, Any] | None:
-        """Pick the next relay per the configured strategy."""
+    def _pick_relay(self, st: dict[str, Any], exclude=()) -> dict[str, Any] | None:
+        """Pick the next relay per the configured strategy, never one whose
+        url is in `exclude` (the relays this call already tried)."""
         strategy = (st.get("strategy") or "single").lower()
-        relays = self._available_relays(st)
+        skip = set(exclude or ())
+        relays = [r for r in self._available_relays(st) if r.get("url") not in skip]
         if not relays:
+            if skip:
+                return None         # a retry never falls back onto a cooled relay
             # everything cooling down: fall back to the full list rather
             # than dropping the relay path entirely
             relays = list(st.get("relays") or [])
@@ -302,7 +317,7 @@ class RelayManager:
     def get_relay_count(self) -> int:
         return len(self.get_settings().get("relays") or [])
 
-    def pick_relay_for_model(self, model: str) -> dict[str, Any] | None:
+    def pick_relay_for_model(self, model: str, exclude=()) -> dict[str, Any] | None:
         """Full relay entry (url + optional secret) per strategy and model
         routing. Falls back to a bare {url: active_url} when no entries exist
         (legacy config where only active_url was stored). Callers that need
@@ -313,15 +328,17 @@ class RelayManager:
         st = self.get_settings()
         if not st.get("enabled"):
             return None
+        if not self._model_matches(model, st.get("models") or []):
+            return None
         relays = st.get("relays") or []
         if not relays:
             active_url = (st.get("active_url") or "").strip()
             return {"url": active_url} if active_url else None
-        if not self._model_matches(model, st.get("models") or []):
-            return None
-        pick = self._pick_relay(st)
+        pick = self._pick_relay(st, exclude)
         if pick and (pick.get("url") or "").strip():
             return pick
+        if exclude and relays:
+            return None             # every relay was tried this call
         active_url = (st.get("active_url") or "").strip()
         return {"url": active_url} if active_url else None
 
@@ -391,7 +408,7 @@ class RelayManager:
             st = self.get_settings()
             if str(relay_id).startswith("vpn:"):
                 key = relay_id[4:]
-                if key not in st.get("vpn_ids") or []:
+                if key not in (st.get("vpn_ids") or []):
                     return False
                 st["vpn_ids"] = [i for i in st["vpn_ids"] if i != key]
                 if st.get("active_id") == relay_id:
@@ -425,6 +442,9 @@ class RelayManager:
             removed = len(before) - len(st["relays"])
             if not removed:
                 return 0
+            kept_vpn = {r["id"][4:] for r in st["relays"]
+                        if r.get("type") == "vpn" and str(r.get("id", "")).startswith("vpn:")}
+            st["vpn_ids"] = [k for k in (st.get("vpn_ids") or []) if k in kept_vpn]
             if not any(r.get("id") == st.get("active_id") for r in st["relays"]):
                 if st["relays"]:
                     st["active_id"] = st["relays"][0]["id"]
@@ -501,7 +521,8 @@ class RelayManager:
                 return {"ok": True, "status": 200,
                         "elapsed_ms": (time.time() - started) * 1000}
         except OSError as exc:
-            return {"ok": False, "error": str(exc)[:120]}
+            return {"ok": False, "status": 502, "error": str(exc)[:120],
+                    "elapsed_ms": (time.time() - started) * 1000}
 
     def test_relay_by_id(self, relay_id: str) -> dict[str, Any]:
         st = self.get_settings()

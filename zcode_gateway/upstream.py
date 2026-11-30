@@ -372,6 +372,7 @@ class UpstreamClient:
         # VPN exits are socks ports; httpx takes a proxy per client, not per
         # request, so keep one client per exit. Streams keep it alive.
         self._relay_clients: dict[str, httpx.AsyncClient] = {}
+        self._retired_clients: list[httpx.AsyncClient] = []
 
     async def _pace(self) -> None:
         """Hold the shared lock for a randomized gap after the previous send.
@@ -390,12 +391,13 @@ class UpstreamClient:
             UpstreamClient._last_send_at = time.monotonic()
 
     async def aclose(self) -> None:
-        for client in self._relay_clients.values():
+        for client in [*self._relay_clients.values(), *self._retired_clients]:
             try:
                 await client.aclose()
             except Exception:
                 pass
         self._relay_clients.clear()
+        self._retired_clients.clear()
         await self._client.aclose()
 
     async def _relay_client(self, url: str) -> httpx.AsyncClient:
@@ -406,7 +408,8 @@ class UpstreamClient:
                 timeout=httpx.Timeout(self.cfg.timeout_read,
                                       connect=self.cfg.timeout_connect),
                 limits=httpx.Limits(max_connections=20,
-                                    max_keepalive_connections=5),
+                                    max_keepalive_connections=5,
+                                    keepalive_expiry=60.0),
                 headers={},
                 follow_redirects=False,
                 http2=False,
@@ -415,8 +418,31 @@ class UpstreamClient:
             if len(self._relay_clients) > 16:
                 stale = next(iter(self._relay_clients))
                 if stale != url:
-                    await self._relay_clients.pop(stale).aclose()
+                    # a stream may still be reading through it: park it and
+                    # close it once its pool has no request in flight
+                    self._retired_clients.append(self._relay_clients.pop(stale))
+            await self._close_idle_retired()
         return client
+
+    @staticmethod
+    def _client_busy(client: httpx.AsyncClient) -> bool:
+        pool = getattr(getattr(client, "_transport", None), "_pool", None)
+        conns = getattr(pool, "connections", None)
+        if conns is None:
+            return True             # unknown httpx internals: never close blindly
+        return any(not c.is_idle() for c in conns)
+
+    async def _close_idle_retired(self) -> None:
+        keep = []
+        for client in self._retired_clients:
+            if self._client_busy(client):
+                keep.append(client)
+                continue
+            try:
+                await client.aclose()
+            except Exception:
+                pass
+        self._retired_clients = keep
 
     async def send(self, headers: dict[str, str], body: dict[str, Any],
                    stream: bool) -> UpstreamResponse:
@@ -433,8 +459,9 @@ class UpstreamClient:
         wire_body = {**body, "model": wire_model} if wire_model else body
         tried_relay_urls: list[str] = []
         max_relay_tries = 1
-        if self.relay_manager and self.relay_manager.get_relay_count() > 1:
-            max_relay_tries = min(3, self.relay_manager.get_relay_count())
+        relay_count = self.relay_manager.get_relay_count() if self.relay_manager else 0
+        if relay_count > 1:
+            max_relay_tries = min(3, relay_count)
 
         last_exc: Exception | None = None
         for attempt in range(max_relay_tries):
@@ -443,7 +470,11 @@ class UpstreamClient:
             relay_secret = ""
             if self.relay_manager:
                 req_model = str(body.get("model") or "")
-                relay_entry = self.relay_manager.pick_relay_for_model(req_model)
+                # tried relays are excluded, or `random` could re-pick one and
+                # end the failover early (mocks in tests take one argument)
+                relay_entry = (self.relay_manager.pick_relay_for_model(
+                    req_model, exclude=tuple(tried_relay_urls)) if tried_relay_urls
+                    else self.relay_manager.pick_relay_for_model(req_model))
                 relay_url = ((relay_entry or {}).get("url") or "").strip() or None
                 relay_secret = (relay_entry or {}).get("secret") or ""
                 if relay_url and require_incremental and relay_entry.get("type") != "vpn":
@@ -537,9 +568,21 @@ class UpstreamClient:
                 # the error ever reaches the account layer. The 405 body is
                 # a small JSON error (never a real stream), so reading it
                 # here is safe on this branch.
-                body_peek = await resp.aread()
+                try:
+                    body_peek = await resp.aread()
+                except httpx.HTTPError as exc:
+                    await resp.aclose()
+                    self.relay_manager.mark_relay_failed(relay_url)
+                    tried_relay_urls.append(relay_url)
+                    last_exc = RelayTransportError(str(exc), relay_url=relay_url)
+                    continue
                 await resp.aclose()
-                if b"3012" in body_peek or b"unusual activity" in body_peek:
+                peek = body_peek.lower()
+                # a suspended account or an unsupported-client 3012 is about
+                # the ACCOUNT/request, not the relay's IP: hand it up
+                peek_text = body_peek.decode("utf-8", "replace")
+                account_side = suspended_account(peek_text) or client_not_supported(peek_text)
+                if not account_side and (b"3012" in peek or b"unusual activity" in peek):
                     self.relay_manager.mark_relay_failed(relay_url)
                     tried_relay_urls.append(relay_url)
                     last_exc = UpstreamBlockThroughRelay(

@@ -117,6 +117,13 @@ RELAY_ALLOW_DEFAULT = "zcode.z.ai,www.zcode.z.ai,httpbin.org"
 
 # Shared JS guard, pasted into every worker. Expects in scope:
 #   secret (string), allowList (string[]), reject(body, status)
+# Headers the edge platform adds about the CALLER (the gateway): forwarding
+# them would hand the gateway's own IP to the upstream the relay exists to
+# hide it from. content-length is kept: the body is streamed through as is.
+RELAY_DROP_RE_JS = (r"/^(x-relay-|host$|x-forwarded-|forwarded$|x-real-ip$|true-client-ip$"
+                    r"|client-ip$|x-client-ip$|x-cluster-client-ip$|cf-|x-vercel-|x-nf-"
+                    r"|x-bb-|x-country$|x-language$|via$|connection$|keep-alive$)/i")
+
 RELAY_GUARD_JS = """    if (secret) {
       const got = request.headers.get("x-relay-secret") || "";
       let diff = got.length === secret.length ? 0 : 1;
@@ -159,10 +166,8 @@ __GUARD__
       newRequestInit.body = request.body;
       newRequestInit.duplex = "half";
     }
-    newRequestInit.headers.delete("x-relay-target");
-    newRequestInit.headers.delete("x-relay-path");
-    newRequestInit.headers.delete("x-relay-secret");
-    newRequestInit.headers.delete("host");
+    const dropRe = __DROP_RE__;
+    for (const k of [...newRequestInit.headers.keys()]) if (dropRe.test(k)) newRequestInit.headers.delete(k);
     try {
       const response = await fetch(targetUrl, newRequestInit);
       const respHeaders = new Headers(response.headers);
@@ -177,7 +182,7 @@ __GUARD__
     }
   },
 };
-""".replace("__GUARD__", RELAY_GUARD_JS)
+""".replace("__GUARD__", RELAY_GUARD_JS).replace("__DROP_RE__", RELAY_DROP_RE_JS)
 
 VERCEL_RELAY_CODE = """export const config = { runtime: "edge" };
 
@@ -196,26 +201,29 @@ export default async function handler(req) {
 __GUARD__
   const rawHeaders = {};
   for (const [k, v] of req.headers.entries()) rawHeaders[k] = v;
-  delete rawHeaders["x-relay-target"];
-  delete rawHeaders["x-relay-path"];
-  delete rawHeaders["x-relay-secret"];
-  delete rawHeaders["host"];
-  const response = await fetch(targetUrl, {
-    method: req.method,
-    headers: rawHeaders,
-    body: req.method !== "GET" && req.method !== "HEAD" ? req.body : undefined,
-    duplex: "half",
-  });
-  const respHeaders = new Headers(response.headers);
-  respHeaders.set("cache-control", "no-store");
-  respHeaders.set("x-relay-hop", "zcode-relay");
-  return new Response(response.body, {
-    status: response.status,
-    headers: respHeaders,
-  });
+  const dropRe = __DROP_RE__;
+  for (const k of Object.keys(rawHeaders)) if (dropRe.test(k)) delete rawHeaders[k];
+  const init = { method: req.method, headers: rawHeaders };
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    init.body = req.body;
+    init.duplex = "half";
+  }
+  try {
+    const response = await fetch(targetUrl, init);
+    const respHeaders = new Headers(response.headers);
+    respHeaders.set("cache-control", "no-store");
+    respHeaders.set("x-relay-hop", "zcode-relay");
+    return new Response(response.body, {
+      status: response.status,
+      headers: respHeaders,
+    });
+  } catch (error) {
+    return reject((error && error.message) || "Relay fetch failed", 502);
+  }
 }
 """.replace("__GUARD__", RELAY_GUARD_JS.replace("request.headers", "req.headers")
-                                        .replace("request.method", "req.method"))
+                                        .replace("request.method", "req.method")).replace(
+    "__DROP_RE__", RELAY_DROP_RE_JS)
 
 DENO_RELAY_CODE = """const SECRET = "__RELAY_SECRET__";
 const ALLOW_LIST = "__RELAY_ALLOW__"
@@ -230,10 +238,8 @@ Deno.serve(async (request) => {
   const allowList = ALLOW_LIST;
 __GUARD__
   const newHeaders = new Headers(request.headers);
-  newHeaders.delete("x-relay-target");
-  newHeaders.delete("x-relay-path");
-  newHeaders.delete("x-relay-secret");
-  newHeaders.delete("host");
+  const dropRe = __DROP_RE__;
+  for (const k of [...newHeaders.keys()]) if (dropRe.test(k)) newHeaders.delete(k);
   const init = {
     method: request.method,
     headers: newHeaders,
@@ -255,7 +261,7 @@ __GUARD__
     return reject(error.message || "Relay fetch failed", 502);
   }
 });
-""".replace("__GUARD__", RELAY_GUARD_JS)
+""".replace("__GUARD__", RELAY_GUARD_JS).replace("__DROP_RE__", RELAY_DROP_RE_JS)
 
 NETLIFY_RELAY_CODE = """exports.handler = async (event) => {
   const headers = {};
@@ -277,7 +283,7 @@ __GUARD__
   const forwardHeaders = { ...event.headers };
   for (const k of Object.keys(forwardHeaders)) {
     const lower = k.toLowerCase();
-    if (["x-relay-target", "x-relay-path", "x-relay-secret", "host"].includes(lower)) {
+    if (__DROP_RE__.test(lower)) {
       delete forwardHeaders[k];
     }
   }
@@ -293,9 +299,9 @@ __GUARD__
     });
     const responseHeaders = {};
     upstream.headers.forEach((value, key) => {
-      if (key.toLowerCase() === "cache-control") value = "no-store";
-      responseHeaders[key] = value;
+      if (key.toLowerCase() !== "cache-control") responseHeaders[key] = value;
     });
+    responseHeaders["cache-control"] = "no-store";
     responseHeaders["x-relay-hop"] = "zcode-relay";
     const contentType = upstream.headers.get("content-type") || "";
     const isText = new RegExp("^(text/|[^;]*json|[^;]*event-stream|[^;]*javascript|[^;]*xml|[^;]*urlencoded)", "i").test(contentType);
@@ -313,7 +319,7 @@ __GUARD__
     return reject(error.message || "Relay fetch failed", 502);
   }
 };
-""".replace("__GUARD__", RELAY_GUARD_JS)
+""".replace("__GUARD__", RELAY_GUARD_JS).replace("__DROP_RE__", RELAY_DROP_RE_JS)
 
 
 def bake_relay_code(code: str, secret: str = "", allow: str = "") -> str:
@@ -652,10 +658,14 @@ def deploy_netlify(netlify_token: str, site_name: str = "", secret: str = "") ->
     # so NOTHING was ever uploaded and every deploy timed out.
     oct_headers = {"Authorization": f"Bearer {netlify_token}", "Content-Type": "application/octet-stream", "User-Agent": UA}
     if "/index.html" in required_files or index_sha1 in required_files:
-        _call("put", f"https://api.netlify.com/api/v1/deploys/{deploy_id}/files/index.html", headers=oct_headers, data=index_bytes, timeout=30)
+        up_res = _call("put", f"https://api.netlify.com/api/v1/deploys/{deploy_id}/files/index.html", headers=oct_headers, data=index_bytes, timeout=30)
+        if not up_res.ok:
+            raise _api_error("Netlify", up_res, "upload the site's index page")
 
     if "relay" in required_functions or fn_sha256 in required_functions:
-        _call("put", f"https://api.netlify.com/api/v1/deploys/{deploy_id}/functions/relay?runtime=js", headers=oct_headers, data=zip_bytes, timeout=45)
+        up_res = _call("put", f"https://api.netlify.com/api/v1/deploys/{deploy_id}/functions/relay?runtime=js", headers=oct_headers, data=zip_bytes, timeout=45)
+        if not up_res.ok:
+            raise _api_error("Netlify", up_res, "upload the relay function")
 
     # 4. Poll until ready (up to 90s)
     deadline = time.time() + 90
