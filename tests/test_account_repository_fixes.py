@@ -109,6 +109,24 @@ def test_concurrent_bridge_device_same_id_merge_without_losing_metadata(tmp_path
     assert list(tmp_path.iterdir()) == [original]
 
 
+def test_stale_token_write_still_fills_missing_metadata(tmp_path):
+    # the order the concurrent test above can land in: the fresher device
+    # token wins the lock, then the bridge arrives with an older token + plan
+    original = accounts_dir.save_account_snapshot(tmp_path, {
+        "account_id": "same", "access_token": jwt("same", 3), "name": "Device Name",
+        "refresh_token": "kept",
+    })
+    account = accounts_dir_bridge.mint_and_register(tmp_path, "bridge@example.test", jwt("same", 2), plan="new-plan")
+    fields = accounts_dir.parse_snapshot(original)
+    assert fields["access_token"] == jwt("same", 3)    # credential untouched
+    assert fields["refresh_token"] == "kept"
+    assert fields["plan"] == "new-plan"
+    assert fields["email"] == "bridge@example.test"
+    assert fields["name"] == "Device Name"
+    assert "source" not in fields
+    assert account.notes["plan"] == "new-plan"
+
+
 @pytest.mark.parametrize("captured", [True, False])
 def test_duplicate_load_prefers_fresh_credential_not_expiry(tmp_path, captured):
     old = {"account_id": "same", "access_token": jwt("same", 1, 9999999999), "expires_at_ms": "9999999999000"}

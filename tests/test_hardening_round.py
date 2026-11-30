@@ -477,6 +477,29 @@ async def test_pacing_is_per_egress():
         await client.aclose()
 
 
+@pytest.mark.asyncio
+async def test_pacing_reuses_locks_and_prunes_idle_egresses(monkeypatch):
+    cfg = UpstreamConfig(base_url="https://zcode.z.ai/api/v1", chat_path="/x")
+    client = UpstreamClient(cfg, pacing=PacingConfig(enabled=True, min_gap_ms=0, max_gap_ms=0))
+    monkeypatch.setattr(UpstreamClient, "_pace_locks", {})
+    monkeypatch.setattr(UpstreamClient, "_last_send_at", {})
+    try:
+        await client._pace("direct")
+        lock = UpstreamClient._pace_locks["direct"]
+        await client._pace("direct")
+        assert UpstreamClient._pace_locks["direct"] is lock
+        for port in range(70):
+            await client._pace(f"socks5://127.0.0.1:{port}")
+        assert len(UpstreamClient._pace_locks) == 71      # all recent: nothing pruned
+        for key in UpstreamClient._last_send_at:
+            UpstreamClient._last_send_at[key] -= 120       # now idle
+        await client._pace("https://new.workers.dev")
+        assert set(UpstreamClient._pace_locks) == {"https://new.workers.dev"}
+        assert set(UpstreamClient._last_send_at) == {"https://new.workers.dev"}
+    finally:
+        await client.aclose()
+
+
 def test_shutdown_grace_is_configurable_and_below_the_unit_stop_timeout():
     from zcode_gateway.config import ServerConfig
     assert ServerConfig().shutdown_grace_s == 60

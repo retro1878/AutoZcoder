@@ -397,7 +397,18 @@ class UpstreamClient:
         import random as _random
         gap = _random.uniform(self.pacing.min_gap_ms / 1000.0,
                               self.pacing.max_gap_ms / 1000.0)
-        lock = UpstreamClient._pace_locks.setdefault(egress, asyncio.Lock())
+        locks, last = UpstreamClient._pace_locks, UpstreamClient._last_send_at
+        lock = locks.get(egress)
+        if lock is None:
+            if len(locks) > 64:
+                # VPN exit ports and deleted relays leave entries behind; drop
+                # the idle ones (a 60 s-old send imposes no gap anymore)
+                now = time.monotonic()
+                for key in [k for k, l in locks.items()
+                            if not l.locked() and now - last.get(k, 0.0) > 60]:
+                    locks.pop(key, None)
+                    last.pop(key, None)
+            lock = locks[egress] = asyncio.Lock()
         async with lock:
             elapsed = time.monotonic() - UpstreamClient._last_send_at.get(egress, 0.0)
             wait = gap - elapsed

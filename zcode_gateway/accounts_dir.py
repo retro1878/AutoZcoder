@@ -164,6 +164,12 @@ class StaleAccountCredentials(ValueError):
     """A newer credential is already stored for this account."""
 
 
+_CREDENTIAL_KEYS = frozenset({
+    "access_token", "expires_at_ms", "expires_at", "refresh_token", "captured_at",
+    "client_id", "issuer", "source",
+})
+
+
 def save_account_snapshot(directory: str | Path, fields: dict[str, str], *,
                           writer=None, reject_stale: bool = False) -> Path:
     """Save one verified owner atomically, retaining metadata and its filename."""
@@ -199,6 +205,14 @@ def save_account_snapshot(directory: str | Path, fields: dict[str, str], *,
                               previous["access_token"], _parse_expiry(previous.get("expires_at_ms"))):
                 if reject_stale:
                     raise StaleAccountCredentials
+                # The token is stale (a concurrent writer with a fresher one
+                # won the lock first), but its profile data may still be new:
+                # fill what the snapshot lacks, never touch the credential.
+                fill = {key: value for key, value in fields.items()
+                        if value != "" and not previous.get(key)
+                        and key not in _CREDENTIAL_KEYS}
+                if fill:
+                    (writer or write_snapshot)(path, previous | fill)
                 return path
         merged = dict(previous)
         if previous.get("source") == "Manual JWT import":
