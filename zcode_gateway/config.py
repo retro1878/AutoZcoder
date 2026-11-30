@@ -100,6 +100,10 @@ class ServerConfig(BaseModel):
     # arbitrary code, swap the binary, rewrite config). Minimum length keeps
     # an empty/one-char key from ever authenticating (fail closed).
     admin_key: str = Field(default="gw-admin-change-me", min_length=8)
+    # Linux: seconds a restart waits for running requests (streams included)
+    # before cancelling them. The service unit's TimeoutStopSec (90) must
+    # stay above this.
+    shutdown_grace_s: int = Field(default=60, ge=1, le=85)
     # VPS / remote bind hardening. When host is non-loopback:
     #   - /admin/* and /dash key injection additionally require these flags
     #     (loopback peers always pass), and the ops endpoints (/health,

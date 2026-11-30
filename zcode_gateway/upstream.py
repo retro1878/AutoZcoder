@@ -349,16 +349,18 @@ class UpstreamClient:
     self-synchronize into lockstep.
     """
 
-    _last_send_at: float = 0.0            # class-level: shared per process
-    _pace_lock: asyncio.Lock | None = None
+    # class-level: shared per process, one gap per egress (a relay URL, or
+    # "direct"). Each relay is its own source IP, so pacing them separately
+    # keeps the anti-burst shape per IP without queueing relays behind each
+    # other.
+    _last_send_at: dict[str, float] = {}
+    _pace_locks: dict[str, asyncio.Lock] = {}
 
     def __init__(self, cfg: UpstreamConfig, relay_manager: Any = None,
                  pacing=None) -> None:
         self.cfg = cfg
         self.relay_manager = relay_manager
         self.pacing = pacing               # PacingConfig or None = off
-        if UpstreamClient._pace_lock is None:
-            UpstreamClient._pace_lock = asyncio.Lock()
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(cfg.timeout_read, connect=cfg.timeout_connect),
             # keep idle upstream sockets past the usual pause between turns: the
@@ -385,21 +387,23 @@ class UpstreamClient:
         self._relay_clients: dict[str, httpx.AsyncClient] = {}
         self._retired_clients: list[httpx.AsyncClient] = []
 
-    async def _pace(self) -> None:
-        """Hold the shared lock for a randomized gap after the previous send.
-        Waiting INSIDE the lock is what serializes the gap: concurrent callers
-        queue, and each observes the gap of the one before it."""
+    async def _pace(self, egress: str = "direct") -> None:
+        """Hold this egress's lock for a randomized gap after its previous
+        send. Waiting INSIDE the lock is what serializes the gap: concurrent
+        callers on the same egress queue, each observing the gap of the one
+        before it; other egresses do not wait."""
         if self.pacing is None or not getattr(self.pacing, 'enabled', False):
             return
         import random as _random
         gap = _random.uniform(self.pacing.min_gap_ms / 1000.0,
                               self.pacing.max_gap_ms / 1000.0)
-        async with UpstreamClient._pace_lock:
-            elapsed = time.monotonic() - UpstreamClient._last_send_at
+        lock = UpstreamClient._pace_locks.setdefault(egress, asyncio.Lock())
+        async with lock:
+            elapsed = time.monotonic() - UpstreamClient._last_send_at.get(egress, 0.0)
             wait = gap - elapsed
             if wait > 0:
                 await asyncio.sleep(wait)
-            UpstreamClient._last_send_at = time.monotonic()
+            UpstreamClient._last_send_at[egress] = time.monotonic()
 
     async def aclose(self) -> None:
         for client in [*self._relay_clients.values(), *self._retired_clients]:
@@ -480,7 +484,6 @@ class UpstreamClient:
 
         last_exc: Exception | None = None
         for attempt in range(max_relay_tries):
-            await self._pace()
             relay_url = None
             relay_secret = ""
             if self.relay_manager:
@@ -502,6 +505,11 @@ class UpstreamClient:
                 if relay_url and relay_url in tried_relay_urls:
                     # Never retry a relay that already failed this call.
                     break
+            if relay_url is None and attempt > 0:
+                break  # no relay path left — re-raise the last error
+            # paced per egress AFTER the pick: failing over to another relay
+            # waits for that relay's gap, not the one that just failed
+            await self._pace(relay_url or "direct")
 
             try:
                 send_client = self._client

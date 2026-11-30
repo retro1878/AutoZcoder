@@ -730,6 +730,13 @@ def _require_newer_update(state) -> None:
         raise HTTPException(409, "No newer release available; same-version updates and downgrades are blocked")
 
 
+@router.get("/admin/dash/active")
+async def active_requests(request: Request, key: str = Depends(admin_key)) -> dict:
+    """Chat requests running right now (streams included), so a deploy can
+    restart at a quiet moment."""
+    return {"active": int(getattr(get_state(request), "active_inference", 0))}
+
+
 async def _check_update_idle(state) -> None:
     """Never silently discard generation or streaming work for an update."""
     if getattr(state, "active_inference", 0):

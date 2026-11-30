@@ -455,3 +455,30 @@ def test_apply_error_1005_with_resets_at_parks_model():
                                  "exceed quota limit"))
     assert a.state is AccountState.READY          # not exhausted
     assert "GLM-5.4" in a.model_caps              # parked with a release time
+
+
+@pytest.mark.asyncio
+async def test_pacing_is_per_egress():
+    import asyncio
+    cfg = UpstreamConfig(base_url="https://zcode.z.ai/api/v1", chat_path="/x")
+    client = UpstreamClient(cfg, pacing=PacingConfig(enabled=True, min_gap_ms=300, max_gap_ms=300))
+    try:
+        await asyncio.gather(*[client._pace(f"https://r{i}.workers.dev") for i in range(5)])
+        t0 = time.monotonic()
+        # five different relays: none queues behind another
+        await asyncio.gather(*[client._pace(f"https://s{i}.workers.dev") for i in range(5)])
+        assert time.monotonic() - t0 < 0.15
+        # the same relay twice still waits its gap
+        t0 = time.monotonic()
+        await client._pace("https://same.workers.dev")
+        await client._pace("https://same.workers.dev")
+        assert time.monotonic() - t0 >= 0.28
+    finally:
+        await client.aclose()
+
+
+def test_shutdown_grace_is_configurable_and_below_the_unit_stop_timeout():
+    from zcode_gateway.config import ServerConfig
+    assert ServerConfig().shutdown_grace_s == 60
+    with pytest.raises(Exception):
+        ServerConfig(shutdown_grace_s=120)      # systemd would SIGKILL first (TimeoutStopSec=90)

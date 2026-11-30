@@ -54,7 +54,8 @@ def main(argv: list[str] | None = None) -> int:
     app = create_app(cfg)
     server = uvicorn.Server(uvicorn.Config(
         app, host=host, port=port, log_level="info",
-        **({"timeout_graceful_shutdown": 10} if sys.platform.startswith("linux") else {}),
+        **({"timeout_graceful_shutdown": cfg.server.shutdown_grace_s}
+           if sys.platform.startswith("linux") else {}),
         **cfg.server.ssl_kwargs(),
     ))
     app.state.request_shutdown = lambda: setattr(server, "should_exit", True)
