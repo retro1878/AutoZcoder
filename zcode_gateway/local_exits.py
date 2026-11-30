@@ -24,6 +24,8 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from .process_env import external_process_env
+
 log = logging.getLogger(__name__)
 
 LEDGER = "zc_xray_used.json"
@@ -112,13 +114,20 @@ class LocalExitPool:
             finally:
                 Path(tmp).unlink(missing_ok=True)
 
-    def take(self, prefer_ip: str = "") -> dict | None:
+    def take(self, prefer_ip: str = "", accept: Callable[[str], tuple] | None = None) -> dict | None:
         """Check and spend one ready exit, `prefer_ip` first; None if none passes.
-        An exit that fails its check is skipped for DOWN_SECONDS."""
+        An exit that fails its check is skipped for DOWN_SECONDS. `accept(exit_ip)` ->
+        (ok, reason) is an extra gate for this pick only (the run's AbuseIPDB check)."""
         ready = self.ready()
         random.shuffle(ready)
         ready.sort(key=lambda e: e["exit_ip"] != prefer_ip)
+        self.last_rejections = []
         for exit_ in ready:
+            if accept is not None:
+                ok, why = accept(exit_["exit_ip"])
+                if not ok:
+                    self.last_rejections.append(f"{exit_['exit_ip']}: {why}")
+                    continue
             if self._check(exit_["port"]):
                 self.mark_used(exit_["exit_ip"])
                 return exit_
@@ -137,7 +146,8 @@ class LocalExitPool:
             out = subprocess.run(
                 ["systemctl", "show", self.refresh_unit, "--timestamp=unix",
                  "-p", "ActiveState,Result,ExecMainStartTimestamp,ExecMainExitTimestamp"],
-                capture_output=True, text=True, timeout=5).stdout
+                # the frozen binary's LD_LIBRARY_PATH would break system tools
+                capture_output=True, text=True, timeout=5, env=external_process_env()).stdout
         except (OSError, subprocess.SubprocessError):
             return None
         kv = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
@@ -178,6 +188,9 @@ class LocalExitPool:
         exits = self.exits()
         if not exits:
             return "The zc-xray manifest lists no exits."
+        if getattr(self, "last_rejections", None) and self.ready():
+            return ("No ready zc-xray exit passed the AbuseIPDB check: "
+                    + "; ".join(self.last_rejections[:5]))
         used = self.used()
         n_used = sum(e["exit_ip"] in used for e in exits)
         n_down = sum(self._is_down(e["exit_ip"]) for e in exits if e["exit_ip"] not in used)

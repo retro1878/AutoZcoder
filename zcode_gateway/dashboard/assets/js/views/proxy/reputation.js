@@ -1,11 +1,13 @@
-// AbuseIPDB reputation check: the key, the report limit, and the run button.
+// Settings > IP reputation (AbuseIPDB): the key, the report limit, and the scraped
+// pool's clean-up after each Scrape + verify. Whether a run checks its exits is
+// chosen next to IP sources on Manual signup and Auto Generate.
 // The key is write-only: the server answers with its last four characters.
 import { el } from "../../core/dom.js";
 import { api } from "../../core/api.js";
 import { card, button } from "../../core/ui.js";
 import { num } from "../../core/format.js";
 
-export function createReputationCard(runCheck) {
+export function createReputationCard() {
   const keyInput = el("input", { class: "input input--mono", type: "password", autocomplete: "off",
     placeholder: "AbuseIPDB API key", style: { maxWidth: "340px" } });
   const keyState = el("span", { class: "faint text-xs" });
@@ -13,15 +15,11 @@ export function createReputationCard(runCheck) {
     style: { width: "90px" } });
   const afterScrape = el("input", { class: "switch__input", type: "checkbox" });
   const msg = el("span", { class: "muted text-xs" });
-  const result = el("span", { class: "text-sm" });
-  const runButton = button({ label: "Reputation check", icon: "check", onClick: () => runCheck() });
 
   function show(s) {
     keyState.textContent = s.key_set ? "Key saved (…" + s.key_hint + ")" : "No key saved";
     maxInput.value = s.max_reports;
     afterScrape.checked = !!s.after_scrape;
-    runButton.title = s.key_set ? "Score every usable proxy and remove those over the limit"
-      : "Save an AbuseIPDB key first";
   }
 
   async function load() {
@@ -51,40 +49,27 @@ export function createReputationCard(runCheck) {
   } });
 
   const node = card({
-    title: "Reputation (AbuseIPDB)",
-    desc: "Scores each usable proxy's exit address and removes those reported more than the limit. "
-      + "Proxies that could not be scored (quota, errors) stay and are scored next time. "
-      + "Scores are cached for 7 days; the free plan allows 1,000 lookups a day. "
-      + "Local exits (127.0.0.1) are left alone.",
+    title: "IP reputation (AbuseIPDB)",
+    desc: "One key and one limit for every IP source. Tick \u201cOnly use exits with \u2264 N reports\u201d "
+      + "next to IP sources on Manual signup or Auto Generate, and each exit a signup is about to use "
+      + "\u2014 scraped proxy, zc-xray exit, Psiphon or Surfshark \u2014 is checked first and skipped if it "
+      + "is over the limit or cannot be scored. zc-xray also filters candidates at each refresh. "
+      + "Scores are cached for 7 days; the free plan allows 1,000 lookups a day.",
     body: el("div", { class: "stack" }, [
       el("div", { class: "row" }, [keyInput, keyState]),
       el("div", { class: "row" }, [
         el("label", { class: "field__label", text: "Max reports" }), maxInput,
-        el("label", { class: "switch" }, [
-          afterScrape, el("span", { class: "switch__track" }),
-          el("span", { class: "text-sm", text: "Check after every Scrape + verify" }),
-        ]),
         el("span", { class: "spacer" }),
         saveButton, clearButton,
       ]),
-      el("div", { class: "row" }, [runButton, result, msg]),
+      el("label", { class: "switch" }, [
+        afterScrape, el("span", { class: "switch__track" }),
+        el("span", { class: "text-sm", text: "Clean the scraped proxy pool after every Scrape + verify "
+          + "(removes proxies over the limit before any run picks them)" }),
+      ]),
+      msg,
     ]),
   });
 
-  return {
-    node,
-    runButton,
-    load,
-    paint(stats) {
-      const r = stats && stats.reputation;
-      const p = stats && stats.reputation_progress;
-      result.textContent = p && !r ? "Checking " + num(p.done) + " / " + num(p.total)
-          + " (" + num(p.removed) + " to remove)…"
-        : !r ? ""
-        : r.error === "no_key" ? "Last check: no key saved."
-        : r.error === "auth" ? "Last check: AbuseIPDB refused the key; nothing was removed."
-        : "Last check: removed " + num(r.removed) + ", " + num(r.unscored) + " not scored yet (kept), "
-          + num(r.kept) + " usable left, " + num(r.lookups) + " lookups.";
-    },
-  };
+  return { node, load };
 }

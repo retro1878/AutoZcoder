@@ -157,6 +157,7 @@ export async function mount({ root, signal }) {
       country: controls.country.value,
       pin_proxy: controls.pin.value.trim(),
       browser_display: controls.display.value,
+      reputation_check: repCheck,
       retries: parseInt(controls.retries.value, 10) || 0,
       claim_start: claimStartOn,
     };
@@ -201,6 +202,7 @@ export async function mount({ root, signal }) {
   }
   window.addEventListener("beforeunload", warnUnsaved);
 
+  let repCheck = false;
   let ipSources = [];
   let ipMode = "spread";
   let ipPick = "";
@@ -215,6 +217,7 @@ export async function mount({ root, signal }) {
     ipPick = o.ip_pick || "";
 
     const changed = () => { renderIpExits(true); syncVisibility(); saveOptions(); };
+    repCheck = !!o.reputation_check;
     const card = (id, label, detail) => {
       const input = el("input", { type: "checkbox", checked: ipSources.includes(id) });
       input.addEventListener("change", () => {
@@ -280,11 +283,27 @@ export async function mount({ root, signal }) {
         card("psiphon", "Psiphon", "Connected Psiphon regions"),
         card("surfshark", "Surfshark", "Connected Surfshark locations"),
       ]),
+      reputationLine(o),
       modeRow,
       help,
     ]);
     renderIpExits();
     return field;
+  }
+
+  // One switch for the whole run: every exit a signup is about to use is checked
+  // on AbuseIPDB first, whatever its source. Key and limit live in Settings.
+  function reputationLine(o) {
+    const input = el("input", { type: "checkbox", checked: repCheck });
+    input.addEventListener("change", () => { repCheck = input.checked; changed(); });
+    const limit = "\u2264 " + (o.reputation_max ?? 2) + " reports";
+    return el("label", { class: "checkline ip-reputation",
+      title: "Each exit's address is checked right before a signup uses it; one over the limit is skipped" }, [
+      input,
+      el("span", { text: "Only use exits with " + limit + " on AbuseIPDB" }),
+      o.reputation_key_set ? null
+        : el("span", { class: "text-warn text-xs", text: " \u2014 no key saved (Settings \u203a IP reputation)" }),
+    ]);
   }
 
   function buildOptions(o) {

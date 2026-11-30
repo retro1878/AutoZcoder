@@ -1954,6 +1954,8 @@ class GeneratorManager:
         # from the proxy pool. The dashboard sets the manifest path from config.
         from .local_exits import LocalExitPool
         self.local_exits = LocalExitPool(None, self.data_dir)
+        # per run: check every exit on AbuseIPDB right before a signup uses it
+        self.reputation_check = False
         # Prefetched claim tickets (0 = off): the minter thread lives as long
         # as this manager, so it is stopped with the gateway.
         self._captcha_tickets = CaptchaTicketPool(
@@ -3519,7 +3521,7 @@ class GeneratorManager:
                       "country", "proxy_types",
                       "pin_proxy", "retries", "claim", "claim500", "claim_start", "headless",
                       "invite_code", "captcha_strategy", "browser_display",
-                      "custom_ai_url", "custom_ai_key", "custom_ai_model")
+                      "custom_ai_url", "custom_ai_key", "custom_ai_model", "reputation_check")
 
     def save_options(self) -> None:
         """Persist dashboard generator options so they survive restarts."""
@@ -3543,6 +3545,7 @@ class GeneratorManager:
             "headless": self.headless,
             "browser_display": self.browser_display,
             "invite_code": self._invite_code,
+            "reputation_check": self.reputation_check,
         }
         try:
             self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -3643,6 +3646,8 @@ class GeneratorManager:
                 self.browser_display = "virtual" if self.headless else "auto"
         if kw.get("browser_display") in ("auto", "desktop", "virtual", "headless"):
             self.browser_display = kw["browser_display"]
+        if isinstance(kw.get("reputation_check"), bool):
+            self.reputation_check = kw["reputation_check"]
         # manual captcha means a human must see and solve it — a headless browser
         # makes that impossible, so headless is forced off whenever captcha=manual
         if self.captcha == "manual":
@@ -3779,6 +3784,9 @@ class GeneratorManager:
                 "pool_available": tc.get(
                     self.normalize_proxy_types(self.proxy_types), tc["all"]),
                 "local_available": len(self.local_exits.ready()),
+                "reputation_check": self.reputation_check,
+                "reputation_max": int(self.checker.extra_env.get("ZAI_ABUSE_MAX", "2") or 2),
+                "reputation_key_set": bool(self.checker.extra_env.get("ZAI_ABUSEIPDB_KEY")),
                 "local_configured": self.local_exits.configured(),
                 "country": getattr(self, "country", "ALL"),
                 "countries_available": self._country_counts(),
@@ -4040,6 +4048,7 @@ class GeneratorManager:
         snapshot._ip_last = ""
         if snapshot._pick_ip_exit() is None:
             raise ValueError(snapshot.ip_unavailable())
+        snapshot.reputation_check = bool(config.get("reputation_check", False))
         snapshot.claim, snapshot.claim500, snapshot.claim_start = False, False, True
         snapshot.retries = 0
         background = config.get("browser_display", "background") == "background"
@@ -4227,15 +4236,21 @@ class GeneratorManager:
         if exit_pick is None:
             raise VpnUnavailable(self.ip_unavailable())
         source = exit_pick["source"]
+        rep = self._reputation_gate() if self.reputation_check else None
         if source == "pool":
             env["ZAI_USE_POOL"] = "1"
             env["ZAI_POOL_SCOPE"] = "external"
+            if rep:
+                # the worker checks each candidate it picks (proxy_pool.pick_verified)
+                env.update({"ZAI_REPUTATION": "1",
+                            "ZAI_ABUSEIPDB_KEY": self.checker.extra_env["ZAI_ABUSEIPDB_KEY"],
+                            "ZAI_ABUSE_MAX": self.checker.extra_env.get("ZAI_ABUSE_MAX", "2")})
             schemes = self._proxy_type_schemes()
             if schemes:
                 env["ZAI_PROXY_TYPES"] = ",".join(schemes)
         elif source == "local":
             # checked end to end and recorded as spent before the worker starts
-            exit_ = self.local_exits.take(prefer_ip=exit_pick.get("region", ""))
+            exit_ = self.local_exits.take(prefer_ip=exit_pick.get("region", ""), accept=rep)
             if exit_ is None:
                 raise VpnUnavailable(self.local_exits.unavailable())
             env["ZAI_PROXY"] = f"socks5://127.0.0.1:{exit_['port']}"
@@ -4246,10 +4261,43 @@ class GeneratorManager:
         elif source == "pin":
             env["ZAI_PROXY"] = self.pin_proxy
         else:
+            if rep:
+                exit_pick = self._vpn_exit_checked(exit_pick, rep)
             env["ZAI_PROXY"] = f"socks5://127.0.0.1:{exit_pick['port']}"
             env["ZAI_REQUIRE_PROXY"] = "1"
             env["_GW_WORKER_ROUTE_LABEL"] = exit_pick["label"]
         return env
+
+    def _reputation_gate(self):
+        """ip -> (ok, reason) for a run with the AbuseIPDB check on."""
+        key = self.checker.extra_env.get("ZAI_ABUSEIPDB_KEY", "")
+        if not key:
+            raise VpnUnavailable("The AbuseIPDB check is on for this run, but no key is saved "
+                                 "(Settings > IP reputation).")
+        max_reports = int(self.checker.extra_env.get("ZAI_ABUSE_MAX", "2") or 2)
+        pool = self._proxy_pool()
+        return lambda ip: pool.reputation_ok(ip, key=key, max_reports=max_reports)
+
+    def _vpn_exit_checked(self, first: dict, rep) -> dict:
+        """The picked VPN exit if its current address passes the check, else another
+        connected exit of the selected networks that does ("stay on one" checks only
+        the pinned exit). The address is traced now: it changes as exits reconnect."""
+        from .vpn import trace_exit
+        exits = [first]
+        if self.ip_mode != "single":
+            exits += [e for s in self.ip_source_list() if s in self.VPN_SOURCE_IDS
+                      for e in self._source_exits(s) if self._exit_key(e) != self._exit_key(first)]
+        problems = []
+        for exit_ in exits:
+            info = trace_exit(exit_["port"])
+            if not info:
+                problems.append(f"{exit_['label']}: exit address unknown")
+                continue
+            ok, why = rep(info["ip"])
+            if ok:
+                return {**exit_, "label": f"{exit_['label']} \u00b7 {info['ip']}"}
+            problems.append(f"{exit_['label']} ({info['ip']}): {why}")
+        raise VpnUnavailable("No selected VPN exit passed the AbuseIPDB check: " + "; ".join(problems))
 
     def exit_pool(self):
         """The bundled exit network backing the current IP source, if any."""

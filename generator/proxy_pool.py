@@ -1369,6 +1369,9 @@ def pick_verified(tries=30, timeout=8, socks=False, country=None, types=None, sc
         mixed.extend(group)
         head = mixed
     candidates = head[:min(len(head), max(int(tries), 25))]
+    # the run asked for clean exits only: a candidate is scored once it passes the
+    # connection test, right before it is handed out, so a pick costs about one lookup
+    reputation = _env_bool('ZAI_REPUTATION')
 
     failures: list[tuple[str, str]] = []
     max_lat = _env_float('PROXY_MAX_LATENCY', MAX_LATENCY)
@@ -1382,6 +1385,12 @@ def pick_verified(tries=30, timeout=8, socks=False, country=None, types=None, sc
             except Exception as e:  # noqa: BLE001
                 lat, reason = None, classify_error(e)
             if lat is not None and lat <= max_lat:
+                if reputation:
+                    ip = _exit_ip(purl)
+                    ok, why = reputation_ok(ip) if ip else (True, 'local')
+                    if not ok:
+                        print(f'[proxy_pool] skipping {pp.redact(purl)}: {why}', flush=True)
+                        continue
                 if claim_used(purl, f"lat={lat:.2f}s"):
                     record_successes([(purl, lat, '')])
                     for f in futs:
@@ -1792,6 +1801,36 @@ def _abuse_lookup(ip, key, timeout=15):
         return int((r.json().get('data') or {}).get('totalReports') or 0)
     except (requests.RequestException, ValueError):
         return 'error'
+
+
+_ABUSE_LOCK = threading.Lock()
+
+
+def reputation_ok(ip, key=None, max_reports=None, lookup=_abuse_lookup):
+    """(ok, reason) for one exit address against AbuseIPDB, through the shared 7-day
+    cache (abuse_scores.json). Only a real score of at most `max_reports` passes: an
+    address that could not be scored (quota, network, refused key) does not, so a run
+    that asked for the check never uses an unknown address."""
+    key = (key if key is not None else os.environ.get('ZAI_ABUSEIPDB_KEY', '')).strip()
+    max_reports = _env_int('ZAI_ABUSE_MAX', 2) if max_reports is None else int(max_reports)
+    if not key:
+        return False, 'no AbuseIPDB key set'
+    with _ABUSE_LOCK:
+        try:
+            cache = json.loads(_read_text(_abuse_cache_path()) or '{}')
+        except ValueError:
+            cache = {}
+        hit = cache.get(ip)
+        if not (hit and time.time() - hit.get('at', 0) < ABUSE_TTL_DAYS * 86400):
+            res = lookup(ip, key)
+            if res in ('auth', 'quota', 'error'):
+                return False, {'auth': 'AbuseIPDB refused the key', 'quota': 'AbuseIPDB daily quota reached',
+                               'error': 'AbuseIPDB lookup failed'}[res]
+            hit = cache[ip] = {'reports': res, 'at': time.time()}
+            _atomic_write(_abuse_cache_path(), json.dumps(cache))
+    if hit['reports'] > max_reports:
+        return False, f"{hit['reports']} AbuseIPDB reports (limit {max_reports})"
+    return True, f"{hit['reports']} AbuseIPDB reports"
 
 
 def cmd_reputation(key=None, max_reports=None, budget=None, lookup=_abuse_lookup):

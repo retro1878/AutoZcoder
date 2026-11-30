@@ -440,8 +440,9 @@ class ReputationConfig(BaseModel):
     abuseipdb_key: str = ""
     # a proxy whose exit has more reports than this is removed
     max_reports: int = Field(default=2, ge=0)
-    # run the check at the end of every "Scrape + verify"
-    after_scrape: bool = True
+    # score the whole scraped pool at the end of every "Scrape + verify"; off by
+    # default: it spends hundreds of lookups, while a run's check spends one per use
+    after_scrape: bool = False
 
 
 class Config(BaseModel):

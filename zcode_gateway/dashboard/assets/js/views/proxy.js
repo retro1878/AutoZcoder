@@ -7,7 +7,6 @@ import { card, button, metric } from "../core/ui.js";
 import { locateCard } from "./generator/setup.js";
 import { createRelaysCard } from "./proxy/relays.js";
 import { createSourcesCard } from "./proxy/sources.js";
-import { createReputationCard } from "./proxy/reputation.js";
 import { num, duration } from "../core/format.js";
 
 const PRESETS = {
@@ -33,7 +32,6 @@ export async function mount({ root, signal }) {
   const loadWarning = el("div", { class: "notice notice--warn", role: "status", hidden: true });
   const relays = createRelaysCard();
   const sources = createSourcesCard(() => load());
-  const reputation = createReputationCard(() => run("reputation"));
 
   const autoToggle = el("input", { class: "switch__input", type: "checkbox" });
   const autoInterval = el("select", { class: "select", style: { maxWidth: "150px" } },
@@ -166,7 +164,6 @@ export async function mount({ root, signal }) {
     runButtons.verify = button({ label: "Verify raw", onClick: () => run("verify") });
     runButtons.recheck = button({ label: "Recheck pool", icon: "refresh", onClick: () => run("recheck") });
     runButtons.stop = button({ label: "Stop", variant: "danger", onClick: stop });
-    runButtons.reputation = reputation.runButton;
 
     const checker = card({
       title: "Proxy checker",
@@ -221,11 +218,10 @@ export async function mount({ root, signal }) {
     });
 
     fill(root, el("div", { class: "stack" }, [
-      loadWarning, checker, reputation.node, sources.node, maintenance, relays.node,
+      loadWarning, checker, sources.node, maintenance, relays.node,
     ]));
     applyPreset("balanced");
     relays.refresh();
-    reputation.load();
     loadAutoVerify();
     built = true;
   }
@@ -253,7 +249,6 @@ export async function mount({ root, signal }) {
       : px.state === "exited" ? "Finished"
       : px.state === "failed" ? "Failed" : "Idle";
 
-    reputation.paint(ps);
     for (const [key, btn] of Object.entries(runButtons)) {
       if (key === "stop") btn.hidden = !px.running;
       else btn.disabled = !!px.running;

@@ -4,6 +4,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 GEN = Path(__file__).resolve().parent.parent / "generator"
 if str(GEN) not in sys.path:
     sys.path.insert(0, str(GEN))
@@ -117,10 +119,10 @@ def test_key_is_saved_to_config_and_never_returned(tmp_path, monkeypatch):
     h = {"Authorization": f"Bearer {cfg.server.admin_key}"}
     with TestClient(app) as c:
         assert c.get("/admin/dash/reputation", headers=h).json() == {
-            "key_set": False, "key_hint": "", "max_reports": 2, "after_scrape": True}
+            "key_set": False, "key_hint": "", "max_reports": 2, "after_scrape": False}
         r = c.put("/admin/dash/reputation", headers=h,
                   json={"abuseipdb_key": KEY, "max_reports": 3}).json()
-        assert r == {"key_set": True, "key_hint": KEY[-4:], "max_reports": 3, "after_scrape": True}
+        assert r == {"key_set": True, "key_hint": KEY[-4:], "max_reports": 3, "after_scrape": False}
         assert KEY not in c.get("/admin/dash/reputation", headers=h).text
         assert KEY not in c.get("/admin/dash/settings", headers=h).text
         # blank keeps the saved key; other options still change
@@ -155,7 +157,7 @@ def test_reputation_settings_reach_the_proxy_checker(tmp_path, monkeypatch):
         app.state.app_state.generator = SimpleNamespace(checker=checker)
         c.put("/admin/dash/reputation", headers=h, json={"abuseipdb_key": KEY})
     assert checker.extra_env == {"ZAI_ABUSEIPDB_KEY": KEY, "ZAI_ABUSE_MAX": "2",
-                                 "ZAI_REPUTATION_AFTER": "1"}
+                                 "ZAI_REPUTATION_AFTER": "0"}
 
 
 def test_country_filter_applies_to_scraped_proxies(tmp_path):
@@ -233,3 +235,99 @@ def test_claim_picks_ask_for_scraped_proxies_only():
     assert _pick_scraped(New(), tries=3, socks=True) == "socks5://8.8.8.8:1080"
     assert asked == [{"scope": "external", "tries": 3, "socks": True}]
     assert _pick_scraped(Old(), tries=3, socks=True) == "socks5://9.9.9.9:1080"
+
+
+# ---- per-run check at the point of use ------------------------------------
+
+def test_reputation_ok_passes_only_a_real_score_within_the_limit(tmp_path):
+    proxy_pool.set_output_dir(str(tmp_path))
+    answers = {"1.1.1.1": 2, "2.2.2.2": 3, "3.3.3.3": "quota"}
+    asked = []
+
+    def lookup(ip, key):
+        asked.append(ip)
+        return answers[ip]
+
+    assert proxy_pool.reputation_ok("1.1.1.1", key="k", max_reports=2, lookup=lookup)[0] is True
+    assert proxy_pool.reputation_ok("2.2.2.2", key="k", max_reports=2, lookup=lookup) == (
+        False, "3 AbuseIPDB reports (limit 2)")
+    assert proxy_pool.reputation_ok("3.3.3.3", key="k", max_reports=2, lookup=lookup)[0] is False
+    assert proxy_pool.reputation_ok("1.1.1.1", key="k", max_reports=2, lookup=lookup)[0] is True
+    assert asked == ["1.1.1.1", "2.2.2.2", "3.3.3.3"]          # the second 1.1.1.1 came from the cache
+    assert proxy_pool.reputation_ok("1.1.1.1", key="", lookup=lookup) == (False, "no AbuseIPDB key set")
+
+
+def test_pool_pick_skips_reported_candidates_when_the_run_asks(tmp_path, monkeypatch):
+    dirty, clean = "socks5://2.2.2.2:1080", "socks5://1.1.1.1:1080"
+    _seed(tmp_path, [dirty, clean])
+    monkeypatch.setenv("ZAI_REPUTATION", "1")
+    monkeypatch.setenv("ZAI_ABUSEIPDB_KEY", "k")
+    monkeypatch.setenv("ZAI_ABUSE_MAX", "2")
+    (tmp_path / "abuse_scores.json").write_text(json.dumps({
+        "2.2.2.2": {"reports": 9, "at": time.time()}, "1.1.1.1": {"reports": 0, "at": time.time()}}))
+    probed = []
+    monkeypatch.setattr(proxy_pool, "probe_detailed", lambda p, t: probed.append(p) or (0.3, "ok"))
+    assert proxy_pool.pick_verified(tries=5) == clean
+    # scored only after passing the connection test; the reported one is not handed out
+    assert set(probed) <= {clean, dirty} and clean in probed
+    assert dirty not in proxy_pool.load_used()
+
+
+def _manager(tmp_path):
+    from zcode_gateway.generator import GeneratorManager
+    data = tmp_path / "data"
+    data.mkdir()
+    mgr = GeneratorManager(tmp_path, data_dir=data)
+    mgr.checker.extra_env = {"ZAI_ABUSEIPDB_KEY": "k", "ZAI_ABUSE_MAX": "2"}
+    return mgr
+
+
+def test_run_with_the_check_passes_it_to_the_pool_worker(tmp_path):
+    mgr = _manager(tmp_path)
+    mgr.pool_file.write_text("socks5://8.8.8.8:1080\n", encoding="utf-8")
+    mgr.ip_sources, mgr.proxy_types, mgr.reputation_check = ["pool"], "all", True
+    env = mgr._worker_env("w1")
+    assert env["ZAI_REPUTATION"] == "1" and env["ZAI_ABUSEIPDB_KEY"] == "k" and env["ZAI_ABUSE_MAX"] == "2"
+    mgr.reputation_check = False
+    assert "ZAI_REPUTATION" not in mgr._worker_env("w2")
+
+
+def test_run_with_the_check_skips_a_reported_zc_xray_exit(tmp_path):
+    from zcode_gateway.local_exits import LocalExitPool
+    mgr = _manager(tmp_path)
+    manifest = tmp_path / "selected.json"
+    manifest.write_text(json.dumps([{"port": 20001, "exit_ip": "2.2.2.2"},
+                                     {"port": 20002, "exit_ip": "1.1.1.1"}]))
+    mgr.local_exits = LocalExitPool(manifest, mgr.data_dir, check=lambda port: True)
+    (mgr.data_dir / "abuse_scores.json").write_text(json.dumps({
+        "2.2.2.2": {"reports": 9, "at": time.time()}, "1.1.1.1": {"reports": 1, "at": time.time()}}))
+    mgr.ip_sources, mgr.reputation_check = ["local"], True
+    assert mgr._worker_env("w1")["ZAI_PROXY"] == "socks5://127.0.0.1:20002"
+    assert "2.2.2.2" not in mgr.local_exits.used()              # skipped, not spent
+
+
+def test_run_with_the_check_traces_and_checks_vpn_exits(tmp_path, monkeypatch):
+    import zcode_gateway.vpn as vpn
+    from zcode_gateway.generator import VpnUnavailable
+    mgr = _manager(tmp_path)
+    (mgr.data_dir / "abuse_scores.json").write_text(json.dumps({
+        "2.2.2.2": {"reports": 9, "at": time.time()}, "1.1.1.1": {"reports": 0, "at": time.time()}}))
+    exits = {"DE": {"source": "psiphon", "region": "DE", "port": 41001, "label": "Psiphon DE"},
+             "NL": {"source": "psiphon", "region": "NL", "port": 41002, "label": "Psiphon NL"}}
+    ips = {41001: "2.2.2.2", 41002: "1.1.1.1"}
+    monkeypatch.setattr(vpn, "trace_exit", lambda port, timeout=20.0: {"ip": ips[port], "loc": ""})
+    monkeypatch.setattr(mgr, "_source_exits", lambda s: list(exits.values()) if s == "psiphon" else [])
+    mgr.ip_sources = ["psiphon"]
+    rep = mgr._reputation_gate()
+    picked = mgr._vpn_exit_checked(exits["DE"], rep)
+    assert picked["port"] == 41002 and picked["label"].endswith("1.1.1.1")
+    mgr.ip_mode = "single"                                     # stay on one: never swap exits
+    with pytest.raises(VpnUnavailable, match="9 AbuseIPDB reports"):
+        mgr._vpn_exit_checked(exits["DE"], rep)
+
+
+def test_auto_profile_validates_the_check(tmp_path):
+    from zcode_gateway.auto_generate import validate_config
+    assert validate_config({"reputation_check": True})["reputation_check"] is True
+    with pytest.raises(ValueError, match="reputation_check"):
+        validate_config({"reputation_check": "yes"})

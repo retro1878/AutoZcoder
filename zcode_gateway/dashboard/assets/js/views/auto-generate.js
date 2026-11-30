@@ -10,7 +10,7 @@ const SOURCES = ["pool", "local", "direct", "pin", ...VPN_SOURCES];
 const DEFAULTS = {
   mode: "goal", target: 20, attempt_limit: 100, concurrency: 1,
   cooldown_seconds: 60, ip_source: "direct", ip_sources: [], ip_mode: "spread", ip_pick: "",
-  captcha: "ai", browser_display: "background",
+  captcha: "ai", browser_display: "background", reputation_check: false,
   timeout_seconds: 900, failure_limit: 5,
 };
 const TERMINAL = new Set(["idle", "completed", "stopped", "failed"]);
@@ -158,6 +158,16 @@ export function createAutoGenerate({ signal } = {}) {
     return el("label", { class: "chip", title: detail }, [input, el("span", { text: title })]);
   };
   const ipPickSelect = el("select", { class: "select", "aria-label": "Exit in use" });
+  // One switch for the whole run: every exit is checked on AbuseIPDB before use.
+  const repInput = el("input", { type: "checkbox" });
+  ipInputs.push(repInput);
+  repInput.addEventListener("change", () => edited());
+  const repLimit = el("span", { text: "Only use exits with \u2264 2 reports on AbuseIPDB" });
+  const repWarn = el("span", { class: "text-warn text-xs", hidden: true,
+    text: " \u2014 no key saved (Settings \u203a IP reputation)" });
+  const repLine = el("label", { class: "checkline ip-reputation",
+    title: "Each exit's address is checked right before a signup uses it; one over the limit is skipped" },
+    [repInput, repLimit, repWarn]);
   ipPickSelect.addEventListener("change", () => { ipPick = ipPickSelect.value; edited(); });
   const pickSlot = el("div", { class: "ip-pick", hidden: true }, [ipPickSelect]);
   const ipHelp = el("p", { class: "field__help" });
@@ -202,6 +212,7 @@ export function createAutoGenerate({ signal } = {}) {
       chip("psiphon", "Psiphon", "Rotates connected Psiphon regions"),
       chip("surfshark", "Surfshark", "Rotates connected Surfshark locations"),
     ]),
+    repLine,
     modeRow,
     ipHelp,
   ]);
@@ -278,7 +289,8 @@ export function createAutoGenerate({ signal } = {}) {
     const config = { mode: controls.mode.value, ip_source: ipSources[0],
       ip_sources: [...ipSources], ip_mode: ipMode, ip_pick: ipPick,
       captcha: controls.captcha.value || DEFAULTS.captcha,
-      browser_display: controls.browser_display.value || DEFAULTS.browser_display };
+      browser_display: controls.browser_display.value || DEFAULTS.browser_display,
+      reputation_check: repInput.checked };
     for (const key of ["target", "attempt_limit", "concurrency", "cooldown_seconds", "timeout_seconds", "failure_limit"]) {
       config[key] = Number(controls[key].value);
     }
@@ -298,6 +310,7 @@ export function createAutoGenerate({ signal } = {}) {
     if (!ipSources.length) ipSources = ["direct"];
     ipMode = config.ip_mode === "single" ? "single" : "spread";
     ipPick = config.ip_pick || "";
+    repInput.checked = !!config.reputation_check;
     for (const input of ipInputs) input.checked = ipSources.includes(input.value);
     for (const input of modeInputs) input.checked = input.value === ipMode;
     renderIpExits();
@@ -340,6 +353,8 @@ export function createAutoGenerate({ signal } = {}) {
     poolAvailable = data.pool_available || 0;
     poolLabel.textContent = "Proxy pool (" + poolAvailable + ")";
     localLabel.textContent = "zc-xray exits (" + (data.local_available || 0) + ")";
+    repLimit.textContent = "Only use exits with \u2264 " + (data.reputation_max ?? 2) + " reports on AbuseIPDB";
+    repWarn.hidden = !!data.reputation_key_set;
     if (!hydrated) {
       writeConfig(data.config);
       hydrated = true;

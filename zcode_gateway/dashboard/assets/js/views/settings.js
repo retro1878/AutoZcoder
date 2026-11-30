@@ -7,6 +7,7 @@ import { toast } from "../core/toast.js";
 import { card, button } from "../core/ui.js";
 import { can, why, platform } from "../core/caps.js";
 import { checkNow as checkForUpdates } from "../core/updates.js";
+import { createReputationCard } from "./proxy/reputation.js";
 
 // [path, kind, label, help, opts]  kind: bool | enum | model | int | float | text
 const SECTIONS = [
@@ -291,6 +292,9 @@ export async function mount({ root, signal }) {
     ]);
     bar.querySelectorAll(".btn").forEach((b) => b.setAttribute("data-needs-dirty", ""));
 
+    // saves on its own, so it sits outside the settings form and its dirty tracking
+    const reputation = createReputationCard();
+    reputation.load();
     fill(root, el("div", { class: "stack" }, [
       el("div", { class: "row" }, [
         search,
@@ -317,6 +321,7 @@ export async function mount({ root, signal }) {
           el("div", { class: "empty__text", "data-nomatch": "", hidden: true, text: "No settings match that filter." }),
         ]),
       ]),
+      reputation.node,
       bar,
     ]));
 

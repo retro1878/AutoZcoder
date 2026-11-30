@@ -1797,6 +1797,8 @@ def _auto_public(controller, manager=None) -> dict:
                     pool_available=manager._types_counts("external").get(
                         manager.normalize_proxy_types(manager.proxy_types), 0),
                     local_available=len(manager.local_exits.ready()),
+                    reputation_max=int(manager.checker.extra_env.get("ZAI_ABUSE_MAX", "2") or 2),
+                    reputation_key_set=bool(manager.checker.extra_env.get("ZAI_ABUSEIPDB_KEY")),
                     workers=manager.auto_worker_public(status.get("id", "")))
     return body
 

@@ -24,6 +24,7 @@ DEFAULT_CONFIG = {
     "ip_mode": "spread", "ip_pick": "", "captcha": "ai",
     "timeout_seconds": 900, "failure_limit": 5,
     "browser_display": "background",
+    "reputation_check": False,
 }
 IP_SOURCES = ("pool", "local", "direct", "pin", "psiphon", "surfshark")
 _BOUNDS = {
@@ -80,6 +81,8 @@ def validate_config(config):
         raise ValueError("invalid ip_sources")
     if len(set(selected)) != len(selected):
         raise ValueError("duplicate ip_sources")
+    if not isinstance(value["reputation_check"], bool):
+        raise ValueError("reputation_check must be true or false")
     if not isinstance(value["ip_pick"], str) or len(value["ip_pick"]) > 64:
         raise ValueError("invalid ip_pick")
     if value["mode"] == "goal" and value["attempt_limit"] < value["target"]:
