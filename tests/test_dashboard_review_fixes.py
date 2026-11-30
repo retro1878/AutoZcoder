@@ -174,7 +174,7 @@ def test_ip_sources_allow_several_providers_and_a_shared_mode(dashboard):
     pool = page.get_by_role("checkbox", name="Proxy pool (3)")
     pool.wait_for()
     assert pool.is_checked()
-    assert page.get_by_label("Proxy types", exact=True).is_visible()
+    assert page.get_by_label("Proxy pool: proxy types", exact=True).is_visible()
     assert not page.locator("#generator-pin").is_visible()
     # mode only concerns the bundled networks, not the pool
     mode = page.locator(".ip-line", has_text="Mode")
