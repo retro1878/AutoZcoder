@@ -10,6 +10,7 @@ GEN = Path(__file__).resolve().parent.parent / "generator"
 if str(GEN) not in sys.path:
     sys.path.insert(0, str(GEN))
 
+pytest.importorskip("playwright.sync_api")  # generator main imports it; branch CI does not install it
 import main as gen_main  # noqa: E402
 
 from zcode_gateway.generator import GeneratorManager  # noqa: E402
