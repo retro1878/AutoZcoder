@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from .captcha_tickets import CaptchaTicketPool
 
 from .process_env import external_process_env
@@ -295,7 +295,7 @@ def venv_python(*, ready: bool = True) -> str:
 def _python_version_of(path: str) -> tuple[int, int]:
     """(major, minor) from an install folder name: Python313, Python3.13,
     PythonSoftwareFoundation.Python.3.13_…  — (0, 0) when it has none."""
-    m = re.search(r"Python\.?(3)\.?(\d{1,2})(?!\d)", str(Path(path).parent.name), re.I)
+    m = re.search(r"Python\.?(3)\.?(\d{1,2})(?!\d)", PureWindowsPath(path).parent.name, re.I)
     return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
 
 
