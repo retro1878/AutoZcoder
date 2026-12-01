@@ -12,6 +12,13 @@ import { card, button, badge } from "../../core/ui.js";
 // Hostname labels plus a letter TLD or an IDN (punycode) TLD such as xn--p1ai.
 const DOMAIN_RE = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/;
 
+const IR_TLD_RE = /\.ir\.?$/i;
+const IR_WARNING = "Z.ai doesn't allow registrations with .ir domains. You can still save yours, but use a different domain for Z.ai signups.";
+
+function parseDomains(value) {
+  return value.trim().split(/[,\s]+/).filter(Boolean).map(d => d.toLowerCase().replace(/^@/, ""));
+}
+
 const CF_PERMISSIONS = [
   ["Account", "Workers Scripts", "Edit"],
   ["Account", "Workers KV Storage", "Edit"],
@@ -33,9 +40,29 @@ export function createMailCard() {
     deferred: new Set(),
     advancedOpen: false,
     testing: false,
+    ready: false,
+    credentialsInitialized: false,
+    savingRotation: false,
+    auth: "token",            // "token" (scoped API token) | "global" (Global API key)
+    authChosen: false,
   };
 
-  const body = el("div", { class: "stack" });
+  // What the selected sign-in method sends. Empty fields keep the saved value.
+  function credentialBody() {
+    if (state.auth === "global") {
+      return { cf_global_key: fields.globalKey.value.trim(), cf_email: fields.cfEmail.value.trim() };
+    }
+    return { cf_token: fields.token.value.trim() };
+  }
+
+  // Clear only what was actually sent: a value typed while the request was in
+  // flight is a newer, unsaved entry and must survive.
+  function clearCredentialFields(sent) {
+    if (fields.token.value.trim() === (sent.cf_token || "")) fields.token.value = "";
+    if (fields.globalKey.value.trim() === (sent.cf_global_key || "")) fields.globalKey.value = "";
+  }
+
+  const body = el("div", { class: "mail-setup stack" });
   const node = card({
     title: "Email setup",
     desc: "Connect a Cloudflare domain to the verification inbox.",
@@ -84,9 +111,12 @@ export function createMailCard() {
     const isActive = m.active === domain;
     const multi = (m.domains || []).length > 1;
 
-    const header = el("div", { class: "row row--tight" }, [
-      el("span", { class: "mono", text: domain }),
-      el("span", { class: "text-sm " + statusClass, text: statusText }),
+    const header = el("div", { class: "mail-domain-row" }, [
+      el("div", { class: "mail-domain-name" }, [
+        el("strong", { text: domain }),
+        el("span", { class: "text-sm " + statusClass, text: statusText }),
+        IR_TLD_RE.test(domain) ? el("span", { class: "text-sm text-warn", text: "Not accepted by Z.ai for signups" }) : null,
+      ]),
       inUse ? badge(m.rotate ? "In rotation" : "Used for signups", "accent") : null,
       multi && !m.rotate && !isActive
         ? button({ label: "Use for signups", disabled: state.deploying,
@@ -165,10 +195,13 @@ export function createMailCard() {
 
   async function deploy() {
     if (state.deploying || state.testing) return;
-    const domains = fields.domains.value.trim();
-    const added = domains.split(/[,\s]+/).filter(Boolean).map(d => d.toLowerCase().replace(/^@/, ""));
-    const token = fields.token.value.trim();
+    const added = parseDomains(fields.domains.value);
     const account = fields.account.value.trim();
+    const creds = credentialBody();
+    if (state.auth === "global" && creds.cf_global_key && !creds.cf_email) {
+      toast("Enter the email of the Cloudflare account that owns the Global API key", "warn");
+      return;
+    }
 
     state.deploying = true;
     state.message = "Setting up email…";
@@ -191,16 +224,17 @@ export function createMailCard() {
           domains: [...new Set([...(current.domains || []), ...added])],
         });
         fields.domains.value = "";
+        updateDomainWarning();
       }
       const r = await api.post("/admin/dash/generator/mail/deploy", {
-        cf_token: token, cf_account_id: account,
+        ...creds, cf_account_id: account,
       });
       state.log = (r.steps || []).join("\n");
       rememberRouting(r.routing);
       if (r.ok) {
         toast(r.ready ? "Email setup complete" : "Worker deployed; review routing and inbox readiness",
               r.ready ? "ok" : "warn");
-        fields.token.value = "";
+        clearCredentialFields(creds);
         state.message = r.ready ? "" : "Worker deployed; email setup still needs attention.";
       } else {
         state.message = r.error || "Setup did not finish.";
@@ -257,15 +291,15 @@ export function createMailCard() {
   }
 
   async function saveToken() {
-    const token = fields.token.value.trim();
+    const creds = credentialBody();
     const account = fields.account.value.trim();
-    if (!token && !account) { toast("Enter a token first", "warn"); return; }
+    if (!creds.cf_token && !creds.cf_global_key && !account) { toast("Enter a token or key first", "warn"); return; }
     try {
-      const r = await api.post("/admin/dash/generator/mail/cf-credentials", { cf_token: token, cf_account_id: account });
+      const r = await api.post("/admin/dash/generator/mail/cf-credentials", { ...creds, cf_account_id: account });
       if (!r || r.saved === false || (!r.ok && r.saved !== true)) {
         throw new Error(r?.error || "Token was not saved.");
       }
-      if (fields.token.value.trim() === token) fields.token.value = "";
+      clearCredentialFields(creds);
       const unverified = !r.ok || r.verified === false;
       state.message = unverified
         ? (r.error || "Token saved, but Cloudflare verification is pending. Retry verification before setup.")
@@ -334,6 +368,7 @@ export function createMailCard() {
   }
 
   async function setRotate(on) {
+    state.savingRotation = rotateInput.disabled = true;
     try {
       await api.post("/admin/dash/generator/mail", { rotate: on });
       toast(on ? "Signups rotate across routed domains" : "Signups use one domain", "ok");
@@ -341,6 +376,9 @@ export function createMailCard() {
     } catch (e) {
       rotateInput.checked = !on;
       toast(e.message, "err");
+    } finally {
+      state.savingRotation = false;
+      rotateInput.disabled = state.deploying;
     }
   }
 
@@ -371,36 +409,100 @@ export function createMailCard() {
     domains: el("textarea", {
       class: "textarea", id: "mail-new-domain", rows: 2, spellcheck: false,
       autocapitalize: "none", placeholder: "example.com, another-domain.com",
+      "aria-describedby": "mail-domain-help mail-domain-warning",
     }),
     token: el("input", { class: "input", id: "mail-cf-token", type: "password", autocomplete: "off" }),
+    globalKey: el("input", { class: "input", id: "mail-cf-global-key", type: "password", autocomplete: "off" }),
+    cfEmail: el("input", { class: "input", id: "mail-cf-email", type: "email", autocomplete: "off",
+                           placeholder: "you@example.com" }),
     account: el("input", { class: "input", id: "mail-cf-account", type: "text", autocomplete: "off" }),
     inboxUrl: el("input", { class: "input input--mono", id: "mail-inbox-url", type: "text" }),
     inboxSecret: el("input", { class: "input", id: "mail-inbox-secret", type: "password", autocomplete: "off" }),
   };
+  const domainWarning = el("p", { class: "mail-domain-warning text-sm text-warn", id: "mail-domain-warning", role: "status" });
+  function updateDomainWarning() {
+    const next = parseDomains(fields.domains.value).some(d => IR_TLD_RE.test(d)) ? IR_WARNING : "";
+    if (domainWarning.textContent !== next) domainWarning.textContent = next;
+  }
+  fields.domains.addEventListener("input", () => {
+    updateDomainWarning();
+    updateDeployLabel();
+  });
+
+  const authInputs = {};
+  const authChoice = el("div", { class: "row", role: "radiogroup", "aria-label": "Cloudflare sign-in method" },
+    [["token", "API token (recommended)"], ["global", "Global API key"]].map(([value, label]) => {
+      const input = el("input", { type: "radio", name: "mail-cf-auth", value, checked: value === state.auth });
+      input.addEventListener("change", () => { if (input.checked) { state.authChosen = true; setAuth(value); } });
+      authInputs[value] = input;
+      return el("label", { class: "chip" }, [input, el("span", { text: label })]);
+    }));
+  const tokenPanel = el("div", { class: "stack--tight" });
+  const globalPanel = el("div", { class: "stack--tight", hidden: true }, [
+    el("div", { class: "field" }, [
+      el("label", { class: "field__label", for: "mail-cf-email", text: "Cloudflare account email" }),
+      fields.cfEmail,
+      el("p", { class: "field__help", text: "Only used to sign in to Cloudflare, not for Z.ai signups." }),
+    ]),
+    el("div", { class: "field" }, [
+      el("label", { class: "field__label", for: "mail-cf-global-key", text: "Global API key" }),
+      fields.globalKey,
+      el("div", { class: "field__help", text:
+        "Cloudflare > My Profile > API keys > Global API key > View. It has full access to your whole Cloudflare account, so only use it on a server you trust. An API token with just the permissions it needs is safer." }),
+    ]),
+  ]);
+
+  function setAuth(value) {
+    state.auth = value;
+    authInputs[value].checked = true;
+    tokenPanel.hidden = value !== "token";
+    globalPanel.hidden = value !== "global";
+  }
 
   const statusLine = el("div", { class: "text-sm", role: "status" });
   const statusError = el("p", { class: "field__error", role: "alert", hidden: true });
   const messageLine = el("p", { class: "text-sm" });
-  const routingBox = el("div", { class: "stack--tight" });
+  const routingBox = el("div", { class: "mail-domain-list" });
   const logBox = el("pre", { class: "code", hidden: true });
   const inboxLine = el("span", { class: "muted text-xs", role: "status" });
   const domainList = el("div", { class: "stack--tight" });
   const tokenNote = el("div", { class: "field__help" });
   const clearBtnSlot = el("span");
+  const credentialsSummary = el("span", { class: "muted text-sm" });
+  const credentials = el("details", { class: "help-details mail-credentials", open: true }, [
+    el("summary", {}, ["Cloudflare credentials", credentialsSummary]),
+    el("div", { class: "stack mail-credentials-body" }, [
+      authChoice, tokenPanel, globalPanel, tokenNote,
+    ]),
+  ]);
+  const savedDomains = el("section", { class: "mail-section stack--tight", "aria-label": "Saved signup domains", hidden: true }, [
+    el("h3", { text: "Saved signup domains" }),
+  ]);
 
-  const rotateInput = el("input", { class: "switch__input", type: "checkbox", id: "mail-rotate" });
+  const rotateInput = el("input", { class: "switch__input", type: "checkbox", id: "mail-rotate",
+                                    "aria-describedby": "mail-rotate-help" });
   rotateInput.addEventListener("change", () => setRotate(rotateInput.checked));
-  const rotateField = el("div", { class: "field" }, [
+  const rotateHelp = el("p", { class: "field__help", id: "mail-rotate-help", role: "status" });
+  const rotateField = el("div", { class: "mail-rotation field", hidden: true }, [
     el("label", { class: "switch" }, [
       rotateInput, el("span", { class: "switch__track" }),
-      el("span", { class: "text-sm", text: "Rotate signups across all routed domains" }),
+      el("span", { class: "text-sm", text: "Rotate signup domains" }),
     ]),
-    el("div", { class: "field__help", text:
-      "Each signup picks a random domain whose routing is configured. Domains still pending are skipped." }),
+    rotateHelp,
   ]);
+  savedDomains.append(rotateField, routingBox);
 
   const deployBtn = button({ label: "Set up email", variant: "primary", onClick: deploy });
   const testBtn = button({ label: "Test worker inbox", onClick: testInbox });
+
+  function updateDeployLabel() {
+    const label = state.deploying ? "Setting up email…"
+      : !state.ready ? "Set up email"
+      : fields.domains.value.trim() ? "Add and configure domains" : "Run setup again";
+    deployBtn.querySelector("span").textContent = label;
+    deployBtn.setAttribute("aria-label", label);
+    deployBtn.title = label;
+  }
 
   function paint(m) {
     const doms = m.domains || [];
@@ -410,14 +512,15 @@ export function createMailCard() {
     const routingDone = m.routing_in_use_done === true;
     const needsConfirmation = inUse.some((d) => state.review.has(d));
     const ready = inboxVerified && routingDone && !needsConfirmation && m.ready !== false;
+    state.ready = ready;
 
     const status = state.deploying ? "Setting up email…"
       : needsConfirmation ? "Routing change needs approval"
       : ready ? "Email ready"
-      : !doms.length ? "Enter your domain and Cloudflare API token to begin"
-      : !credentialsSaved ? "Worker setup pending"
-      : !inboxVerified && !routingDone ? "Inbox verification and domain routing pending"
-      : !inboxVerified ? "Credentials saved; inbox verification pending"
+      : !doms.length ? "Email not set up yet"
+      : !credentialsSaved ? "Verification inbox not set up yet"
+      : !inboxVerified && !routingDone ? "Inbox and domain routing need setup"
+      : !inboxVerified ? "Inbox test needed"
       : !inUse.length ? (m.rotate ? "No routed domain yet; finish routing for at least one"
                                   : "Choose a domain for signups")
       : "Inbox verified; domain routing pending";
@@ -428,10 +531,22 @@ export function createMailCard() {
     messageLine.textContent = state.message;
     messageLine.hidden = !state.message;
 
+    if (!state.authChosen && m.cf_auth) { state.authChosen = true; setAuth(m.cf_auth); }
+    fields.globalKey.placeholder = m.cf_global_key_set
+      ? "Key saved; leave empty to keep it" : "37-character Global API key";
+    if (m.cf_email && document.activeElement !== fields.cfEmail && !fields.cfEmail.value) {
+      fields.cfEmail.value = m.cf_email;
+    }
     fields.token.placeholder = m.cf_token_set
       ? "Token saved; leave empty to keep it" : "Paste your Cloudflare API token";
-    tokenNote.textContent = m.cf_token_set ? "API token saved. You do not need to enter it again." : "";
-    tokenNote.hidden = !m.cf_token_set;
+    const savedCredential = m.cf_token_set ? "API token saved" : m.cf_global_key_set ? "Global API key saved" : "";
+    credentialsSummary.textContent = savedCredential || "Not saved";
+    tokenNote.textContent = savedCredential ? "Leave the saved token or key blank to keep it." : "";
+    tokenNote.hidden = !savedCredential;
+    if (!state.credentialsInitialized) {
+      if (!credentials.contains(document.activeElement)) credentials.open = !savedCredential;
+      state.credentialsInitialized = true;
+    }
 
     fields.account.placeholder = m.cf_account_id
       ? "Account saved; leave empty to keep it" : "Only needed if your token sees several accounts";
@@ -443,14 +558,20 @@ export function createMailCard() {
       fields.inboxUrl.defaultValue = fields.inboxUrl.value;
     }
 
-    fill(clearBtnSlot, m.cf_token_set
+    fill(clearBtnSlot, (m.cf_token_set || m.cf_global_key_set)
       ? button({ label: "Remove saved token", variant: "quiet", onClick: clearToken })
       : null);
 
     fill(routingBox, doms.map((d) => routingRow(d, m)));
-    rotateField.hidden = doms.length < 2;
-    if (document.activeElement !== rotateInput) rotateInput.checked = m.rotate === true;
-    rotateInput.disabled = state.deploying;
+    savedDomains.hidden = !doms.length;
+    rotateField.hidden = doms.length < 2 && !m.rotate;
+    rotateInput.checked = m.rotate === true;
+    const mode = !m.rotate ? "Use one domain. Select it below."
+      : inUse.length > 1 ? `Each signup picks randomly from ${inUse.length} routed domains.`
+      : inUse.length === 1 ? "Only one domain is routed, so all signups use it."
+      : "No routed domains yet. Finish routing before starting signups.";
+    if (rotateHelp.textContent !== mode) rotateHelp.textContent = mode;
+    rotateInput.disabled = state.deploying || state.savingRotation;
     fill(domainList, doms.map((d) => el("div", { class: "row row--tight" }, [
       el("span", { class: "mono text-sm", text: d }),
       button({ label: "Mark routing done", onClick: () => markRoutingDone(d) }),
@@ -463,35 +584,44 @@ export function createMailCard() {
 
     testBtn.hidden = !credentialsSaved;
     testBtn.disabled = deployBtn.disabled = state.deploying || state.testing;
-    deployBtn.querySelector("span").textContent = state.deploying ? "Setting up email…" : ready ? "Run setup again" : "Set up email";
+    updateDeployLabel();
     for (const f of Object.values(fields)) f.disabled = state.deploying;
   }
 
   function build() {
-    fill(body, [
-      el("div", { class: "mail-overview stack--tight" }, [
-        el("div", { class: "row" }, [statusLine, testBtn]), routingBox, rotateField, inboxLine,
-        el("p", { class: "field__help", text:
-          "An inbox test only proves the worker answers. Send a real email to verify delivery." }),
-      ]),
-      statusError,
-      el("div", { class: "field" }, [
-        el("label", { class: "field__label", for: "mail-new-domain", text: "Domain(s)" }),
-        fields.domains,
-        el("div", { class: "field__help", text: "Separate domains with commas or new lines." }),
-      ]),
+    fill(tokenPanel, [
       el("div", { class: "field" }, [
         el("label", { class: "field__label", for: "mail-cf-token", text: "Cloudflare API token" }),
         fields.token,
-        tokenNote,
       ]),
       tokenHelp(),
-      el("div", { class: "row" }, [
-        deployBtn,
-        el("span", { class: "field__help", text: "First setup takes 1–2 minutes. Retries reuse the saved worker." }),
+    ]);
+    fill(body, [
+      el("section", { class: "mail-overview", "aria-label": "Verification inbox" }, [
+        el("div", { class: "stack--tight" }, [
+          statusLine,
+          el("p", { class: "field__help", text: "The inbox test checks that the worker responds. Send a real email to confirm delivery." }),
+          inboxLine,
+        ]),
+        testBtn,
       ]),
-      messageLine,
-      logBox,
+      statusError,
+      savedDomains,
+      el("section", { class: "mail-section stack", "aria-label": "Add signup domains" }, [
+        el("div", { class: "field" }, [
+          el("label", { class: "mail-section-title", for: "mail-new-domain", text: "Add signup domains" }),
+          el("p", { class: "field__help", id: "mail-domain-help", text:
+            "Enter domains managed in Cloudflare, not full email addresses. Separate them with commas or new lines. Z.ai does not accept .ir domains for signups." }),
+          fields.domains, domainWarning,
+        ]),
+        credentials,
+        el("div", { class: "row mail-actions" }, [
+          deployBtn,
+          el("span", { class: "field__help", text: "First setup takes 1–2 minutes. Retries reuse the saved worker." }),
+        ]),
+        messageLine,
+        logBox,
+      ]),
       el("details", { class: "help-details", open: state.advancedOpen,
         on: { toggle: (e) => { state.advancedOpen = e.target.open; } } }, [
         el("summary", { text: "Advanced / manual recovery" }),
@@ -533,8 +663,8 @@ export function createMailCard() {
     } catch (e) {
       statusError.textContent = "Email status unavailable: " + e.message + ". Use Refresh to retry; your entries are kept.";
       statusError.hidden = false;
-       testBtn.disabled = deployBtn.disabled = state.deploying || state.testing;
-       inboxLine.textContent = state.inboxMessage;
+      testBtn.disabled = deployBtn.disabled = state.deploying || state.testing;
+      inboxLine.textContent = state.inboxMessage;
       for (const f of Object.values(fields)) f.disabled = state.deploying;
     }
   }

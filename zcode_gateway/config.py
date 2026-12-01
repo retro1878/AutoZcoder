@@ -356,6 +356,13 @@ class StoreConfig(BaseModel):
     sqlite_path: str = "./gateway.db"
 
 
+class DesktopConfig(BaseModel):
+    """Windowed (pywebview) shell only; ignored by the headless server."""
+    # Off by default so closing the window keeps quitting, as before.
+    close_to_tray: bool = False
+    minimize_to_tray: bool = False
+
+
 class UpdateConfig(BaseModel):
     # off in this fork: its release feed is a private repo the unauthenticated
     # check cannot read, so polling it would only fail quietly every few hours
@@ -472,6 +479,7 @@ class Config(BaseModel):
     store: StoreConfig = Field(default_factory=StoreConfig)
     update: UpdateConfig = Field(default_factory=UpdateConfig)
     reputation: ReputationConfig = Field(default_factory=ReputationConfig)
+    desktop: DesktopConfig = Field(default_factory=DesktopConfig)
 
     # resolved absolute paths (filled by load())
     _root: Path | None = None

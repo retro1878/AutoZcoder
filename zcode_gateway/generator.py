@@ -292,6 +292,23 @@ def venv_python(*, ready: bool = True) -> str:
     return ""
 
 
+def _python_version_of(path: str) -> tuple[int, int]:
+    """(major, minor) from an install folder name: Python313, Python3.13,
+    PythonSoftwareFoundation.Python.3.13_…  — (0, 0) when it has none."""
+    m = re.search(r"Python\.?(3)\.?(\d{1,2})(?!\d)", str(Path(path).parent.name), re.I)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+def _newest_pythons(paths) -> list[str]:
+    """Newest supported Python first. Plain sorted() is lexicographic and put
+    Python39 after Python313, so the OLDEST install won. Versions above
+    GEN_PYTHON_MAX (no wheels for the generator packages yet) go last."""
+    def key(path):
+        ver = _python_version_of(path)
+        return (ver <= GEN_PYTHON_MAX, ver)
+    return sorted(paths, key=key, reverse=True)
+
+
 def resolve_python(explicit: str = "") -> str:
     """A REAL interpreter to run ZCODEAUTO scripts with.
 
@@ -321,18 +338,43 @@ def resolve_python(explicit: str = "") -> str:
         r"C:\Program Files\Python*\python.exe",
         r"C:\Python*\python.exe",
     ):
-        matches = glob.glob(pat)
+        matches = _newest_pythons(glob.glob(pat))
         if matches:
-            return matches[-1]
+            return matches[0]
     # last resort: py launcher
     found = shutil.which("py")
     return found or sys.executable
 
 
+# Newest Python the generator packages publish wheels for (playwright, ddddocr
+# via onnxruntime, opencv, numpy). Checked against PyPI for 3.9-3.14 on
+# win_amd64 and manylinux x86_64; raise it once wheels exist for a newer one.
+GEN_PYTHON_MAX = (3, 14)
+
 # modules the generator scripts import at runtime (generator/requirements.txt)
 GEN_DEPS = ["playwright", "ddddocr", "cv2", "PIL", "numpy", "requests",
             "urllib3", "certifi", "socks"]
 # pip names for the ones whose import name differs or that are missing
+# Version ranges for the generator packages. Keep in sync with
+# generator/requirements.txt and install-linux.sh (_gen_pip); a test checks it.
+GEN_PIP_SPECS = {
+    "playwright": "playwright>=1.60,<2",
+    "ddddocr": "ddddocr>=1.5.6,<1.7",
+    "opencv-python": "opencv-python>=4.8,<6",
+    "opencv-python-headless": "opencv-python-headless>=4.8,<6",
+    "Pillow": "Pillow>=10,<14",
+    "numpy": "numpy>=1.26,<3",
+    "requests": "requests>=2.31,<3",
+    "urllib3": "urllib3>=2,<3",
+    "certifi": "certifi>=2024.2.2",
+    "PySocks": "PySocks>=1.7.1,<2",
+}
+
+
+def gen_pip_spec(name: str) -> str:
+    return GEN_PIP_SPECS.get(name, name)
+
+
 GEN_PIP_NAMES = {"cv2": "opencv-python" if os.name == "nt" else "opencv-python-headless",
                  "PIL": "Pillow", "socks": "PySocks"}
 
@@ -476,7 +518,7 @@ class EnvSetup:
             os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WindowsApps"
                                r"\PythonSoftwareFoundation.Python.3*\python.exe"),
         ):
-            for match in sorted(glob.glob(pat)):
+            for match in _newest_pythons(glob.glob(pat)):
                 if self._python_real(match):
                     return match
         # py launcher with an installed 3.x
@@ -568,7 +610,7 @@ class EnvSetup:
             os.path.expandvars(r"%LOCALAPPDATA%\Programs\Python\Python3*\python.exe"),
             r"C:\Program Files\Python*\python.exe",
         ):
-            for match in sorted(glob.glob(pat)):
+            for match in _newest_pythons(glob.glob(pat)):
                 if self._python_real(match):
                     return match
         # Store package installs land here too
@@ -644,8 +686,8 @@ class EnvSetup:
         used to happen on user machines. Batch → per-package →
         per-package+upgrade, so one hostile pin can only fail its own
         install, never the whole set."""
-        pkgs = [p for p in pkgs if p != "ddddocr"] \
-            + (["ddddocr"] if "ddddocr" in pkgs else [])
+        last = [p for p in pkgs if p.split(">")[0].split("=")[0].split("<")[0] == "ddddocr"]
+        pkgs = [p for p in pkgs if p not in last] + last
         self._emit(f"pip install {' '.join(pkgs)} …")
         if self._run([py, "-m", "pip", "install"] + pkgs):
             return True
@@ -755,7 +797,7 @@ class EnvSetup:
             # -- 2) pip deps (full requirement set in one shot)
             missing = self._missing_deps(py)
             if missing:
-                pip_names = [GEN_PIP_NAMES.get(m, m) for m in missing]
+                pip_names = [gen_pip_spec(GEN_PIP_NAMES.get(m, m)) for m in missing]
                 if not self._pip_install(py, pip_names):
                     self.state = "failed"
                     tail = getattr(self, "_last_output_tail", [])
@@ -2124,6 +2166,8 @@ class GeneratorManager:
         m["ready"] = self._mail_ready(m)
         m.pop("inbox_secret", None)
         m["cf_token_set"] = bool(m.pop("cf_api_token", ""))
+        m["cf_global_key_set"] = bool(m.pop("cf_global_key", ""))
+        m["cf_auth"] = "token" if m["cf_token_set"] else "global" if m["cf_global_key_set"] else ""
         return m
 
     @staticmethod
@@ -2149,6 +2193,42 @@ class GeneratorManager:
                     and (mail.get("inbox_secret_set") or mail.get("inbox_secret"))
                     and mail.get("inbox_ok")
                     and all(d in done for d in in_use))
+
+    @property
+    def _blocked_domains_path(self) -> Path:
+        return self.data_dir / "blocked_domains.txt"
+
+    def blocked_domains(self) -> list[str]:
+        """Domains z.ai refused with EMAIL_DOMAIN_BLOCKED (newest last).
+
+        Written by the workers, read here so generation stops using a domain
+        that can never succeed. Purely local; nothing is probed.
+        """
+        try:
+            lines = self._blocked_domains_path.read_text(
+                encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            return []
+        seen: list[str] = []
+        for line in lines:
+            domain = line.split("\t", 1)[0].strip().lower()
+            if domain and domain not in seen:
+                seen.append(domain)
+        return seen
+
+    def clear_blocked_domains(self) -> list[str]:
+        """Forget every remembered block (after fixing or rotating a domain)."""
+        try:
+            self._blocked_domains_path.unlink()
+        except OSError:
+            pass
+        return []
+
+    def _mail_domains_usable(self, mail: dict) -> list[str]:
+        """`_mail_domains_in_use` minus the domains z.ai has refused."""
+        blocked = set(self.blocked_domains())
+        return [domain for domain in self._mail_domains_in_use(mail)
+                if domain not in blocked]
 
     # Hostname labels plus a letter TLD or an IDN (punycode) TLD such as xn--p1ai.
     _MAIL_DOMAIN_RE = re.compile(
@@ -2201,12 +2281,12 @@ class GeneratorManager:
         """One Cloudflare API call with the stored token. Returns the parsed
         envelope; raises RuntimeError with a readable message on any failure."""
         import httpx as _hx
-        token = str(self.mail_cfg.get("cf_api_token") or "").strip()
-        if not token:
-            raise RuntimeError("no Cloudflare API token saved")
+        headers = self._cf_auth_headers()
+        if not headers:
+            raise RuntimeError("no Cloudflare API token or Global API key saved")
         try:
             r = _hx.request(method, self._CF_API + path, json=json_body, params=params,
-                            headers={"Authorization": f"Bearer {token}"}, timeout=30)
+                            headers=headers, timeout=30)
         except _hx.HTTPError as exc:
             raise RuntimeError(f"Cloudflare API unreachable ({type(exc).__name__})") from exc
         try:
@@ -2860,6 +2940,20 @@ class GeneratorManager:
         return self._ensure_node()
 
     # ---- Cloudflare credentials (API token = the login for browser-less servers)
+    def _cf_has_auth(self) -> bool:
+        return bool(self._cf_auth_headers())
+
+    def _cf_auth_headers(self) -> dict:
+        """API token (scoped, preferred) or Global API key + account email."""
+        token = str(self.mail_cfg.get("cf_api_token") or "").strip()
+        if token:
+            return {"Authorization": f"Bearer {token}"}
+        key = str(self.mail_cfg.get("cf_global_key") or "").strip()
+        email = str(self.mail_cfg.get("cf_email") or "").strip()
+        if key and email:
+            return {"X-Auth-Email": email, "X-Auth-Key": key}
+        return {}
+
     def _cf_env(self) -> dict:
         """CLOUDFLARE_* variables for every wrangler call. An API token skips
         `wrangler login` entirely — the only way on a server with no browser."""
@@ -2868,6 +2962,12 @@ class GeneratorManager:
         account = str(self.mail_cfg.get("cf_account_id") or "").strip()
         if token:
             env["CLOUDFLARE_API_TOKEN"] = token
+        else:
+            key = str(self.mail_cfg.get("cf_global_key") or "").strip()
+            email = str(self.mail_cfg.get("cf_email") or "").strip()
+            if key and email:      # wrangler's Global API key login
+                env["CLOUDFLARE_API_KEY"] = key
+                env["CLOUDFLARE_EMAIL"] = email
         if account:
             env["CLOUDFLARE_ACCOUNT_ID"] = account
         return env
@@ -2877,56 +2977,74 @@ class GeneratorManager:
         env.update(self._cf_env())
         return env
 
-    def set_cf_credentials(self, token: str = "", account_id: str = "") -> str:
+    def set_cf_credentials(self, token: str = "", account_id: str = "",
+                           global_key: str = "", email: str = "") -> str:
         lock = self._mail_config_lock()
         if not lock.acquire(blocking=False):
             return "email setup is running; wait before changing credentials"
         try:
-            return self._set_cf_credentials_locked(token, account_id)
+            return self._set_cf_credentials_locked(token, account_id, global_key, email)
         finally:
             lock.release()
 
-    def _set_cf_credentials_locked(self, token: str = "", account_id: str = "") -> str:
-        """Validate + persist a Cloudflare API token / account id. Returns an
-        error string ('' = ok). Empty values leave the stored ones untouched."""
+    def _set_cf_credentials_locked(self, token: str = "", account_id: str = "",
+                                   global_key: str = "", email: str = "") -> str:
+        """Validate + persist a Cloudflare API token, or a Global API key with
+        its account email, and the account id. Returns an error string ('' =
+        ok). Empty values leave the stored ones untouched; saving one kind of
+        credential removes the other so only one is ever in use."""
         token, account_id = (token or "").strip(), (account_id or "").strip()
+        global_key, email = (global_key or "").strip(), (email or "").strip()
+        if token and global_key:
+            return "use either an API token or a Global API key, not both"
+        if global_key:
+            if not re.fullmatch(r"[0-9a-f]{37}", global_key.lower()):
+                return "a Cloudflare Global API key is 37 hex characters"
+            if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+                return "enter the email of the Cloudflare account that owns the Global API key"
+            self.mail_cfg["cf_global_key"] = global_key.lower()
+            self.mail_cfg["cf_email"] = email
+            self.mail_cfg.pop("cf_api_token", None)
         if token:
             if not re.fullmatch(r"[A-Za-z0-9_\-]{20,128}", token):
                 return "that does not look like a Cloudflare API token"
             self.mail_cfg["cf_api_token"] = token
+            self.mail_cfg.pop("cf_global_key", None)
+            self.mail_cfg.pop("cf_email", None)
         if account_id:
             if not re.fullmatch(r"[0-9a-f]{32}", account_id.lower()):
                 return "the Cloudflare account id is 32 hex characters"
             self.mail_cfg["cf_account_id"] = account_id.lower()
-        if token or account_id:
+        if token or account_id or global_key:
             self._whoami_cache = None
             self._save_mail_config()
         return ""
 
     def save_cf_credentials(self, token: str = "", account_id: str = "",
-                            clear: bool = False) -> dict:
+                            clear: bool = False, global_key: str = "", email: str = "") -> dict:
         lock = self._mail_config_lock()
         if not lock.acquire(blocking=False):
             return {"ok": False, "error": "email setup is running; wait before changing credentials"}
         try:
-            return self._save_cf_credentials_locked(token, account_id, clear)
+            return self._save_cf_credentials_locked(token, account_id, clear, global_key, email)
         finally:
             lock.release()
 
     def _save_cf_credentials_locked(self, token: str = "", account_id: str = "",
-                                    clear: bool = False) -> dict:
+                                    clear: bool = False, global_key: str = "",
+                                    email: str = "") -> dict:
         """Replace (or remove) the stored Cloudflare token without a redeploy —
         a rerolled token must not force the whole worker setup to run again.
         Returns {ok, error?, accounts?}; accounts lists what the new token sees."""
         if clear:
-            self.mail_cfg.pop("cf_api_token", None)
-            self.mail_cfg.pop("cf_account_id", None)
+            for k in ("cf_api_token", "cf_global_key", "cf_email", "cf_account_id"):
+                self.mail_cfg.pop(k, None)
             self._whoami_cache = None
             self._save_mail_config()
             return {"ok": True, "cleared": True}
-        if not (token or "").strip() and not (account_id or "").strip():
+        if not any((v or "").strip() for v in (token, account_id, global_key)):
             return {"ok": False, "error": "paste the new token first"}
-        bad = self.set_cf_credentials(token, account_id)
+        bad = self.set_cf_credentials(token, account_id, global_key, email)
         if bad:
             return {"ok": False, "error": bad}
         try:
@@ -2945,7 +3063,7 @@ class GeneratorManager:
                 "has_url": bool(self.mail_cfg.get("inbox_url")),
                 "has_secret": bool(self.mail_cfg.get("inbox_secret")),
                 "headless": _is_headless(),
-                "has_token": bool(self.mail_cfg.get("cf_api_token")),
+                "has_token": self._cf_has_auth(),
                 "node_ok": bool(self._npx())}
         if not info["exported"]:
             return info
@@ -2993,7 +3111,7 @@ class GeneratorManager:
             # whoami names the token's owner, which can belong to a different
             # Cloudflare account than the one deployed to — show the real one
             acct_id = str(self.mail_cfg.get("cf_account_id") or "")
-            if fields.get("wrangler_authed") and acct_id and self.mail_cfg.get("cf_api_token"):
+            if fields.get("wrangler_authed") and acct_id and self._cf_has_auth():
                 try:
                     name = (self._cf_call("GET", f"/accounts/{acct_id}").get("result") or {}).get("name")
                 except RuntimeError:
@@ -3004,7 +3122,8 @@ class GeneratorManager:
             return dict(fields)
 
     def deploy_worker(self, progress=None, cf_token: str = "",
-                      cf_account_id: str = "") -> dict:
+                      cf_account_id: str = "", cf_global_key: str = "",
+                      cf_email: str = "") -> dict:
         """One-click deploy: export files, ensure Node (auto-install if
         missing), wrangler login (browser only if needed), create KV namespace
         + patch wrangler.toml, deploy, set INBOX_SECRET, return the worker URL.
@@ -3022,12 +3141,12 @@ class GeneratorManager:
         try:
             self.mail_cfg["inbox_ok"] = False
             self._save_mail_config()
-            bad = self.set_cf_credentials(cf_token, cf_account_id)
+            bad = self.set_cf_credentials(cf_token, cf_account_id, cf_global_key, cf_email)
             if bad:
                 return {"ok": False, "error": "Cloudflare credentials could not be configured; check the token/account settings"}
             res = self._deploy_worker_locked(progress)
             # the worker exists now: wire Cloudflare's catch-all to it as well
-            if res.get("ok") and self.mail_cfg.get("cf_api_token") \
+            if res.get("ok") and self._cf_has_auth() \
                     and self.mail_cfg.get("domains"):
                 res["routing"] = self.auto_route_all(progress)
             config = self.mail_config()
@@ -3048,7 +3167,8 @@ class GeneratorManager:
     def _redact_mail_result(self, value):
         from urllib.parse import quote, quote_plus
 
-        sensitive = [self.mail_cfg.get("inbox_secret"), self.mail_cfg.get("cf_api_token")]
+        sensitive = [self.mail_cfg.get("inbox_secret"), self.mail_cfg.get("cf_api_token"),
+                     self.mail_cfg.get("cf_global_key")]
         if isinstance(value, str):
             for secret in sensitive:
                 if secret:
@@ -3285,7 +3405,7 @@ class GeneratorManager:
             return ""
 
         # with an API token, settle the account through the REST API up front
-        if not account_id and self.mail_cfg.get("cf_api_token"):
+        if not account_id and self._cf_has_auth():
             account_id, why = self._cf_pick_account()
             if why:
                 return {"ok": False, "error": why}
@@ -4061,6 +4181,14 @@ class GeneratorManager:
         mail = dict(self.mail_cfg)
         if not self._mail_ready(mail):
             raise ValueError(self._MAIL_SETUP_REQUIRED)
+        in_use = self._mail_domains_in_use(mail)
+        usable = self._mail_domains_usable(mail)
+        if in_use and not usable:
+            raise ValueError(self._blocked_domains_message())
+        if usable and len(usable) < len(in_use):
+            skipped = sorted(set(in_use) - set(usable))
+            log.warning("auto preflight: skipping blocked email domain(s): %s",
+                        ", ".join(skipped))
         check = self.env_setup.check()
         if not check.get("all_ok"):
             raise ValueError("Environment is not ready; open Environment setup")
@@ -4235,12 +4363,20 @@ class GeneratorManager:
         (streams one-time install progress to the caller via `emit`)."""
         if not self._mail_ready(self.mail_cfg):
             return {"error": self._MAIL_SETUP_REQUIRED}
+        if self._mail_domains_in_use(self.mail_cfg) and not self._mail_domains_usable(self.mail_cfg):
+            return {"error": self._blocked_domains_message()}
         display_error = self._ensure_display(interactive=self.captcha == "manual")
         if display_error:
             return {"error": display_error}
         if not self._ensure_playwright(emit):
             return {"error": "playwright setup failed — check the log"}
         return self.start_workers(count)
+
+    def _blocked_domains_message(self) -> str:
+        blocked = ", ".join(sorted(set(self._mail_domains_in_use(self.mail_cfg))))
+        return ("z.ai refuses the email domain: " + blocked
+                + " (EMAIL_DOMAIN_BLOCKED). Add or route another domain, "
+                  "or clear the block list once it is lifted.")
 
     def _worker_env(self, name: str) -> dict[str, str]:
         virtual_display = sys.platform.startswith("linux") and self.captcha != "manual" and (
@@ -4284,7 +4420,7 @@ class GeneratorManager:
         env["ZAI_CLAIM500"] = "1" if self.claim500 else "0"
         # email: the user's own domains + worker inbox (public-ready setup)
         m = self.mail_cfg
-        in_use = self._mail_domains_in_use(m)
+        in_use = self._mail_domains_usable(m)
         if in_use:
             # ZAI_MAIL_DOMAIN stays the primary for older generator builds;
             # ZAI_MAIL_DOMAINS is the full routed set each signup picks from.
@@ -4469,8 +4605,18 @@ class GeneratorManager:
             return picked
         return ["pool" if self.ip_source in ("socks", "pool") else self.ip_source]
 
+    def _pool_usable_count(self, scope: str | None = "external") -> int:
+        """Usable proxies for the current proxy_types, counted by the schemes
+        the worker really receives. _types_counts() is keyed by keyword only,
+        so a raw comma list (``http,socks5``) looked empty there. Scope
+        "external" (default) leaves out the local zc-xray exits, which have
+        their own source and count."""
+        counts = self._pool_type_counts(scope)
+        schemes = self._proxy_type_schemes()
+        return sum(counts.get(scheme, 0) for scheme in (schemes or counts))
+
     def _pool_available(self) -> bool:
-        return bool(self._types_counts("external").get(self.normalize_proxy_types(self.proxy_types), 0))
+        return bool(self._pool_usable_count())
 
     def _local_available(self) -> bool:
         return bool(self.local_exits.ready())

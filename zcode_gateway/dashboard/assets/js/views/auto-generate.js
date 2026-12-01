@@ -93,6 +93,17 @@ export function createAutoGenerate({ signal } = {}) {
   const note = el("p", { class: "auto-note", role: "status", "aria-live": "polite", text: "Loading saved configuration..." });
   const error = el("p", { class: "auto-error", role: "alert", hidden: true });
   const connection = el("p", { class: "auto-error", role: "status", hidden: true });
+  const blockedNote = el("p", { class: "auto-error", role: "status", hidden: true });
+  const blockedClear = button({ label: "Clear blocked domains", variant: "quiet",
+    onClick: async () => {
+      try {
+        await api.post("/admin/dash/generator/blocked-domains/clear", {});
+        toast("Blocked domains cleared", "ok");
+        await refresh();
+      } catch (exception) {
+        showError("Could not clear blocked domains", exception);
+      }
+    } });
   const state = el("span");
   const progress = el("p", { class: "auto-progress", text: "Loading session status..." });
   const profile = el("p", { class: "auto-note" });
@@ -269,7 +280,7 @@ export function createAutoGenerate({ signal } = {}) {
   const workerEmpty = el("p", { class: "auto-note", text: "Attempt workers and their logs appear here while a session runs." });
   const workerBox = el("div", { class: "auto-workers-list" });
   const node = card({ title: "Auto Generate", body: [
-    form, error, connection,
+    form, error, connection, blockedNote,
     el("section", { class: "auto-session", "aria-label": "Auto Generate session" }, [
       el("div", { class: "auto-session-head" }, [state, progress,
         el("div", { class: "auto-actions" }, [pauseButton, resumeButton, stopButton, retryButton])]),
@@ -369,6 +380,13 @@ export function createAutoGenerate({ signal } = {}) {
     repLimit.textContent = "Only use exits with " + (data.reputation_label || "\u2264 2 AbuseIPDB reports");
     repWarn.hidden = !!data.reputation_key_set;
     countriesBySource = data.countries_by_source || {};
+    const blocked = data.blocked_domains || [];
+    blockedNote.hidden = !blocked.length;
+    fill(blockedNote, blocked.length ? [
+      "z.ai refuses: " + blocked.map((domain) => "@" + domain).join(", ")
+        + " (EMAIL_DOMAIN_BLOCKED). Generation skips it. ",
+      blockedClear,
+    ] : []);
     if (!hydrated) {
       writeConfig(data.config);
       hydrated = true;

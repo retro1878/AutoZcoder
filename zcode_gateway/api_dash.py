@@ -65,6 +65,7 @@ _EDITABLE = {
     "models.pacing.min_gap_ms": int,
     "models.pacing.max_gap_ms": int,
     "update.enabled": bool, "update.interval_hours": float,
+    "desktop.close_to_tray": bool, "desktop.minimize_to_tray": bool,
 }
 
 
@@ -238,6 +239,7 @@ async def dash_capabilities(request: Request, key: str = Depends(admin_key)) -> 
     windows = os.name == "nt"
     linux = sys.platform.startswith("linux")
     has_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    tray = bool(getattr(request.app.state, "desktop_tray", False))
 
     xvfb = None
     if linux:
@@ -268,6 +270,9 @@ async def dash_capabilities(request: Request, key: str = Depends(admin_key)) -> 
             # Killing the process from the UI makes sense for the windowed exe;
             # under systemd it would just look like a crash and get restarted.
             "shutdown": windows and frozen,
+            # Keeping the app alive in the notification area needs the desktop
+            # shell; Linux/server runs have no tray to retreat to.
+            "tray": tray,
             # A visible browser needs a real display, or Xvfb to fake one.
             "visible_browser": windows or has_display,
             "manual_captcha": windows or has_display,
@@ -282,6 +287,7 @@ async def dash_capabilities(request: Request, key: str = Depends(admin_key)) -> 
             "shutdown": "" if (windows and frozen) else
                 ("Managed by systemd — use `systemctl stop zcodegateway`."
                  if linux else "Stop the gateway from the terminal that started it."),
+            "tray": "" if tray else "The tray is only available in the desktop app window.",
             "visible_browser": "" if (windows or has_display) else
                 ("This host has no display. Headless solving is used instead"
                  + (" (Xvfb is available for headed runs)." if xvfb else "; install Xvfb for headed runs.")),
@@ -316,6 +322,7 @@ async def dash_settings(request: Request, key: str = Depends(admin_key)) -> dict
             "logging": cfg.logging.model_dump(),
             "models": cfg.models.model_dump(),
             "update": cfg.update.model_dump(),
+            "desktop": cfg.desktop.model_dump(),
         },
         "admin_key": cfg.server.admin_key,
         "client_keys": [k.model_dump() for k in cfg.server.client_keys],
@@ -449,8 +456,13 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
         state.cfg.models.default_effort = validated.models.default_effort
     if "pool.allow_token_refresh" in values:
         state.cfg.pool.allow_token_refresh = validated.pool.allow_token_refresh
+    # The Windows shell holds this instance, so update it in place.
+    for name in ("close_to_tray", "minimize_to_tray"):
+        if f"desktop.{name}" in values:
+            setattr(state.cfg.desktop, name, getattr(validated.desktop, name))
     return {"changed": changed, "restart_required": any(
-        k not in ("pool.strategy", "models.default_effort", "pool.allow_token_refresh") for k in changed)}
+        k not in ("pool.strategy", "models.default_effort", "pool.allow_token_refresh")
+        and not k.startswith("desktop.") for k in changed)}
 
 
 @router.post("/admin/dash/import")
@@ -1620,7 +1632,8 @@ async def generator_mail_cf_credentials(request: Request, body: dict = Body(defa
     body = body if isinstance(body, dict) else {}
     res = await asyncio.to_thread(
         mgr.save_cf_credentials, str(body.get("cf_token") or ""),
-        str(body.get("cf_account_id") or ""), bool(body.get("clear")))
+        str(body.get("cf_account_id") or ""), bool(body.get("clear")),
+        str(body.get("cf_global_key") or ""), str(body.get("cf_email") or ""))
     res["config"] = mgr.mail_config()
     return res
 
@@ -1651,7 +1664,8 @@ async def generator_mail_deploy(request: Request, body: dict = Body(default={}),
         body = body if isinstance(body, dict) else {}
         result = await asyncio.to_thread(
             mgr.deploy_worker, progress,
-            str(body.get("cf_token") or ""), str(body.get("cf_account_id") or ""))
+            str(body.get("cf_token") or ""), str(body.get("cf_account_id") or ""),
+            str(body.get("cf_global_key") or ""), str(body.get("cf_email") or ""))
     except Exception as exc:
         result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     result["steps"] = log_lines
@@ -1666,6 +1680,14 @@ async def generator_mail_test(request: Request, key: str = Depends(admin_key)) -
         return await asyncio.to_thread(mgr.test_inbox)
     except Exception as exc:
         return {"ok": False, "error": f"inbox verification failed ({type(exc).__name__}); retry after deployment"}
+
+
+@router.post("/admin/dash/generator/blocked-domains/clear")
+async def blocked_domains_clear(request: Request, key: str = Depends(admin_key)) -> dict:
+    """Forget the domains z.ai refused, after routing a replacement or on lift."""
+    manager = _generator(request)
+    manager.clear_blocked_domains()
+    return {"blocked_domains": manager.blocked_domains()}
 
 
 @router.get("/admin/dash/generator/status")
@@ -1804,12 +1826,14 @@ def _auto_public(controller, manager=None) -> dict:
     }}
     if manager is not None:
         body.update(ip_exits=manager.ip_exit_choices(), pin_set=bool(manager.pin_proxy),
-                    pool_available=manager._types_counts("external").get(
-                        manager.normalize_proxy_types(manager.proxy_types), 0),
                     local_available=len(manager.local_exits.ready()),
                     reputation_label=manager.reputation_label(),
                     countries_by_source=manager.countries_by_source(),
                     reputation_key_set=bool(manager.checker.extra_env.get("ZAI_ABUSEIPDB_KEY")),
+                    # the number Manual signup shows, not a 0/1 "is there any"
+                    pool_available=manager._pool_usable_count(),
+                    # domains z.ai refused; generation skips them until cleared
+                    blocked_domains=manager.blocked_domains(),
                     workers=manager.auto_worker_public(status.get("id", "")))
     return body
 

@@ -179,9 +179,16 @@ def test_gui_main_uses_child_connection_for_all_urls(monkeypatch, tmp_path, alre
     monkeypatch.setattr(gui_main.threading, "Thread", lambda **kwargs: SimpleNamespace(start=lambda: None))
     monkeypatch.setattr(gui_main, "_shutdown_generator", lambda: calls.append(("shutdown",)))
     monkeypatch.setattr(gui_main.os, "_exit", lambda code: calls.append(("exit", code)))
+    class _Event:          # pywebview events accept handlers with +=
+        def __iadd__(self, handler):
+            return self
+
+    def create_window(title, url, **kwargs):
+        calls.append(("window", url))
+        return SimpleNamespace(events=SimpleNamespace(before_show=_Event()))
+
     monkeypatch.setitem(sys.modules, "webview", SimpleNamespace(
-        create_window=lambda title, url, **kwargs: calls.append(("window", url)),
-        start=lambda **kwargs: None))
+        create_window=create_window, start=lambda **kwargs: None))
     gui_main.main()
     assert gui_main._last_gateway_origin == origin
     assert gui_main._last_gateway_context is context
