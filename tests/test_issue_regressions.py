@@ -45,7 +45,7 @@ def _relay_manager(failed):
     return SimpleNamespace(
         get_relay_count=lambda: 1,
         pick_relay_for_model=lambda _: {"url": VPN_URL, "type": "vpn", "secret": ""},
-        mark_relay_failed=failed.append,
+        mark_relay_failed=lambda url, reason='': failed.append(url),
         mark_relay_ok=lambda url: None,
     )
 

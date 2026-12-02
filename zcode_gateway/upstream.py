@@ -560,7 +560,8 @@ class UpstreamClient:
                 # relay (or direct) transport failure: mark + rotate. OSError
                 # covers a dead socks port from a dropped VPN exit.
                 if relay_url and self.relay_manager:
-                    self.relay_manager.mark_relay_failed(relay_url)
+                    self.relay_manager.mark_relay_failed(
+                        relay_url, reason=f"{type(exc).__name__}: {exc}"[:200])
                     tried_relay_urls.append(relay_url)
                     last_exc = RelayTransportError(str(exc), relay_url=relay_url)
                     continue
@@ -581,7 +582,8 @@ class UpstreamClient:
                         raw = await resp.aread()
                     except httpx.HTTPError as exc:
                         await resp.aclose()
-                        self.relay_manager.mark_relay_failed(relay_url)
+                        self.relay_manager.mark_relay_failed(
+                            relay_url, reason=f"HTTP {resp.status_code}, body unreadable: {type(exc).__name__}")
                         tried_relay_urls.append(relay_url)
                         last_exc = RelayTransportError(str(exc), relay_url=relay_url)
                         continue
@@ -589,7 +591,9 @@ class UpstreamClient:
                                                  parse_upstream_error(resp.status_code, raw)['code'])
                 if not overload:
                     await resp.aclose()
-                    self.relay_manager.mark_relay_failed(relay_url)
+                    why = "x-relay-reject" if resp.headers.get("x-relay-reject") else "no x-relay-hop"
+                    self.relay_manager.mark_relay_failed(
+                        relay_url, reason=f"HTTP {resp.status_code} ({why})")
                     tried_relay_urls.append(relay_url)
                     last_exc = RelayTransportError(
                         f"relay {relay_url} returned {resp.status_code}", relay_url=relay_url)
@@ -607,7 +611,8 @@ class UpstreamClient:
                     body_peek = await resp.aread()
                 except httpx.HTTPError as exc:
                     await resp.aclose()
-                    self.relay_manager.mark_relay_failed(relay_url)
+                    self.relay_manager.mark_relay_failed(
+                        relay_url, reason=f"HTTP 405, body unreadable: {type(exc).__name__}")
                     tried_relay_urls.append(relay_url)
                     last_exc = RelayTransportError(str(exc), relay_url=relay_url)
                     continue
@@ -618,7 +623,7 @@ class UpstreamClient:
                 peek_text = body_peek.decode("utf-8", "replace")
                 account_side = suspended_account(peek_text) or client_not_supported(peek_text)
                 if not account_side and (b"3012" in peek or b"unusual activity" in peek):
-                    self.relay_manager.mark_relay_failed(relay_url)
+                    self.relay_manager.mark_relay_failed(relay_url, reason="HTTP 405/3012: exit IP flagged")
                     tried_relay_urls.append(relay_url)
                     last_exc = UpstreamBlockThroughRelay(
                         f"relay {relay_url} exit IP flagged (405/3012)")

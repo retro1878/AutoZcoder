@@ -39,6 +39,9 @@ log = logging.getLogger("zcode_gateway.relay_manager")
 
 STRATEGIES = ("single", "round_robin", "random")
 FAIL_COOLDOWN_S = 60.0          # a failed relay sits out one minute
+# one failure is a blip the retry already absorbed; alert only on a pattern
+REPEAT_ALERT_N = 3
+REPEAT_ALERT_WINDOW_S = 600.0
 
 
 class RelayManager:
@@ -54,6 +57,7 @@ class RelayManager:
         self._cache: dict[str, Any] | None = None
         self._rr_index = 0                 # round-robin cursor
         self._failed: dict[str, float] = {}  # relay id -> cooldown-unix-ts
+        self._fail_times: dict[str, list[float]] = {}  # relay url -> recent failure ts
         # VPN rows are rebuilt from the live pools and never saved, so their
         # last test result lives here (keyed by socks url)
         self._vpn_health: dict[str, dict[str, Any]] = {}
@@ -126,7 +130,10 @@ class RelayManager:
                         last_status=res.get('status'), last_error=res.get('error'),
                         last_latency_ms=res.get('elapsed_ms'), last_tested_at=tested_at)
                     if cooldowns or res.get('ok'):
-                        (self.mark_relay_ok if res.get('ok') else self.mark_relay_failed)(original['url'])
+                        if res.get('ok'):
+                            self.mark_relay_ok(original['url'])
+                        else:
+                            self.mark_relay_failed(original['url'], f"health check: {res.get('error') or res.get('status')}")
                     continue
                 target = next((r for r in st['relays'] if r.get('id') == original.get('id')
                                and r.get('url') == original.get('url')
@@ -139,7 +146,8 @@ class RelayManager:
                     # a passing manual test ends the cool-down too
                     self.mark_relay_ok(target['url'])
                 elif cooldowns:
-                    self.mark_relay_failed(target['url'])
+                    self.mark_relay_failed(target['url'],
+                                           f"health check: {res.get('error') or res.get('status')}")
                 changed = True
             if changed:
                 self.save_settings(st)
@@ -379,22 +387,36 @@ class RelayManager:
                 return r
         return relays[0]
 
-    def mark_relay_failed(self, relay_url: str) -> None:
-        """A relay errored: cool it down so rotation skips it for a while."""
+    def mark_relay_failed(self, relay_url: str, reason: str = "") -> None:
+        """A relay errored: cool it down so rotation skips it for a while.
+        Every failure is logged with its cause; the bell only hears about a
+        relay that keeps failing, or about every relay cooling at once."""
         if not relay_url:
             return
+        host = relay_url.split("//")[-1].split("/")[0]
+        now = time.time()
         with self._lock:
-            first_fail = relay_url not in self._failed
-            self._failed[relay_url] = time.time() + FAIL_COOLDOWN_S
-        if first_fail and self._notify is not None:
-            try:
-                host = relay_url.split("//")[-1].split("/")[0]
+            self._failed[relay_url] = now + FAIL_COOLDOWN_S
+            recent = [t for t in self._fail_times.get(relay_url, [])
+                      if now - t < REPEAT_ALERT_WINDOW_S] + [now]
+            self._fail_times[relay_url] = recent
+        log.warning("relay %s failed (%s); cooled %.0fs", host,
+                    reason or "no detail", FAIL_COOLDOWN_S)
+        if self._notify is None:
+            return
+        try:
+            urls = {r.get("url") for r in self.get_settings().get("relays") or [] if r.get("url")}
+            if len(urls) > 1 and urls <= self._failed_keys():
                 self._notify.emit("relay_cooled",
-                                  f"relay {host} cooled {FAIL_COOLDOWN_S:.0f}s "
-                                  f"after a failure — rotation switched",
-                                  level="warning")
-            except Exception:
-                pass
+                                  "every relay is cooling down after failures",
+                                  level="error", data={"last": host, "reason": reason})
+            elif len(recent) >= REPEAT_ALERT_N:
+                self._notify.emit("relay_cooled",
+                                  f"relay {host} failed {REPEAT_ALERT_N}+ times in "
+                                  f"{REPEAT_ALERT_WINDOW_S / 60:.0f} min",
+                                  level="warning", data={"count": len(recent), "reason": reason})
+        except Exception:
+            pass
 
     def mark_relay_ok(self, relay_url: str) -> None:
         with self._lock:
