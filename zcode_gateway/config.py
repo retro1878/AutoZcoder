@@ -203,7 +203,7 @@ class ServerConfig(BaseModel):
                    for k in self.client_keys)
 
 
-CURRENT_ZCODE_CLIENT_VERSION = "4.0.0"
+CURRENT_ZCODE_CLIENT_VERSION = "4.1.2"
 CURRENT_ZCODE_USER_AGENT = (
     f"ZCode/{CURRENT_ZCODE_CLIENT_VERSION} "
     "ai-sdk/provider-utils/4.0.27 runtime/node.js/24"
@@ -217,8 +217,9 @@ class Fingerprint(BaseModel):
     # The billing preview gift list (and the plan shown on /billing/balance)
     # is version-gated: 3.14.3..3.16.0 answer [], 3.16.1+ name the plan. A
     # 3.14.x fingerprint therefore reads as "this account has no plan" even
-    # when the Start Plan is active. 4.0.0 is the build this repo tracks
-    # (captured 2026-11-23: Electron 44.7.0 / Chrome 152).
+    # when the Start Plan is active. 4.1.2 is the build this repo tracks
+    # (4.0.0 captured 2026-11-23: Electron 44.7.0 / Chrome 152; 4.1.2 read
+    # from the installed build 2026-12-04: same Electron/Chrome and SDK).
     client_version: str = CURRENT_ZCODE_CLIENT_VERSION
     core_version: str = "0.0.83"
     platform: str = "win32-x64"
