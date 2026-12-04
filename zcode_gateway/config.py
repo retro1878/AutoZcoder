@@ -318,6 +318,9 @@ class ModelsConfig(BaseModel):
     aliases: dict[str, str] = Field(default_factory=dict)
     default: str = DEFAULT_OPENAI_MODEL
     default_anthropic: str = DEFAULT_ANTHROPIC_MODEL
+    # Serve every client request with the default model above, whatever
+    # model the client names.
+    force_default: bool = False
     default_max_tokens: int = 128000
     probe_unknown: bool = False
     # Reasoning effort used when the client doesn't specify one. 'max' made

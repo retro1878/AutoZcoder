@@ -59,6 +59,7 @@ _EDITABLE = {
     "accounts.source": str, "accounts.dir": str, "accounts.pool_file": str,
     "logging.level": str, "logging.capture": bool,
     "models.default": str, "models.default_anthropic": str,
+    "models.force_default": bool,
     "models.auto_free_fallback.enabled": bool,
     "models.default_effort": str,
     "models.pacing.enabled": bool,
@@ -454,6 +455,10 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
     if "models.default_effort" in values:
         # Reasoning effort is read per request from the live config, so no restart.
         state.cfg.models.default_effort = validated.models.default_effort
+    if "models.force_default" in values:
+        # Read per request from the registry, so no restart.
+        state.cfg.models.force_default = validated.models.force_default
+        state.registry.force_default = validated.models.force_default
     if "pool.allow_token_refresh" in values:
         state.cfg.pool.allow_token_refresh = validated.pool.allow_token_refresh
     # The Windows shell holds this instance, so update it in place.
@@ -461,7 +466,8 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
         if f"desktop.{name}" in values:
             setattr(state.cfg.desktop, name, getattr(validated.desktop, name))
     return {"changed": changed, "restart_required": any(
-        k not in ("pool.strategy", "models.default_effort", "pool.allow_token_refresh")
+        k not in ("pool.strategy", "models.default_effort", "models.force_default",
+                  "pool.allow_token_refresh")
         and not k.startswith("desktop.") for k in changed)}
 
 

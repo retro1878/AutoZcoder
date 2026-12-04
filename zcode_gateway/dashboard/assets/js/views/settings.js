@@ -59,6 +59,8 @@ const SECTIONS = [
   { id: "models", title: "Models", desc: "Defaults used when a client does not choose.", rows: [
     ["models.default", "model", "Default model (OpenAI-style)", "Used when /v1/chat/completions names no model."],
     ["models.default_anthropic", "model", "Default model (Anthropic-style)", "Used when /v1/messages names no model."],
+    ["models.force_default", "bool", "Always use the default model",
+     "Serve every request with the default model above, whatever model the client asks for."],
     ["models.default_effort", "enum", "Reasoning effort",
      "Used when the client does not ask for one. High is nearly as good as Max for coding and much faster."],
     ["models.auto_free_fallback.enabled", "bool", "Fall back to another model",

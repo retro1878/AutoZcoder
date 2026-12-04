@@ -45,6 +45,11 @@ class Registry:
         self.default_anthropic = (DEFAULT_ANTHROPIC_MODEL if is_retired_model(default_anthropic)
                                   or default_anthropic in dropped_aliases else default_anthropic)
         self.free_models = CATALOG_FREE_MODELS
+        self.force_default = False      # models.force_default, set by app/api_dash
+    def route(self, requested, dialect='openai'):
+        """The model a client request is served with: resolve(), unless
+        force_default sends every request to the dialect's default."""
+        return self.resolve(None if self.force_default else requested, dialect)
     def resolve(self, requested, dialect='openai'):
         model = requested or (self.default_anthropic if dialect == 'anthropic' else self.default)
         model = self.aliases.get(model, model)

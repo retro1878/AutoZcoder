@@ -54,7 +54,7 @@ async def messages(
         return _error(400, "'messages' must be a non-empty list of message "
                            "objects, each with a string 'role'")
 
-    upstream_model = state.registry.resolve(body.get("model"), "anthropic")
+    upstream_model = state.registry.route(body.get("model"), "anthropic")
     variant = state.registry.variant_for(upstream_model)
     payload = {"model": upstream_model, "_anthropic": dict(body),
                "_affinity_scope": request.headers.get('x-zcode-affinity-scope', '')}
@@ -103,7 +103,7 @@ async def count_tokens(
             and all(isinstance(message, dict) for message in messages)):
         return _error(400, "'messages' must be a non-empty list of message objects")
     try:
-        model = state.registry.resolve(body.get("model"), "anthropic")
+        model = state.registry.route(body.get("model"), "anthropic")
         if not state.registry.knows(model):
             return _error(400, f"unknown ZCode model: {model}", "unknown_model")
         payload = request_to_openai(body, model)

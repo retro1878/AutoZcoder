@@ -78,6 +78,7 @@ async def lifespan(app: FastAPI):
         # against a plan-gated upstream burns quota for no benefit; the
         # registry no longer implements it and the config field is inert.
     )
+    registry.force_default = cfg.models.force_default
     catalog = ModelCatalog(cfg.upstream.base_url, registry)
 
     inventory_loaded = False

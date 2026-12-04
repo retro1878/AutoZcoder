@@ -73,7 +73,7 @@ async def chat_completions(
                                "list of message objects")
 
     requested = body.get("model")
-    upstream_model = state.registry.resolve(requested, "openai")
+    upstream_model = state.registry.route(requested, "openai")
     variant = state.registry.variant_for(upstream_model)
 
     payload = dict(body)

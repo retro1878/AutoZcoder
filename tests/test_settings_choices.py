@@ -93,6 +93,7 @@ def test_every_editable_setting_round_trips(tmp_path, monkeypatch):
         "accounts.source": "pool_file", "accounts.dir": "./saved", "accounts.pool_file": "./saved.json",
         "logging.level": "WARNING", "logging.capture": True,
         "models.default": "GLM-5.4", "models.default_anthropic": "GLM-5.3-Flash",
+        "models.force_default": True,
         "models.auto_free_fallback.enabled": False, "models.default_effort": "max",
         "models.pacing.enabled": False, "models.pacing.min_gap_ms": 75, "models.pacing.max_gap_ms": 175,
         "update.enabled": False, "update.interval_hours": 2.5,
@@ -130,3 +131,17 @@ def test_every_editable_setting_round_trips(tmp_path, monkeypatch):
         assert app.state.app_state.cfg.desktop is live_desktop
         assert live_desktop.close_to_tray is False
         assert load_config(conf).desktop.close_to_tray is False
+
+
+def test_force_default_routes_every_request_to_the_default_live(tmp_path, monkeypatch):
+    cfg, _, app = _client(tmp_path, monkeypatch)
+    h = {"Authorization": f"Bearer {cfg.server.admin_key}"}
+    with TestClient(app) as c:
+        reg = app.state.app_state.registry
+        assert reg.route("GLM-5.3-Flash", "openai") == "GLM-5.3-Flash"
+        r = c.put("/admin/dash/settings", headers=h,
+                  json={"values": {"models.force_default": True}})
+        assert r.status_code == 200 and r.json()["restart_required"] is False
+        assert reg.route("GLM-5.3-Flash", "openai") == reg.default
+        assert reg.route("glm-5.3-flash", "anthropic") == reg.default_anthropic
+        assert reg.resolve("GLM-5.3-Flash") == "GLM-5.3-Flash"   # quota lookups unaffected
