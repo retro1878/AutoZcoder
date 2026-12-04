@@ -1482,9 +1482,12 @@ def _generator_for_state(state):
         mgr.accounts_dir = str(Path(state.cfg.accounts.dir))
         ck = (state.cfg.server.client_keys or [None])[0]
         mgr._client_key_for_children = ck.key if ck else state.cfg.server.admin_key
+        mgr.judge_model = str(getattr(gc, "judge_model", "") or "GLM-5.4")
         def auto_ai_ready():
             async def inspect():
-                return any(a.state.value == "ready" and a.model_eligible("GLM-5.3-Flash")
+                m = mgr.judge_model
+                return any(a.state.value == "ready" and a.model_eligible(m)
+                           and not a.is_model_capped(m)
                            for a in await state.pool.all())
             return asyncio.run_coroutine_threadsafe(inspect(), main_loop).result(timeout=20)
         mgr.auto_ai_ready = auto_ai_ready

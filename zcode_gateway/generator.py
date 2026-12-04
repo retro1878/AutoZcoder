@@ -1990,6 +1990,8 @@ class ClaimJob:
 class GeneratorManager:
     """Owns worker processes + pipeline options. One manager per gateway."""
 
+    judge_model = "GLM-5.4"     # set from generator.judge_model (api_dash)
+
     def __init__(self, gen_dir: str | Path, on_account=None, python_exe: str = "",
                  data_dir: str | Path = None, captcha_tickets: int = 0,
                  captcha_ticket_ttl: int = 75):
@@ -4205,7 +4207,7 @@ class GeneratorManager:
                 if not self.custom_ai_model or not self.custom_ai_key:
                     raise ValueError("Custom AI needs a model and API key")
             elif not (ready() if ready else self._pool_health().get("ready")):
-                raise ValueError("AI judge needs usable GLM-5.3-Flash quota or an external vision endpoint")
+                raise ValueError(f"AI judge needs usable {self.judge_model} quota or an external vision endpoint")
         elif self.custom_ai_url and (not self.custom_ai_model or not self.custom_ai_key):
             raise ValueError("Custom AI needs a model and API key")
         import copy
@@ -4405,7 +4407,7 @@ class GeneratorManager:
             env["ZAI_CAPTCHA_MINT"] = "1"
         env["ZAI_CUSTOM_AI"] = "1" if self.custom_ai_url else "0"
         env["ZAI_GATEWAY_KEY"] = self._client_key_for_children
-        env["ZAI_GATEWAY_AI_MODEL"] = "GLM-5.3-Flash"
+        env["ZAI_GATEWAY_AI_MODEL"] = self.judge_model
         env["ZAI_AI_URL"] = self.custom_ai_url
         env["ZAI_AI_KEY"] = self.custom_ai_key
         env["ZAI_AI_MODEL"] = self.custom_ai_model or "gpt-4o-mini"

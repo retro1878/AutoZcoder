@@ -407,6 +407,10 @@ class GeneratorConfig(BaseModel):
     # This is the default path now.
     claim_start: bool = False
     invite_code: str = "MT9GNDQ8"      # referral code to claim ('' = off)
+    # Gateway model the AI captcha judge asks (captcha == 'ai', no custom AI
+    # endpoint). It needs vision; the solver always sends reasoning_effort
+    # low. Auto Generate refuses to start while no ready account can serve it.
+    judge_model: str = "GLM-5.4"
     # Prefetch Aliyun captcha tickets for claims, so the signup POST does not
     # wait 10-30 s for a mint while the browser idles. Tokens die 90 s after
     # minting, so only keep a couple; 0 disables the background minter.
