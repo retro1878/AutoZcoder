@@ -410,9 +410,14 @@ def _purge_locked(state, review):
 
     candidates, purged, kept_unknown = [], [], 0
     now = time.time()
+    purge_suspended = getattr(state.cfg.accounts, "purge_suspended", False)
     for account in state.pool._accounts.values():
         quotas = (account.notes or {}).get("quotas") or {}
-        is_dead = account.state is AccountState.DEAD
+        # A suspended account answers every model with 3012; it is as gone as
+        # a dead one, so purge it whatever its quota says.
+        is_dead = account.state is AccountState.DEAD or (purge_suspended and (
+            account.last_error == "ACCOUNT_SUSPENDED"
+            or any(e.get("code") == "ACCOUNT_SUSPENDED" for e in account.error_history)))
         # proven-drained: quota data exists AND every bucket is empty
         drained = bool(quotas) and all(
             type(q.get("remaining")) is int and q["remaining"] == 0 for q in quotas.values())

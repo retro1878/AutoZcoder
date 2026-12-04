@@ -361,3 +361,35 @@ def _cfg_dir(tmp_path, accounts_dir):
 def test_window_grace_constant():
     from zcode_gateway.pool import WINDOW_GRACE_S
     assert WINDOW_GRACE_S == 30
+
+
+def test_purge_suspended_accounts_only_when_enabled(tmp_path):
+    """accounts.purge_suspended: Purge drained also removes accounts whose
+    error log shows ACCOUNT_SUSPENDED, even with quota left; off by default."""
+    import asyncio, time as _t
+    acc_dir = tmp_path / "accounts"
+    acc_dir.mkdir()
+    for name in ("susp1", "live1"):
+        (acc_dir / f"{name}@example.com.txt").write_text(
+            f"account_id: {name}\nemail: {name}@example.com\ntoken: t-{name}\n", encoding="utf-8")
+    app = create_app(_cfg_dir(tmp_path, str(acc_dir)))
+    h = {"Authorization": "Bearer adm-test"}
+    with TestClient(app) as c:
+        c.get("/admin/dash/server", headers=h)
+        pool = app.state.app_state.pool
+        from zcode_gateway.pool import Account, AccountState
+        quota = {"GLM-5.4": {"remaining": 5, "total": 10}}
+        for name in ("susp1", "live1"):
+            a = Account(id=name, email=f"{name}@example.com", access_token=f"t-{name}", expires_at=0)
+            a.state = AccountState.READY
+            a.notes["file"] = f"{name}@example.com.txt"
+            a.notes["quotas"] = dict(quota)
+            if name == "susp1":
+                a.error_history.append({"ts": _t.time(), "status": None, "code": "ACCOUNT_SUSPENDED"})
+            asyncio.run(pool.upsert(a))
+        assert c.post("/admin/accounts/purge_drained", headers=h).json()["count"] == 0
+        app.state.app_state.cfg.accounts.purge_suspended = True
+        body = c.post("/admin/accounts/purge_drained", headers=h).json()
+        assert [p["id"] for p in body["purged"]] == ["susp1"]
+        assert not (acc_dir / "susp1@example.com.txt").exists()
+        assert (acc_dir / "live1@example.com.txt").exists()

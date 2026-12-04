@@ -148,7 +148,8 @@ async function purgeDrained(reload) {
     title: "Purge drained accounts?",
     body: "Removes dead accounts and accounts with 0 tokens left on ALL models, and DELETES their "
         + "snapshot file from the accounts folder.\n\n"
-        + "Accounts whose quota resets later today are kept.",
+        + "Accounts whose quota resets later today are kept. Suspended accounts are "
+        + "included when that setting is on (Settings > Accounts).",
     okLabel: "Purge",
     danger: true,
   });

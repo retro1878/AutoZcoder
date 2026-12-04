@@ -91,6 +91,7 @@ def test_every_editable_setting_round_trips(tmp_path, monkeypatch):
         "upstream.overload_max_attempts": 5, "upstream.overload_base_delay_seconds": 0.5,
         "upstream.overload_max_delay_seconds": 12,
         "accounts.source": "pool_file", "accounts.dir": "./saved", "accounts.pool_file": "./saved.json",
+        "accounts.purge_suspended": True,
         "logging.level": "WARNING", "logging.capture": True,
         "models.default": "GLM-5.4", "models.default_anthropic": "GLM-5.3-Flash",
         "models.force_default": True,
@@ -117,7 +118,7 @@ def test_every_editable_setting_round_trips(tmp_path, monkeypatch):
         actual = effective
         for part in path.split("."):
             actual = actual[part]
-        if path.startswith("accounts.") and path != "accounts.source":
+        if path in ("accounts.dir", "accounts.pool_file"):
             actual = "./" + Path(actual).name
         assert actual == value, path
     # Tray behaviour is read live by the desktop shell: a tray-only save

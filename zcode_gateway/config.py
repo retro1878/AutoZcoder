@@ -295,6 +295,9 @@ class AccountsConfig(BaseModel):
     providers_json: str = "~/.zcode/v2/credentials.json"
     pool_file: str = "./pool.json"
     dir: str = "./accounts"
+    # Purge drained also removes accounts whose error log shows
+    # ACCOUNT_SUSPENDED (the log is kept in memory since the last restart).
+    purge_suspended: bool = False
 
 
 class AutoFreeFallbackConfig(BaseModel):

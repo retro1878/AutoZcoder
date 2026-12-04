@@ -24,6 +24,8 @@ const SECTIONS = [
     ["accounts.dir", "text", "Accounts folder",
      "Folder holding one snapshot .txt file per account."],
     ["accounts.pool_file", "text", "Pool file", "Only used when the source is “Pool file”.", { adv: true }],
+    ["accounts.purge_suspended", "bool", "Purge drained also removes suspended accounts",
+     "Includes accounts whose error log shows ACCOUNT_SUSPENDED. The log only covers the time since the last restart."],
   ]},
   { id: "pool", title: "Account rotation", desc: "How requests spread across accounts, and how failures are handled.", rows: [
     ["pool.strategy", "enum", "How to pick an account", "Decides which account serves the next request. Applies immediately."],

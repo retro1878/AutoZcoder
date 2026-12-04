@@ -57,6 +57,7 @@ _EDITABLE = {
     "upstream.overload_max_attempts": int,
     "upstream.overload_base_delay_seconds": float, "upstream.overload_max_delay_seconds": float,
     "accounts.source": str, "accounts.dir": str, "accounts.pool_file": str,
+    "accounts.purge_suspended": bool,
     "logging.level": str, "logging.capture": bool,
     "models.default": str, "models.default_anthropic": str,
     "models.force_default": bool,
@@ -461,13 +462,16 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
         state.registry.force_default = validated.models.force_default
     if "pool.allow_token_refresh" in values:
         state.cfg.pool.allow_token_refresh = validated.pool.allow_token_refresh
+    if "accounts.purge_suspended" in values:
+        # Read when Purge drained runs, so no restart.
+        state.cfg.accounts.purge_suspended = validated.accounts.purge_suspended
     # The Windows shell holds this instance, so update it in place.
     for name in ("close_to_tray", "minimize_to_tray"):
         if f"desktop.{name}" in values:
             setattr(state.cfg.desktop, name, getattr(validated.desktop, name))
     return {"changed": changed, "restart_required": any(
         k not in ("pool.strategy", "models.default_effort", "models.force_default",
-                  "pool.allow_token_refresh")
+                  "pool.allow_token_refresh", "accounts.purge_suspended")
         and not k.startswith("desktop.") for k in changed)}
 
 
