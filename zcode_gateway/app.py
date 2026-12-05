@@ -309,7 +309,16 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     _assets = DASH_DIR / "assets"
     if _assets.is_dir():
         from fastapi.staticfiles import StaticFiles
-        app.mount("/dash/assets", StaticFiles(directory=str(_assets)), name="dash-assets")
+
+        class _RevalidatedStatic(StaticFiles):
+            # no-cache = revalidate every load (a cheap 304 via ETag), so an
+            # upgrade never runs new HTML against a browser's old JS modules
+            async def get_response(self, path, scope):
+                resp = await super().get_response(path, scope)
+                resp.headers["Cache-Control"] = "no-cache"
+                return resp
+
+        app.mount("/dash/assets", _RevalidatedStatic(directory=str(_assets)), name="dash-assets")
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request, exc):

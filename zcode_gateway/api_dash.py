@@ -206,7 +206,8 @@ def dashboard(request: Request) -> HTMLResponse:
     index = DASH_DIR / "index.html"
     if not index.is_file():
         return HTMLResponse("dashboard not bundled", status_code=404)
-    return HTMLResponse(_inject_admin_key(index.read_text(encoding="utf-8"), request))
+    return HTMLResponse(_inject_admin_key(index.read_text(encoding="utf-8"), request),
+                        headers={"Cache-Control": "no-store"})
 
 
 @router.get("/dash/next", response_class=HTMLResponse)
@@ -219,7 +220,8 @@ def dashboard_next(request: Request) -> HTMLResponse:
     index = DASH_DIR / "index.html"
     if not index.is_file():
         return HTMLResponse("dashboard not bundled", status_code=404)
-    return HTMLResponse(_inject_admin_key(index.read_text(encoding="utf-8"), request))
+    return HTMLResponse(_inject_admin_key(index.read_text(encoding="utf-8"), request),
+                        headers={"Cache-Control": "no-store"})
 
 
 def _model_ids(state) -> list[str]:

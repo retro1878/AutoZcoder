@@ -393,3 +393,13 @@ def test_purge_suspended_accounts_only_when_enabled(tmp_path):
         assert [p["id"] for p in body["purged"]] == ["susp1"]
         assert not (acc_dir / "susp1@example.com.txt").exists()
         assert (acc_dir / "live1@example.com.txt").exists()
+
+
+def test_dashboard_assets_revalidate_and_shell_is_never_stored(tmp_path):
+    with TestClient(create_app(_cfg(tmp_path))) as client:
+        asset = client.get("/dash/assets/js/views/proxy/relays.js")
+        assert asset.status_code == 200 and asset.headers["cache-control"] == "no-cache"
+        again = client.get("/dash/assets/js/views/proxy/relays.js",
+                           headers={"if-none-match": asset.headers["etag"]})
+        assert again.status_code == 304
+        assert client.get("/dash").headers.get("cache-control") == "no-store"
