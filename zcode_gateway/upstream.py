@@ -491,6 +491,7 @@ class UpstreamClient:
         wire_model = UPSTREAM_MODEL_IDS.get(body.get("model"))
         wire_body = {**body, "model": wire_model} if wire_model else body
         tried_relay_urls: list[str] = []
+        flagged_urls: list[str] = []      # relays that answered 405/3012 this call
         max_relay_tries = 1
         relay_count = self.relay_manager.get_relay_count() if self.relay_manager else 0
         if relay_count > 1:
@@ -625,7 +626,18 @@ class UpstreamClient:
                 # the ACCOUNT/request, not the relay's IP: hand it up
                 peek_text = body_peek.decode("utf-8", "replace")
                 account_side = suspended_account(peek_text) or client_not_supported(peek_text)
-                if not account_side and (b"3012" in peek or b"unusual activity" in peek):
+                flagged = not account_side and (b"3012" in peek or b"unusual activity" in peek)
+                if flagged and flagged_urls and relay_url not in flagged_urls:
+                    # a second exit IP, the same answer: it follows the
+                    # account, not the IP. Un-cool the relays this call blamed
+                    # and let the account layer park the account instead.
+                    for url in flagged_urls:
+                        self.relay_manager.mark_relay_ok(url)
+                    log.warning("405/3012 through %d relays in one call: account-side, "
+                                "relays left in rotation", len(flagged_urls) + 1)
+                    flagged = False
+                if flagged:
+                    flagged_urls.append(relay_url)
                     self.relay_manager.mark_relay_failed(relay_url, reason="HTTP 405/3012: exit IP flagged")
                     tried_relay_urls.append(relay_url)
                     last_exc = UpstreamBlockThroughRelay(

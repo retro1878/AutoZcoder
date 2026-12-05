@@ -326,3 +326,18 @@ async def test_a_retired_vpn_client_closes_on_a_later_cache_hit():
     await client._relay_client("socks5://127.0.0.1:40017")   # cache hit
     assert first.is_closed and client._retired_clients == []
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_3012_on_two_relays_is_the_account_not_the_ips(tmp_path: Path):
+    mgr = _two_relays(tmp_path)
+    hits = []
+
+    def handler(request):
+        hits.append(request.url.host)
+        return httpx.Response(405, json=FLAGGED, headers={"x-relay-hop": "zcode-relay"})
+
+    resp = await _send(mgr, handler)
+    # handed to the account layer (which parks the account), relays stay usable
+    assert resp.status_code == 405 and len(set(hits)) == 2
+    assert mgr._failed_keys() == set()
