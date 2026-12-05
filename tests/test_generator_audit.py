@@ -564,7 +564,37 @@ def test_custom_ai_emitted_body_omits_gateway_only_fields(monkeypatch):
                                         "bg_css_width": 300})
     assert result is not None
     assert "reasoning_effort" not in captured
-    assert captured["max_tokens"] == 2048
+    assert captured["max_tokens"] == 32000
+
+
+def test_custom_ai_with_a_lower_output_cap_is_retried_at_4096(monkeypatch):
+    import urllib.request as ur
+    image_module = pytest.importorskip("PIL.Image")
+    pytest.importorskip("playwright.sync_api")
+    module = load_script("audit_solver_cap", ROOT / "generator" / "captcha_solver.py")
+    solver_class = next(cls for cls in vars(module).values()
+                        if isinstance(cls, type) and "_method_gateway_ai" in vars(cls))
+    solver = solver_class.__new__(solver_class)
+    solver.config = {"custom_ai": True, "gateway_url": "https://custom.example.test",
+                     "gateway_key": "vision-key", "save_captcha_images": False}
+    solver.logger = logging.getLogger("audit-test")
+    solver._ai_seed_refine = lambda *_: None
+    image = io.BytesIO()
+    image_module.new("RGBA", (100, 40), (255, 255, 255, 255)).save(image, format="PNG")
+    sent = []
+
+    class Opener:
+        def open(self, request, **kwargs):
+            sent.append(json.loads(request.data)["max_tokens"])
+            if len(sent) == 1:
+                raise ur.HTTPError(request.full_url, 400, "Bad Request", {},
+                                   io.BytesIO(b'{"error":"max_tokens is too large"}'))
+            return io.BytesIO(json.dumps({"choices": [{"message": {"content": '{"percent": 80}'}}]}).encode())
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *_: Opener())
+    result = solver._method_gateway_ai({"bg_bytes": image.getvalue(), "shadow_bytes": image.getvalue(),
+                                        "bg_css_width": 300})
+    assert result is not None and sent == [32000, 4096]
 
 def test_mint_captcha_mode_reaches_the_child(manager):
     manager.set_options(captcha="mint")

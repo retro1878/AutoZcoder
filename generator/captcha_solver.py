@@ -744,7 +744,11 @@ class DistanceCalculator:
                 # output tokens had to cover thinking + JSON answer and ran
                 # out (finish_reason=length, empty content). 4096 leaves
                 # room for thinking plus the answer.
-                'max_tokens': 4096 if is_gateway else 2048,
+                # outside judges are often thinking models (deepseek-flash
+                # reasons ~90s at its default high effort before answering);
+                # a smaller budget ends in finish_reason=length, no answer.
+                # Models with a lower cap get one retry at 4096 below.
+                'max_tokens': 4096 if is_gateway else 32000,
                 **({'reasoning_effort': 'low'} if is_gateway else {}),
                 'messages': [{'role': 'user', 'content': [
                     {'type': 'text', 'text': prompt},
@@ -763,7 +767,7 @@ class DistanceCalculator:
             # overloads for up to ~6 minutes, and a fresh socket op resets
             # the timer. Wrap the request in a worker thread and cap the
             # total wait so one judgement can never stall the drag loop.
-            timeout = int(self.config.get('gateway_ai_timeout', 45))
+            timeout = int(self.config.get('gateway_ai_timeout', 45 if is_gateway else 150))
             deadline = time.monotonic() + timeout
             import ssl
             context = ssl.create_default_context()
@@ -775,8 +779,19 @@ class DistanceCalculator:
 
             def _fetch():
                 try:
-                    with opener.open(req, timeout=timeout) as resp:
-                        box['out'] = json.loads(resp.read().decode('utf-8', 'replace'))
+                    try:
+                        with opener.open(req, timeout=timeout) as resp:
+                            box['out'] = json.loads(resp.read().decode('utf-8', 'replace'))
+                    except _ur.HTTPError as e:
+                        detail = e.read().decode('utf-8', 'replace')
+                        if is_gateway or e.code != 400 or 'max_tokens' not in detail:
+                            raise
+                        # this model caps output lower: retry once at 4096
+                        small = json.loads(body); small['max_tokens'] = 4096
+                        retry = _ur.Request(endpoint, data=json.dumps(small).encode(),
+                                            headers=dict(req.header_items()))
+                        with opener.open(retry, timeout=timeout) as resp:
+                            box['out'] = json.loads(resp.read().decode('utf-8', 'replace'))
                 except Exception as e:  # noqa: BLE001 - transported to caller
                     box['err'] = e
 
