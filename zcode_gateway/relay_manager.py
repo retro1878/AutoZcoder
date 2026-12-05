@@ -376,8 +376,9 @@ class RelayManager:
     def _locked_pick(self, st: dict[str, Any], account: str, exclude=()) -> dict[str, Any] | None:
         """Each account keeps one exit for good, the way a real install keeps
         its IP. A cooling exit is still the account's exit (the request fails
-        rather than show z.ai a second address); only an exit that left the
-        pool hands the account a new one. New locks take an exit no account
+        rather than show z.ai a second address); an exit that left the pool,
+        or failed REPEAT_ALERT_N times in REPEAT_ALERT_WINDOW_S, hands the
+        account a new one. New locks take an exit no account
         holds, else the least shared one. None when no exit is up."""
         exits = [r for r in st.get("relays") or [] if r.get("type") == "vpn" and r.get("url")]
         if not exits:
@@ -386,6 +387,11 @@ class RelayManager:
         with self._lock:
             locks = self._locks()
             mine = by_id.get(locks.get(account, ""))
+            now = time.time()
+            if mine is not None and len([t for t in self._fail_times.get(mine["url"], [])
+                                         if now - t < REPEAT_ALERT_WINDOW_S]) >= REPEAT_ALERT_N:
+                exclude = (*exclude, mine["url"])
+                mine = None         # dead exit: a real install would get a new IP too
             if mine is None:
                 held: dict[str, int] = {}
                 for rid in locks.values():

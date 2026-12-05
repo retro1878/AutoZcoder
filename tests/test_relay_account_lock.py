@@ -41,3 +41,26 @@ def test_each_account_keeps_its_own_exit(tmp_path: Path):
     exits[:] = [e for e in exits if not e["key"].endswith(old_ip)] + [_exit("4.4.4.4", 20104)]
     assert again.pick_relay_for_model("GLM-5.4", sticky="acct-a")["url"].endswith("20104")
     assert json.loads((tmp_path / "relay_locks.json").read_text())["acct-a"] == "vpn:zcx:4.4.4.4"
+
+
+def test_a_dead_locked_exit_moves_its_account(tmp_path: Path):
+    exits = [_exit("1.1.1.1", 20001), _exit("2.2.2.2", 20002)]
+    mgr = RelayManager(data_dir=tmp_path)
+    mgr.set_vpn_resolver(lambda: list(exits))
+    mgr.update_options(enabled=True, vpn_ids=["zcx:all"], strategy="per_account")
+    first = mgr.pick_relay_for_model("GLM-5.4", sticky="acct")["url"]
+    for _ in range(3):
+        mgr.mark_relay_failed(first, "dead")
+    moved = mgr.pick_relay_for_model("GLM-5.4", sticky="acct")["url"]
+    assert moved != first
+    assert mgr.pick_relay_for_model("GLM-5.4", sticky="acct")["url"] == moved
+
+
+def test_exits_listed_before_the_generator_exists(tmp_path: Path):
+    from types import SimpleNamespace
+    from zcode_gateway.api_dash import vpn_relay_exits
+    manifest = tmp_path / "selected.json"
+    manifest.write_text(json.dumps([{"port": 20001, "exit_ip": "1.1.1.1"}]))
+    state = SimpleNamespace(generator=None, cfg=SimpleNamespace(
+        generator=SimpleNamespace(local_exits_manifest=str(manifest))))
+    assert [r["key"] for r in vpn_relay_exits(state)] == ["zcx:1.1.1.1"]

@@ -2257,10 +2257,21 @@ async def generator_proxies_countries(request: Request, key: str = Depends(admin
 def vpn_relay_exits(state) -> list[dict]:
     """Connected bundled exits, usable as relays through their socks port."""
     mgr = getattr(state, "generator", None)
-    if mgr is None:
-        return []
-    from .generator import REGION_NAMES
     rows = []
+    # zc-xray exits, keyed by exit IP: refreshes remap ports, not addresses.
+    # The generator is built lazily, so read the manifest directly until then.
+    local = getattr(mgr, "local_exits", None)
+    if local is None:
+        from .local_exits import LocalExitPool
+        manifest = getattr(state.cfg.generator, "local_exits_manifest", "") or None
+        local = LocalExitPool(manifest, Path(".")) if manifest else None
+    for e in (local.exits() if local is not None else []):
+        rows.append({"key": f"zcx:{e['exit_ip']}", "group": "zcx:all",
+                     "label": f"zc-xray · {e['exit_ip']}",
+                     "url": f"socks5://127.0.0.1:{e['port']}"})
+    if mgr is None:
+        return rows
+    from .generator import REGION_NAMES
     for kind, pool in (("psiphon", getattr(mgr, "psiphon", None)),
                        ("surfshark", getattr(mgr, "surfshark", None))):
         if pool is None:
@@ -2272,12 +2283,6 @@ def vpn_relay_exits(state) -> list[dict]:
                 label = f"Surfshark \u00b7 {pool.pick_label(inst)}"
             rows.append({"key": f"{kind}:{inst.region}", "label": label,
                          "url": f"socks5://127.0.0.1:{inst.port}"})
-    # zc-xray exits, keyed by exit IP: refreshes remap ports, not addresses
-    local = getattr(mgr, "local_exits", None)
-    for e in (local.exits() if local is not None else []):
-        rows.append({"key": f"zcx:{e['exit_ip']}", "group": "zcx:all",
-                     "label": f"zc-xray · {e['exit_ip']}",
-                     "url": f"socks5://127.0.0.1:{e['port']}"})
     return rows
 
 
