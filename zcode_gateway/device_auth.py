@@ -1,5 +1,6 @@
 """Browser approval through ZCode's captured CLI OAuth broker."""
 import asyncio
+import uuid
 import secrets
 import time
 from pathlib import Path
@@ -17,6 +18,9 @@ class DeviceLogin:
         self._own_client = client is None
         self.client = client or httpx.AsyncClient(timeout=httpx.Timeout(30, connect=10))
         self.base_url, self.fingerprint = base_url.rstrip('/'), fingerprint or Fingerprint()
+        # each login is its own device; the gateway-wide id would tie every
+        # account logged in here to one device upstream
+        self.device_mid = str(uuid.uuid4())
         self.state, self.error = 'starting', None
         self.user_code, self.verification_url, self.account_email, self.snapshot_path = None, None, None, None
         self._ready, self._cancel = asyncio.Event(), asyncio.Event()
@@ -31,7 +35,7 @@ class DeviceLogin:
 
     async def _authorize(self):
         self._poll_token = secrets.token_hex(32)
-        headers = build_headers(self._poll_token, self.fingerprint)
+        headers = build_headers(self._poll_token, self.fingerprint, device_mid=self.device_mid)
         headers.pop('x-api-key', None)
         resp = await self.client.post(self.base_url+'/oauth/cli/init', json={'provider': 'zai'},
                                       headers=headers)
@@ -60,7 +64,7 @@ class DeviceLogin:
             if self._cancel.is_set():
                 self.state = 'cancelled'
                 return None
-            headers = build_headers(self._poll_token, self.fingerprint)
+            headers = build_headers(self._poll_token, self.fingerprint, device_mid=self.device_mid)
             headers.pop('x-api-key', None)
             resp = await self.client.get(self.base_url+'/oauth/cli/poll/'+quote(self._flow_id, safe=''), headers=headers)
             resp.raise_for_status()
@@ -86,7 +90,7 @@ class DeviceLogin:
         if not ident: raise ValueError('ZCode login returned no account identity')
         account = Account(id=ident, email=user.get('email', ''), access_token=token,
                           expires_at=int(claims.get('exp') or 0)*1000, source='device-login',
-                          notes={'name': user.get('name', ''), 'device_mid': self.fingerprint.device_mid})
+                          notes={'name': user.get('name', ''), 'device_mid': self.device_mid})
         fields = {}
 
         def write_saved(path, merged):
@@ -96,7 +100,7 @@ class DeviceLogin:
         self.snapshot_path = await asyncio.to_thread(save_account_snapshot, self.accounts_dir,
             {'account_id': ident, 'email': account.email, 'name': user.get('name', ''),
              'access_token': token, 'expires_at_ms': str(account.expires_at),
-             'device_mid': self.fingerprint.device_mid, 'source': 'ZCode CLI OAuth'}
+             'device_mid': self.device_mid, 'source': 'ZCode CLI OAuth'}
             | {key: value for key, value in {
                 'refresh_token': data.get('refresh_token') if isinstance(data.get('refresh_token'), str) else '',
                 'client_id': claims.get('client_id') if isinstance(claims.get('client_id'), str) else '',

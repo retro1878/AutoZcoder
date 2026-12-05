@@ -9,6 +9,7 @@ import httpx
 from .config import Config
 from .pool import Account, AccountState, PoolManager, load_accounts
 from .quota import parse_balance
+from .zcode_device import account_device_mid
 from .token_utils import _parse_expiry, _atomic_write, persist_pool_snapshot
 from .accounts_dir import (parse_snapshot, snapshot_path, snapshot_transaction,
                            token_is_older, write_snapshot)
@@ -286,7 +287,7 @@ class TokenManager:
             credentials = account.credential_key()
             account.notes['quota_check_attempted_at'] = time.time()
             headers = build_headers(account.access_token, self.cfg.upstream.fingerprint,
-                                    device_mid=account.notes.get('device_mid'))
+                                    device_mid=account_device_mid(account))
         url = self.cfg.upstream.base_url.rstrip('/') + '/zcode-plan/billing/balance'
         try:
             for attempt in range(2):

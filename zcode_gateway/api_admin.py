@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 import asyncio
 import hashlib
 import logging
@@ -17,6 +18,7 @@ import httpx
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from .zcode_device import account_device_mid
 from .deps import admin_key, get_state
 from .pool import Account, load_accounts
 from .tokens import _parse_expiry, persist_pool_snapshot
@@ -227,7 +229,8 @@ async def import_jwt_account(request: Request, body: dict[str, Any] = Body(...),
             response = await client.get(
                 state.cfg.upstream.base_url.rstrip("/") + "/zcode-plan/billing/balance",
                 params={"app_version": state.cfg.upstream.fingerprint.client_version},
-                headers=build_headers(token, state.cfg.upstream.fingerprint, device_mid=device or None))
+                headers=build_headers(token, state.cfg.upstream.fingerprint,
+                                      device_mid=device or account_device_mid(SimpleNamespace(id=ident, notes={}))))
         if response.status_code in (401, 403):
             raise HTTPException(400, "Zcode rejected this token")
         response.raise_for_status()

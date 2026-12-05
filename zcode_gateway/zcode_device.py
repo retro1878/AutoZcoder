@@ -17,3 +17,18 @@ def read_device_mid(path=None):
 
 def default_device_mid():
     return read_device_mid() or str(uuid.uuid4())
+
+
+def token_device_mid(token: str) -> str:
+    """Device id for an account minted from `token`: the same uuid5 the
+    generator (plan_check.per_account_device_mid) sends during signup, so the
+    account keeps one device from signup to chat."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, 'zcode-device:' + (token or '')))
+
+
+def account_device_mid(account) -> str:
+    """The account's saved device id, else a stable one derived from its id.
+    Never the gateway-wide fingerprint id: one device shared by every account
+    ties them all together upstream."""
+    saved = (getattr(account, 'notes', None) or {}).get('device_mid')
+    return saved or str(uuid.uuid5(uuid.NAMESPACE_URL, 'zcode-account:' + str(account.id)))

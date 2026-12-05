@@ -89,7 +89,8 @@ def test_existing_snapshot_casing_and_metadata_are_preserved(tmp_path):
     updated = bridge.mint_and_register(
         tmp_path, "new@example.test", _token("existing"), device_mid="new-device", plan="new-plan",
     )
-    assert updated.notes["device_mid"] == "new-device"
+    # the account keeps the device it first saved; another one would look like a move
+    assert updated.notes["device_mid"] == "saved-device"
     assert updated.notes["plan"] == "new-plan"
 
 

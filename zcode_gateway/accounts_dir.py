@@ -221,6 +221,10 @@ def save_account_snapshot(directory: str | Path, fields: dict[str, str], *,
         merged.update({key: value for key, value in fields.items()
                        if value != "" or key in ("access_token", "expires_at_ms")})
         merged["account_id"] = ident
+        # An account keeps the device it first saved: a later login or import
+        # reporting another device would look like the account moving.
+        if previous.get("device_mid"):
+            merged["device_mid"] = previous["device_mid"]
         if "access_token" in fields:
             if "captured_at" not in fields:
                 merged["captured_at"] = datetime.now(timezone.utc).isoformat()

@@ -24,6 +24,7 @@ from .upstream import (build_headers, build_upstream_body, iter_sse_events, sse_
                        suspended_account, SUSPENDED_PARK_S,
                        REQUIRE_INCREMENTAL, StreamingRelayUnsupported)
 from .registry import model_caps
+from .zcode_device import account_device_mid
 
 log = logging.getLogger('zcode_gateway.service')
 
@@ -497,9 +498,9 @@ class ChatService:
                 raise NoAccountsAvailable()
             credentials = account.credential_key()
             headers = build_headers(account.access_token, self.cfg.upstream.fingerprint,
-                                    device_mid=account.notes.get('device_mid'), include_device_mid=False)
+                                    device_mid=account_device_mid(account), include_device_mid=False)
             if generated_identity:
-                device_mid = account.notes.get('device_mid') or self.cfg.upstream.fingerprint.device_mid
+                device_mid = account_device_mid(account)
                 body['metadata'] = {**(original_metadata or {}),
                     'user_id': json.dumps({'device_id': device_mid,
                         'account_uuid': '', 'session_id': headers['x-session-id']}, separators=(',', ':'))}
@@ -521,7 +522,7 @@ class ChatService:
                 # credentials actually sent, not the mutable account later.
                 credentials = account.credential_key()
                 headers = build_headers(account.access_token, self.cfg.upstream.fingerprint,
-                                        task_id=headers['x-session-id'], device_mid=account.notes.get('device_mid'),
+                                        task_id=headers['x-session-id'], device_mid=account_device_mid(account),
                                         include_device_mid=False)
                 upstream_headers = {**headers, REQUIRE_INCREMENTAL: '1'} if require_incremental else headers
                 resp = await self.client.send(upstream_headers, body, stream=True)
@@ -537,7 +538,7 @@ class ChatService:
                         await resp.aclose()
                         credentials = account.credential_key()
                         headers = build_headers(account.access_token, self.cfg.upstream.fingerprint,
-                                                task_id=headers['x-session-id'], device_mid=account.notes.get('device_mid'),
+                                                task_id=headers['x-session-id'], device_mid=account_device_mid(account),
                                                 include_device_mid=False)
                         upstream_headers = {**headers, REQUIRE_INCREMENTAL: '1'} if require_incremental else headers
                         resp = await self.client.send(upstream_headers, body, stream=True)

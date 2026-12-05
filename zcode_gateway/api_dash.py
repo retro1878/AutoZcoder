@@ -1328,9 +1328,10 @@ def _generator_for_state(state):
                     run_id, attempt_id = info.get("auto_run_id"), info.get("auto_attempt_id")
                     if not run_id or not attempt_id:
                         return {"qualified": False, "category": "registration_error", "error": "Registration receipt identity missing"}
+                from .zcode_device import token_device_mid
                 account = mint_and_register(
                     state.cfg.accounts.dir, email, zjwt,
-                    state.cfg.upstream.fingerprint.device_mid,
+                    token_device_mid(zjwt),
                     plan=chosen_plan)
                 if account:
                     log.info("generator: %s joined the pool (plan=%s)", email, chosen_plan)
