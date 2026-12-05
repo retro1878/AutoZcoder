@@ -796,6 +796,14 @@ class DistanceCalculator:
             # the reasoning channel when content is empty — check both keys.
             content = msg.get('content') or msg.get('reasoning_content') or msg.get('reasoning') or ''
             js = content[content.find('{'):content.rfind('}') + 1]
+            if not js:
+                finish = (out.get('choices') or [{}])[0].get('finish_reason')
+                why = ("ran out of output tokens while reasoning — use a model "
+                       "without thinking, or turn its thinking off"
+                       if finish == 'length' else f"finish_reason={finish}")
+                self.logger.warning(f"gateway_ai: {model} gave no answer ({why}); "
+                                    f"reply began {content[:120]!r}")
+                return None
             pct = float(json.loads(js)['percent'])
             if not (2.0 <= pct <= 98.0):
                 return None
