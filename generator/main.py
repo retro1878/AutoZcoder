@@ -946,7 +946,10 @@ def signup(email, password, mail=None):
             # Also keep the request body of the app's own signup POST: the
             # `captcha_verify_param` in it is the authoritative, single-use token.
             captured = {'token': None, 'status': None, 'body': None, 'calls': [],
-                        'verify_param': None, 'device_id': None}
+                        'verify_param': None, 'device_id': None,
+                        # app signup POSTs the provider rejected: their tokens
+                        # are spent, and the last one starts the per-email wait
+                        'rejected_params': set(), 'signup_at': 0.0}
 
             def _capture_auth(resp):
                 try:
@@ -969,19 +972,32 @@ def signup(email, password, mail=None):
                         # That is the ONLY reliable success signal — the DOM check can time
                         # out while the app has already moved on. Tell the solver to stop.
                         if method == 'POST' and path.endswith('/auths/signup'):
-                            try:
-                                page.evaluate("window.__signupFired = true")
-                            except Exception:
-                                pass
+                            captured['signup_at'] = time.time()
                             try:
                                 body = resp.request.post_data_json or {}
                             except Exception:
                                 body = {}
                             token = str((body or {}).get('captcha_verify_param') or '')
-                            if token:
-                                captured['verify_param'] = token
-                                logger.info("    [captcha] captured the app's "
-                                            "captcha_verify_param")
+                            if resp.status >= 400:
+                                # A rejected POST (the app submits on its own
+                                # before the slide is solved) is not a solve:
+                                # keep solving, and never reuse its token.
+                                if token:
+                                    captured['rejected_params'].add(token)
+                                try:
+                                    logger.info(f"    [auth] signup {resp.status} body: "
+                                                f"{resp.text()[:300]}")
+                                except Exception:
+                                    pass
+                            else:
+                                try:
+                                    page.evaluate("window.__signupFired = true")
+                                except Exception:
+                                    pass
+                                if token:
+                                    captured['verify_param'] = token
+                                    logger.info("    [captcha] captured the app's "
+                                                "captcha_verify_param")
                     if re.search(r'/api/v1/auths/(finish_)?signup', url):
                         captured['status'] = resp.status
                         try:
@@ -1192,7 +1208,8 @@ def signup(email, password, mail=None):
                 #   POST /api/v1/auths/verify_email  {username,email,token}
                 #   POST /api/v1/auths/finish_signup {username,email,token,password,...}
                 def _signup_fired():
-                    return any(m == 'POST' and p.endswith('/auths/signup')
+                    # only a signup the provider accepted; a 400 leaves it to us
+                    return any(m == 'POST' and p.endswith('/auths/signup') and s < 400
                                for (m, p, s) in captured['calls'])
 
                 # Preference: the app's own request body > our hook's rebuilt
@@ -1271,7 +1288,19 @@ def signup(email, password, mail=None):
                     signup_body = captured['body'] or ''
                     logger.info(f"App already submitted signup (status={signup_status}) "
                                 f"— not re-POSTing")
+                elif captcha_param in captured['rejected_params']:
+                    logger.warning("Only token in hand was already rejected by the "
+                                   "provider — not re-POSTing it")
+                    signup_status = captured['status'] or 400
+                    signup_body = captured['body'] or ''
                 elif captcha_param:
+                    # the provider limits signup to one POST per email per ~45s;
+                    # an earlier rejected app POST starts that window
+                    wait = captured['signup_at'] + 46 - time.time()
+                    if wait > 0:
+                        logger.info(f"Earlier app signup was rejected; waiting "
+                                    f"{wait:.0f}s before submitting the solved captcha")
+                        time.sleep(wait)
                     r = _page_post('/api/v1/auths/signup',
                                    _signup_payload(name, email, password, captcha_param),
                                    signup_headers)
