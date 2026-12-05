@@ -638,7 +638,8 @@ class UpstreamClient:
                     flagged = False
                 if flagged:
                     flagged_urls.append(relay_url)
-                    self.relay_manager.mark_relay_failed(relay_url, reason="HTTP 405/3012: exit IP flagged")
+                    self.relay_manager.mark_relay_failed(
+                        relay_url, reason=f"HTTP 405/3012: exit IP flagged: {peek_text[:300]}")
                     tried_relay_urls.append(relay_url)
                     last_exc = UpstreamBlockThroughRelay(
                         f"relay {relay_url} exit IP flagged (405/3012)")

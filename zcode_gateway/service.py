@@ -551,6 +551,15 @@ class ChatService:
                             if status == 200:
                                 status = 429 if code in ('11113', '1005') else 502
                     if status != 200:
+                        # The provider's own words, for diagnosis: error bodies
+                        # carry no secrets, and the rate headers say which limit.
+                        limits = {k: v for k, v in resp.headers.items()
+                                  if k.lower() in ('retry-after', 'x-request-id')
+                                  or k.lower().startswith('x-ratelimit')}
+                        log.warning('upstream %s code=%s account=%s model=%s via=%s headers=%s body=%s',
+                                    status, code, str(account.id)[:12], model,
+                                    (getattr(resp, 'relay_url', '') or 'direct').split('//')[-1].split('/')[0],
+                                    limits, raw[:400].decode('utf-8', 'replace'))
                         # IP-wide CDN edge block (HTML body, not API JSON)?
                         # Detect BEFORE _apply_error — this is not an account
                         # problem, and parking the account for it is the bug
@@ -606,6 +615,9 @@ class ChatService:
                         info = first.get('error') or first
                         code, message = str(info.get('code') or info.get('type') or 'api_error'), info.get('message', 'ZCode stream failed')
                         status = _sse_error_status(code)
+                        log.warning('upstream stream error %s code=%s account=%s model=%s body=%s',
+                                    status, code, str(account.id)[:12], model,
+                                    json.dumps(first, ensure_ascii=False)[:400])
                         await self._apply_error(account, model, status, code, message,
                                                 expected_credentials=credentials)
                         last = UpstreamFailure(status, code, message)
