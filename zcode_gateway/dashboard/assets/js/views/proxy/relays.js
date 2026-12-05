@@ -76,6 +76,7 @@ export function createRelaysCard() {
       el("option", { value: "single", text: "Single (active relay only)" }),
       el("option", { value: "round_robin", text: "Round robin" }),
       el("option", { value: "random", text: "Random" }),
+      el("option", { value: "per_account", text: "Per account (exits first)" }),
     ]),
   };
 

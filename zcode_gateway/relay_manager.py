@@ -37,7 +37,10 @@ from .relay_deploy import (
 
 log = logging.getLogger("zcode_gateway.relay_manager")
 
-STRATEGIES = ("single", "round_robin", "random")
+STRATEGIES = ("single", "round_robin", "random", "per_account")
+# One selectable key for every zc-xray exit: 100+ chips would bury the panel.
+ZCX_ALL = "zcx:all"
+LOCKS_FILE = "relay_locks.json"     # account id -> the exit relay id it is locked to
 FAIL_COOLDOWN_S = 60.0          # a failed relay sits out one minute
 # one failure is a blip the retry already absorbed; alert only on a pattern
 REPEAT_ALERT_N = 3
@@ -272,7 +275,7 @@ class RelayManager:
             if not isinstance(value, str):
                 continue
             kind, _, region = value.partition(":")
-            if kind in ("psiphon", "surfshark") and region and value not in out:
+            if kind in ("psiphon", "surfshark", "zcx") and region and value not in out:
                 out.append(value)
         return out
 
@@ -290,7 +293,7 @@ class RelayManager:
         rows = []
         for item in available:
             key = item.get("key")
-            if key in wanted and item.get("url"):
+            if (key in wanted or item.get("group") in wanted) and item.get("url"):
                 rows.append({"id": "vpn:" + key, "name": item.get("label") or key,
                              "type": "vpn", "url": item["url"],
                              "vpn": key.split(":", 1)[0],
@@ -310,9 +313,15 @@ class RelayManager:
         if self._vpn_resolver is None:
             return []
         try:
-            return list(self._vpn_resolver() or [])
+            rows = list(self._vpn_resolver() or [])
         except Exception:
             return []
+        grouped = [r for r in rows if r.get("group") == ZCX_ALL]
+        out = [r for r in rows if r.get("group") != ZCX_ALL]
+        if grouped:
+            out.append({"key": ZCX_ALL, "label": f"zc-xray exits ({len(grouped)})",
+                        "url": f"{len(grouped)} local socks ports"})
+        return out
 
     def save_settings(self, settings: dict[str, Any]) -> None:
         with self._lock:
@@ -356,6 +365,43 @@ class RelayManager:
         failed = self._failed_keys()
         return [r for r in st.get("relays") or []
                 if r.get("id") not in failed and r.get("url") not in failed]
+
+    def _locks(self) -> dict[str, str]:
+        try:
+            data = json.loads((self.data_dir / LOCKS_FILE).read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _locked_pick(self, st: dict[str, Any], account: str, exclude=()) -> dict[str, Any] | None:
+        """Each account keeps one exit for good, the way a real install keeps
+        its IP. A cooling exit is still the account's exit (the request fails
+        rather than show z.ai a second address); only an exit that left the
+        pool hands the account a new one. New locks take an exit no account
+        holds, else the least shared one. None when no exit is up."""
+        exits = [r for r in st.get("relays") or [] if r.get("type") == "vpn" and r.get("url")]
+        if not exits:
+            return None
+        by_id = {r["id"]: r for r in exits}
+        with self._lock:
+            locks = self._locks()
+            mine = by_id.get(locks.get(account, ""))
+            if mine is None:
+                held: dict[str, int] = {}
+                for rid in locks.values():
+                    held[rid] = held.get(rid, 0) + 1
+                cooled = self._failed_keys()
+                fresh = [r for r in exits if r["url"] not in cooled and r["url"] not in exclude] or exits
+                mine = min(fresh, key=lambda r: (held.get(r["id"], 0), random.random()))
+                log.info("relay lock: account %s -> %s (was %s)", account[:12], mine["id"],
+                         locks.get(account) or "none")
+                locks[account] = mine["id"]
+                path = self.data_dir / LOCKS_FILE
+                self.data_dir.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(locks, indent=1), encoding="utf-8")
+                tmp.replace(path)
+        return None if mine["url"] in exclude else mine
 
     def _pick_relay(self, st: dict[str, Any], exclude=()) -> dict[str, Any] | None:
         """Pick the next relay per the configured strategy, never one whose
@@ -425,7 +471,7 @@ class RelayManager:
     def get_relay_count(self) -> int:
         return len(self.get_settings().get("relays") or [])
 
-    def pick_relay_for_model(self, model: str, exclude=()) -> dict[str, Any] | None:
+    def pick_relay_for_model(self, model: str, exclude=(), sticky: str = "") -> dict[str, Any] | None:
         """Full relay entry (url + optional secret) per strategy and model
         routing. Falls back to a bare {url: active_url} when no entries exist
         (legacy config where only active_url was stored). Callers that need
@@ -442,6 +488,10 @@ class RelayManager:
         if not relays:
             active_url = (st.get("active_url") or "").strip()
             return {"url": active_url} if active_url else None
+        if (st.get("strategy") or "").lower() == "per_account" and sticky:
+            locked = self._locked_pick(st, sticky, exclude)
+            if locked is not None or exclude:
+                return locked       # never a second address for this account
         pick = self._pick_relay(st, exclude)
         if pick and (pick.get("url") or "").strip():
             return pick

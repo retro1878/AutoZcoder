@@ -22,7 +22,7 @@ from .upstream import (build_headers, build_upstream_body, iter_sse_events, sse_
                        parse_upstream_error, anthropic_error, openai_error, TransportError,
                        is_block_code, is_entitlement_code, client_not_supported, CLIENT_NOT_SUPPORTED_PARK_S,
                        suspended_account, SUSPENDED_PARK_S,
-                       REQUIRE_INCREMENTAL, StreamingRelayUnsupported)
+                       REQUIRE_INCREMENTAL, RELAY_ACCOUNT, StreamingRelayUnsupported)
 from .registry import model_caps
 from .zcode_device import account_device_mid
 
@@ -524,7 +524,7 @@ class ChatService:
                 headers = build_headers(account.access_token, self.cfg.upstream.fingerprint,
                                         task_id=headers['x-session-id'], device_mid=account_device_mid(account),
                                         include_device_mid=False)
-                upstream_headers = {**headers, REQUIRE_INCREMENTAL: '1'} if require_incremental else headers
+                upstream_headers = {**headers, RELAY_ACCOUNT: account.id, **({REQUIRE_INCREMENTAL: '1'} if require_incremental else {})}
                 resp = await self.client.send(upstream_headers, body, stream=True)
                 if resp.status_code != 200 or 'application/json' in resp.headers.get('content-type', ''):
                     raw = await resp.aread()
@@ -540,7 +540,7 @@ class ChatService:
                         headers = build_headers(account.access_token, self.cfg.upstream.fingerprint,
                                                 task_id=headers['x-session-id'], device_mid=account_device_mid(account),
                                                 include_device_mid=False)
-                        upstream_headers = {**headers, REQUIRE_INCREMENTAL: '1'} if require_incremental else headers
+                        upstream_headers = {**headers, RELAY_ACCOUNT: account.id, **({REQUIRE_INCREMENTAL: '1'} if require_incremental else {})}
                         resp = await self.client.send(upstream_headers, body, stream=True)
                         if resp.status_code == 200 and 'application/json' not in resp.headers.get('content-type', ''):
                             status = 200

@@ -2272,6 +2272,12 @@ def vpn_relay_exits(state) -> list[dict]:
                 label = f"Surfshark \u00b7 {pool.pick_label(inst)}"
             rows.append({"key": f"{kind}:{inst.region}", "label": label,
                          "url": f"socks5://127.0.0.1:{inst.port}"})
+    # zc-xray exits, keyed by exit IP: refreshes remap ports, not addresses
+    local = getattr(mgr, "local_exits", None)
+    for e in (local.exits() if local is not None else []):
+        rows.append({"key": f"zcx:{e['exit_ip']}", "group": "zcx:all",
+                     "label": f"zc-xray · {e['exit_ip']}",
+                     "url": f"socks5://127.0.0.1:{e['port']}"})
     return rows
 
 

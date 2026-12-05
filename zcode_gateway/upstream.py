@@ -37,6 +37,8 @@ STATIC_HEADERS = {"accept": "*/*", "accept-language": "*",
                   "anthropic-version": "2023-06-01",
                   "anthropic-beta": "mid-conversation-system-2026-04-07"}
 REQUIRE_INCREMENTAL = "x-gateway-internal-incremental"
+# which account sends: the relay lock keys on it; popped before the wire
+RELAY_ACCOUNT = "x-gateway-internal-account"
 REQUIRED_HEADER_NAMES = set(STATIC_HEADERS) | {"authorization", "x-api-key",
     "user-agent", "x-zcode-app-version", "x-zcode-agent", "x-zcode-query-source"}
 VARIANTS = ("anthropic",)
@@ -485,6 +487,7 @@ class UpstreamClient:
         # replays) still gets the 4.0.0 beta rather than a 5.3-shaped request.
         headers.setdefault("anthropic-beta", STATIC_HEADERS["anthropic-beta"])
         require_incremental = headers.pop(REQUIRE_INCREMENTAL, None)
+        sticky = str(headers.pop(RELAY_ACCOUNT, None) or "")
         wire_model = UPSTREAM_MODEL_IDS.get(body.get("model"))
         wire_body = {**body, "model": wire_model} if wire_model else body
         tried_relay_urls: list[str] = []
@@ -502,8 +505,8 @@ class UpstreamClient:
                 # tried relays are excluded, or `random` could re-pick one and
                 # end the failover early (mocks in tests take one argument)
                 relay_entry = (self.relay_manager.pick_relay_for_model(
-                    req_model, exclude=tuple(tried_relay_urls)) if tried_relay_urls
-                    else self.relay_manager.pick_relay_for_model(req_model))
+                    req_model, exclude=tuple(tried_relay_urls), sticky=sticky) if tried_relay_urls
+                    else self.relay_manager.pick_relay_for_model(req_model, sticky=sticky))
                 relay_url = ((relay_entry or {}).get("url") or "").strip() or None
                 relay_secret = (relay_entry or {}).get("secret") or ""
                 if relay_url and require_incremental and relay_entry.get("type") != "vpn":

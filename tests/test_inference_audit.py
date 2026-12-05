@@ -288,7 +288,7 @@ async def test_relay_forwarded_failures_are_not_transport_faults(status, headers
     client.cfg, client.pacing = Config().upstream, None
     failed, healthy = [], []
     client.relay_manager = SimpleNamespace(
-        get_relay_count=lambda: 1, pick_relay_for_model=lambda model: {'url': 'https://relay.invalid'},
+        get_relay_count=lambda: 1, pick_relay_for_model=lambda model, **_: {'url': 'https://relay.invalid'},
         mark_relay_failed=lambda url, reason='': failed.append(url), mark_relay_ok=healthy.append)
     raw = httpx.Response(status, headers=headers, json={'error': {'code': code, 'message': 'busy'}})
     client._client = SimpleNamespace(build_request=lambda *a, **kw: object(), send=AsyncMock(return_value=raw))
@@ -314,7 +314,7 @@ async def test_direct_and_relay_overload_reach_same_bounded_retry(relayed, monke
     if relayed:
         responses[0].headers['x-relay-hop'] = 'zcode-relay'
         client.relay_manager = SimpleNamespace(
-            get_relay_count=lambda: 1, pick_relay_for_model=lambda model: {'url': 'https://relay.invalid'},
+            get_relay_count=lambda: 1, pick_relay_for_model=lambda model, **_: {'url': 'https://relay.invalid'},
             mark_relay_failed=lambda url, reason='': failed.append(url), mark_relay_ok=lambda url: None)
     sends = AsyncMock(side_effect=responses)
     client._client = SimpleNamespace(build_request=lambda *a, **kw: object(), send=sends)
