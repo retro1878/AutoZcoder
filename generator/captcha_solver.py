@@ -1920,9 +1920,14 @@ class CaptchaSolver:
             if not data:
                 return None
 
-            for _ in range(10):
+            # The on-screen width matters as much as the image's own: a judge
+            # answer is a percentage of it, and a popup still opening reports
+            # 0, which turned every such answer into a zero-length drag (16% of
+            # all judge answers were thrown away that way).
+            for _ in range(30):
                 if (data.get('bg_natural_width', 0) > 50
-                        and data.get('puzzle_natural_width', 0) > 10):
+                        and data.get('puzzle_natural_width', 0) > 10
+                        and data.get('bg_css_width', 0) > 50):
                     break
                 time.sleep(0.1)
                 dims = page.evaluate("""
@@ -1952,6 +1957,9 @@ class CaptchaSolver:
                     return base64.b64decode(b64.split(',')[1])
                 return base64.b64decode(b64)
 
+            if not data.get('bg_css_width', 0) > 50:
+                self.logger.warning("captcha image has no on-screen width yet — refreshing")
+                return None
             bg_bytes = get_bytes(data['bg_b64'])
             shadow_bytes = get_bytes(data['shadow_b64'])
             if not shadow_bytes or not bg_bytes:
