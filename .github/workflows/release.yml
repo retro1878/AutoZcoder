@@ -194,6 +194,7 @@ jobs:
         with:
           name: release-windows
           if-no-files-found: error
+          retention-days: 1   # the release keeps the binaries; full storage blocks publishing
           include-hidden-files: true
           path: |
             .local/dist/ZcodeGateway.exe
@@ -253,6 +254,7 @@ jobs:
         with:
           name: release-linux
           if-no-files-found: error
+          retention-days: 1   # the release keeps the binaries; full storage blocks publishing
           include-hidden-files: true
           path: |
             .local/dist/ZcodeGateway
