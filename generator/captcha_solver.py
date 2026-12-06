@@ -767,7 +767,7 @@ class DistanceCalculator:
             # overloads for up to ~6 minutes, and a fresh socket op resets
             # the timer. Wrap the request in a worker thread and cap the
             # total wait so one judgement can never stall the drag loop.
-            timeout = int(self.config.get('gateway_ai_timeout', 45 if is_gateway else 150))
+            timeout = int(self.config.get('gateway_ai_timeout', 45))
             deadline = time.monotonic() + timeout
             import ssl
             context = ssl.create_default_context()
