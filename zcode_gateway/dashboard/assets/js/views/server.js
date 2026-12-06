@@ -74,8 +74,7 @@ function rotateButton(k, reload) {
   return el("button", {
     class: "btn btn--sm btn--ghost", type: "button",
     on: { click: async () => {
-      if (!confirm("Rotate client key \"" + (k.name || "client") + "\"?
-"
+      if (!confirm("Rotate client key \"" + (k.name || "client") + "\"?\n"
           + "The current key stops working now; update DSH and every other client.")) return;
       try {
         const r = await api.post("/admin/dash/client-keys/rotate", { name: k.name || "client" });
