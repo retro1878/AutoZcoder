@@ -44,35 +44,31 @@ export function createRelaysCard() {
 
   /* --------------------------------------------------------- settings --- */
 
-  function vpnIds() {
-    return (data.vpn_ids || []).slice();
-  }
-
-  async function saveSettings(extra = {}) {
-    const body = {
-      enabled: controls.enabled.checked,
-      strategy: controls.strategy.value,
-      vpn_ids: vpnIds(),
-      models: [
-        // the gateway's canonical ids; relay matching is case-insensitive, but
-        // saving lowercase rewrote the stored setting on every toggle
-        controls.glm54.checked ? "GLM-5.4" : null,
-        controls.flash.checked ? "GLM-5.3-Flash" : null,
-      ].filter(Boolean),
-      ...extra,
-    };
+  // Each control sends ONLY its own field. Sending the whole form let a tab
+  // opened earlier write its stale rotation and exit picks back over changes
+  // made elsewhere (another tab, the API).
+  async function saveSettings(fields) {
     try {
-      await api.post("/admin/dash/relays/settings", body);
+      await api.post("/admin/dash/relays/settings", fields);
       statusNote.textContent = "Saved";
       setTimeout(() => { statusNote.textContent = ""; }, 1500);
     } catch (e) { toast("relay settings: " + e.message, "err"); }
   }
 
+  const saveModels = () => saveSettings({ models: [
+    // the gateway's canonical ids; relay matching is case-insensitive, but
+    // saving lowercase rewrote the stored setting on every toggle
+    controls.glm54.checked ? "GLM-5.4" : null,
+    controls.flash.checked ? "GLM-5.3-Flash" : null,
+  ].filter(Boolean) });
+
   const controls = {
-    enabled: el("input", { class: "switch__input", type: "checkbox", on: { change: saveSettings } }),
-    glm54: el("input", { type: "checkbox", on: { change: saveSettings } }),
-    flash: el("input", { type: "checkbox", on: { change: saveSettings } }),
-    strategy: el("select", { class: "select", style: { maxWidth: "190px" }, on: { change: saveSettings } }, [
+    enabled: el("input", { class: "switch__input", type: "checkbox",
+      on: { change: () => saveSettings({ enabled: controls.enabled.checked }) } }),
+    glm54: el("input", { type: "checkbox", on: { change: () => saveModels() } }),
+    flash: el("input", { type: "checkbox", on: { change: () => saveModels() } }),
+    strategy: el("select", { class: "select", style: { maxWidth: "190px" },
+      on: { change: () => saveSettings({ strategy: controls.strategy.value }) } }, [
       el("option", { value: "single", text: "Single (active relay only)" }),
       el("option", { value: "round_robin", text: "Round robin" }),
       el("option", { value: "random", text: "Random" }),
@@ -97,6 +93,8 @@ export function createRelaysCard() {
   ]);
 
   async function toggleVpn(key, on) {
+    // start from the server's current picks, not this tab's copy
+    try { data = await api.get("/admin/dash/relays"); } catch (e) { /* keep the copy */ }
     const ids = new Set(data.vpn_ids || []);
     if (on) ids.add(key); else ids.delete(key);
     data.vpn_ids = [...ids];

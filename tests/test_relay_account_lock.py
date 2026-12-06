@@ -64,3 +64,28 @@ def test_exits_listed_before_the_generator_exists(tmp_path: Path):
     state = SimpleNamespace(generator=None, cfg=SimpleNamespace(
         generator=SimpleNamespace(local_exits_manifest=str(manifest))))
     assert [r["key"] for r in vpn_relay_exits(state)] == ["zcx:1.1.1.1"]
+
+
+def test_a_locked_exit_failing_two_health_checks_releases_its_accounts(tmp_path: Path, monkeypatch):
+    exits = [_exit("1.1.1.1", 20001), _exit("2.2.2.2", 20002)]
+    mgr = RelayManager(data_dir=tmp_path)
+    mgr.set_vpn_resolver(lambda: list(exits))
+    mgr.update_options(enabled=True, vpn_ids=["zcx:all"], strategy="per_account")
+    first = mgr.pick_relay_for_model("GLM-5.4", sticky="acct")["url"]
+    healthy = {"socks5://127.0.0.1:20001": True, "socks5://127.0.0.1:20002": True}
+    probed = []
+    monkeypatch.setattr(RelayManager, "_probe_exit", staticmethod(
+        lambda url: (probed.append(url), {"ok": healthy[url], "status": 200})[1]))
+    monkeypatch.setattr(RelayManager, "_probe_socks", staticmethod(lambda url: {"ok": True, "status": 200}))
+
+    healthy[first] = False
+    mgr.ping_all()
+    assert probed == [first]                                   # only the locked exit, end to end
+    assert mgr.pick_relay_for_model("GLM-5.4", sticky="acct")["url"] == first   # one miss: stays
+    mgr.ping_all()                                             # second miss: released
+    moved = mgr.pick_relay_for_model("GLM-5.4", sticky="acct")["url"]
+    assert moved != first
+
+    healthy[moved] = False
+    mgr.ping_all(); healthy[moved] = True; mgr.ping_all(); healthy[moved] = False; mgr.ping_all()
+    assert mgr.pick_relay_for_model("GLM-5.4", sticky="acct")["url"] == moved   # misses must be consecutive

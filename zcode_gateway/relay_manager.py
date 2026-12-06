@@ -40,7 +40,8 @@ log = logging.getLogger("zcode_gateway.relay_manager")
 STRATEGIES = ("single", "round_robin", "random", "per_account")
 # One selectable key for every zc-xray exit: 100+ chips would bury the panel.
 ZCX_ALL = "zcx:all"
-LOCKS_FILE = "relay_locks.json"     # account id -> the exit relay id it is locked to
+LOCKS_FILE = "relay_locks.json"
+LOCKED_MISSES_TO_MOVE = 2           # consecutive failed health checks     # account id -> the exit relay id it is locked to
 FAIL_COOLDOWN_S = 60.0          # a failed relay sits out one minute
 # one failure is a blip the retry already absorbed; alert only on a pattern
 REPEAT_ALERT_N = 3
@@ -64,6 +65,7 @@ class RelayManager:
         # VPN rows are rebuilt from the live pools and never saved, so their
         # last test result lives here (keyed by socks url)
         self._vpn_health: dict[str, dict[str, Any]] = {}
+        self._health_misses: dict[str, int] = {}   # locked exit id -> consecutive failed checks
         # provider API tokens per relay id, for Re-deploy. A separate 0600
         # file that no API response ever includes (rows only say has_token).
         self._token_path = self.data_dir / "relay_tokens.json"
@@ -105,12 +107,18 @@ class RelayManager:
         st = self.get_settings()
         out: dict[str, dict] = {}
         results = []
+        locked = set(self._locks().values())
         for r in st.get("relays") or []:
             url = r.get("url") or ""
             if not url:
                 continue
             try:
-                if r.get("type") == "vpn":
+                if r.get("type") == "vpn" and r.get("id") in locked:
+                    # an exit an account depends on: prove z.ai answers through
+                    # it, not just that the local port listens
+                    res = self._probe_exit(url)
+                    self._note_locked_health(r["id"], bool(res.get("ok")))
+                elif r.get("type") == "vpn":
                     res = self._probe_socks(url)
                 else:
                     res = ping_relay(url, secret=r.get("secret") or "")
@@ -402,11 +410,7 @@ class RelayManager:
                 log.info("relay lock: account %s -> %s (was %s)", account[:12], mine["id"],
                          locks.get(account) or "none")
                 locks[account] = mine["id"]
-                path = self.data_dir / LOCKS_FILE
-                self.data_dir.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_suffix(".tmp")
-                tmp.write_text(json.dumps(locks, indent=1), encoding="utf-8")
-                tmp.replace(path)
+                self._write_locks(locks)
         return None if mine["url"] in exclude else mine
 
     def _pick_relay(self, st: dict[str, Any], exclude=()) -> dict[str, Any] | None:
@@ -675,6 +679,41 @@ class RelayManager:
                         break
             self.save_settings(st)
             return st
+
+    @staticmethod
+    def _probe_exit(url: str) -> dict[str, Any]:
+        """End to end: an HTTPS request to z.ai through the exit gets an answer."""
+        from .local_exits import _check_exit
+        started = time.time()
+        ok = _check_exit(urlparse(url).port or 1080)
+        return {"ok": ok, "status": 200 if ok else 502,
+                "error": None if ok else "z.ai unreachable through this exit",
+                "elapsed_ms": (time.time() - started) * 1000}
+
+    def _note_locked_health(self, relay_id: str, ok: bool) -> None:
+        """Two failed checks in a row (~10 min) unlock every account on that
+        exit; each then gets a healthy exit on its next request. One miss is
+        not enough: moving an account shows z.ai a second address."""
+        with self._lock:
+            misses = 0 if ok else self._health_misses.get(relay_id, 0) + 1
+            self._health_misses[relay_id] = misses
+            if misses < LOCKED_MISSES_TO_MOVE:
+                return
+            locks = self._locks()
+            moved = [a for a, rid in locks.items() if rid == relay_id]
+            for account in moved:
+                del locks[account]
+            self._write_locks(locks)
+            self._health_misses.pop(relay_id, None)
+        log.warning("relay lock: %s failed %d health checks; %d account(s) will move",
+                    relay_id, LOCKED_MISSES_TO_MOVE, len(moved))
+
+    def _write_locks(self, locks: dict[str, str]) -> None:
+        path = self.data_dir / LOCKS_FILE
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(locks, indent=1), encoding="utf-8")
+        tmp.replace(path)
 
     @staticmethod
     def _probe_socks(url: str) -> dict[str, Any]:
