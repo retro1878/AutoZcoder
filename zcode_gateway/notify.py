@@ -36,6 +36,7 @@ _DEDUPE_S = {
     "generator": 300,
     "update": 0,
     "quota": 60,
+    "fingerprint_drift": 600,
     "default": 60,
 }
 

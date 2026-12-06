@@ -122,11 +122,19 @@ async def upstream_events(resp):
         raise UpstreamFailure(502, 'invalid_stream', 'ZCode returned malformed SSE data') from exc
 
 
+# 'client not supported' from this many distinct accounts within this window
+# is a fingerprint drift, not an account problem
+CNS_DRIFT_ACCOUNTS = 2
+CNS_DRIFT_WINDOW_S = 300
+
+
 class ChatService:
     def __init__(self, cfg, pool, tokens, client, registry, store, capture):
         self.cfg, self.pool, self.tokens, self.client = cfg, pool, tokens, client
         self.registry, self.store, self.capture = registry, store, capture
         self._pending_records = set()
+        # account id -> last "client not supported" time, for the drift alert
+        self._cns_seen: dict[str, float] = {}
         # IP-wide CDN edge-block breaker: shared by every account (one egress
         # IP, one block). Replaces the old behaviour where an HTML 403 was
         # mislabelled ENTITLEMENT_ERROR and parked accounts one by one until
@@ -176,6 +184,25 @@ class ChatService:
                     await handle.resp.aclose()
                 finally:
                     await self.pool.release(handle.account)
+    def _note_client_not_supported(self, account_id: str) -> None:
+        """The same "client not supported" answer from two or more accounts
+        inside the window means the request fingerprint drifted (a build
+        problem), not that those accounts are bad. Say so on the bell."""
+        now = time.time()
+        self._cns_seen[account_id] = now
+        for k in [k for k, t in self._cns_seen.items() if now - t > CNS_DRIFT_WINDOW_S]:
+            del self._cns_seen[k]
+        if len(self._cns_seen) >= CNS_DRIFT_ACCOUNTS:
+            log.error("client-not-supported from %d accounts within %ds: the request "
+                      "fingerprint drifted; accounts are not the cause",
+                      len(self._cns_seen), CNS_DRIFT_WINDOW_S)
+            self.pool.notify(
+                'fingerprint_drift',
+                "z.ai answers 'client not supported' on several accounts: the "
+                "request fingerprint (bootstrap text/version) no longer matches. "
+                "A new build is needed; parking accounts will not help.",
+                level='error')
+
     async def _apply_error(self, account, model, status, code, message, headers=None, *, expected_credentials=None):
         if expected_credentials is not None and account.credential_key() != expected_credentials:
             return
@@ -211,6 +238,7 @@ class ChatService:
                                      reason='ACCOUNT_SUSPENDED',
                                      expected_credentials=expected_credentials)
             elif client_not_supported(message):
+                self._note_client_not_supported(account.id)
                 await self.pool.cap_model(account, model,
                                           CLIENT_NOT_SUPPORTED_PARK_S,
                                           reason='CLIENT_NOT_SUPPORTED',
