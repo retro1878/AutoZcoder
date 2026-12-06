@@ -295,3 +295,18 @@ def test_invalid_transfer_never_reaches_provider(tmp_path, monkeypatch, changes)
                              json={"token": json.dumps(bundle)})
         assert result.status_code == 400
         assert not list(tmp_path.rglob("*.txt"))
+
+
+def test_remove_account_deletes_its_snapshot(tmp_path, monkeypatch):
+    """Remove must delete the file too, or the next restart reloads the account."""
+    cfg = config(tmp_path)
+    with TestClient(create_app(cfg)) as client:
+        provider(monkeypatch, lambda _: httpx.Response(200, json={"code": 0, "data": {"plans": [], "balances": []}}))
+        assert client.post("/admin/accounts/import-jwt", headers=HEADERS,
+                           json={"token": jwt(iat=1)}).status_code == 200
+        assert len(list(Path(cfg.accounts.dir).glob("*.txt"))) == 1
+        r = client.delete(f"/admin/accounts/{IDENT}", headers=HEADERS)
+        assert r.status_code == 200 and r.json()["file_deleted"] is True
+        assert list(Path(cfg.accounts.dir).glob("*.txt")) == []
+        assert load_from_accounts_dir(cfg.accounts.dir) == []
+        assert client.delete(f"/admin/accounts/{IDENT}", headers=HEADERS).status_code == 404

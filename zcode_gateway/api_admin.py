@@ -134,15 +134,46 @@ async def add_account(
     return {"added": account.to_public()}
 
 
+def _delete_snapshot_file(state, account):
+    """Delete the account's snapshot file from the accounts folder, but only
+    when that file still belongs to this exact account. Returns True when
+    deleted, False when there was nothing to delete, None when the file could
+    not be checked or belongs to someone else (leave the account alone)."""
+    from .accounts_dir import parse_snapshot, snapshot_account_id, snapshot_path, snapshot_transaction
+    fname = (account.notes or {}).get("file")
+    if not fname or state.cfg.accounts.source != 'accounts_dir':
+        return False
+    try:
+        with snapshot_transaction(state.cfg.accounts.dir) as folder:
+            snap = snapshot_path(folder, fname)
+            if not snap.exists():
+                return False
+            fields = parse_snapshot(snap)
+            token = fields.get('access_token') or fields.get('token')
+            if snapshot_account_id(fields) != account.id or token != account.access_token:
+                return None
+            snap.unlink()
+            return True
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return None
+
+
 @router.delete("/accounts/{account_id}")
 async def delete_account(request: Request, account_id: str,
                          key: str = Depends(admin_key)) -> dict:
     state = get_state(request)
-    removed = await state.pool.remove(account_id)
-    if not removed:
+    account = await state.pool.find(account_id)
+    if account is None:
         raise HTTPException(status_code=404, detail="account not found")
+    # Delete the snapshot too, or the next restart/upgrade reloads the account.
+    deleted = await asyncio.to_thread(_delete_snapshot_file, state, account)
+    await state.pool.remove(account_id)
+    if state.cfg.accounts.source == 'pool_file':
+        persist_pool_snapshot(state.cfg, list(state.pool._accounts.values()))
     state.tokens.drop_lock(account_id)
-    return {"removed": account_id}
+    return {"removed": account_id, "file_deleted": bool(deleted)}
 
 
 @router.post("/accounts/import-account")
@@ -450,24 +481,9 @@ def _purge_locked(state, review):
         removed_ids = {a.id for a in candidates}
         persist_pool_snapshot(state.cfg, [a for a in state.pool._accounts.values() if a.id not in removed_ids])
     for account in candidates:
-        fname = (account.notes or {}).get("file")
-        deleted = False
-        if fname and state.cfg.accounts.source == 'accounts_dir':
-            try:
-                with snapshot_transaction(state.cfg.accounts.dir) as folder:
-                    snap = snapshot_path(folder, fname)
-                    if snap.exists():
-                        fields = parse_snapshot(snap)
-                        owner = snapshot_account_id(fields)
-                        token = fields.get('access_token') or fields.get('token')
-                        if owner != account.id or token != account.access_token:
-                            continue
-                        snap.unlink()
-                        deleted = True
-            except FileNotFoundError:
-                pass
-            except (OSError, ValueError):
-                continue
+        deleted = _delete_snapshot_file(state, account)
+        if deleted is None:
+            continue
         state.pool._accounts.pop(account.id, None)
         state.pool._affinity.drop_account(account.id)
         state.pool._slot_gen += 1
