@@ -159,10 +159,29 @@ async def lifespan(app: FastAPI):
                 log.exception("update check iteration failed")
             await asyncio.sleep(updater.interval_s)
 
+    async def zcode_watch_loop() -> None:
+        import httpx
+        from . import zcode_watch
+        from .config import CURRENT_ZCODE_CLIENT_VERSION
+        center = app.state.app_state.notifications
+        await asyncio.sleep(60.0)
+        async with httpx.AsyncClient(headers={"user-agent": "Mozilla/5.0"}) as http:
+            while True:
+                try:
+                    latest = await zcode_watch.check(
+                        http, cfg.upstream.fingerprint.client_version or CURRENT_ZCODE_CLIENT_VERSION,
+                        center.emit)
+                    app.state.app_state.zcode_latest = latest
+                except Exception:
+                    log.exception("zcode release check iteration failed")
+                await asyncio.sleep(updater.interval_s)
+
     tasks = [
         asyncio.create_task(tokens.refresh_loop(), name="token-refresh"),
         asyncio.create_task(update_loop(), name="update-check"),
     ]
+    if cfg.update.zcode_watch:
+        tasks.append(asyncio.create_task(zcode_watch_loop(), name="zcode-release-watch"))
     if cfg.pool.balance_poll_seconds > 0:
         tasks.append(asyncio.create_task(tokens.balance_loop(), name="balance-poll"))
 

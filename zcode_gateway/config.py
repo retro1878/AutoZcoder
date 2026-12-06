@@ -377,6 +377,8 @@ class UpdateConfig(BaseModel):
     # this fork's own builds: the upstream feed would offer to replace them
     repo: str = "retro1878/autozcoder-ops"     # GitHub releases feed
     interval_hours: float = 6.0
+    # tell the bell when z.ai publishes a newer ZCode desktop build
+    zcode_watch: bool = True
     # legacy repos this tool shipped under before the rename; a config that
     # still points at one is migrated to the current repo at runtime
     # (this fork adds upstream itself: an install still pointed there must never be

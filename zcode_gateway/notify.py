@@ -37,6 +37,7 @@ _DEDUPE_S = {
     "update": 0,
     "quota": 60,
     "fingerprint_drift": 600,
+    "zcode_release": 21600,
     "default": 60,
 }
 

@@ -35,6 +35,8 @@ class AppState:
     relay_manager: Any = None    # relay_manager.RelayManager, wired in app setup
     # notification center: cross-thread event bus for the dashboard bell
     notifications: NotificationCenter = field(default_factory=NotificationCenter)
+    # newest ZCode desktop release seen on z.ai's page (None until checked)
+    zcode_latest: str | None = None
     # Per-run internal token for loopback service-to-service calls (generator
     # children -> gateway admin). Random on every process start, exposed to
     # local children via env; the static legacy value only works from loopback.

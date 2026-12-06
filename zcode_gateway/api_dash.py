@@ -904,6 +904,8 @@ async def dash_server(request: Request, key: str = Depends(admin_key)) -> dict:
         "accounts_source": cfg.accounts.source,
         "strategy": cfg.pool.strategy,
         "version": __import__("zcode_gateway").__version__,
+        "zcode_tracked": cfg.upstream.fingerprint.client_version,
+        "zcode_latest": getattr(state, "zcode_latest", None),
         "endpoints": {
             "openai": "/v1/chat/completions",
             "anthropic": "/v1/messages",
