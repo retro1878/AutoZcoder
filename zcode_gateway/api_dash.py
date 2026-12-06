@@ -916,6 +916,34 @@ async def dash_server(request: Request, key: str = Depends(admin_key)) -> dict:
     }
 
 
+@router.post("/admin/dash/client-keys/rotate")
+@_config_transaction
+async def dash_rotate_client_key(request: Request, body: dict = Body(...),
+                                 key: str = Depends(admin_key)) -> dict:
+    """Replace one client key with a fresh random one: written to config.yaml
+    and applied live. The old key stops working at once."""
+    import secrets
+    state = get_state(request)
+    name = body.get("name")
+    cfg_path = _config_path(state)
+    if cfg_path is None:
+        raise HTTPException(status_code=400, detail="no writable config.yaml found")
+    raw = _read_config_raw(cfg_path)
+    keys = (raw.get("server") or {}).get("client_keys") if raw else None
+    if not isinstance(keys, list):
+        raise HTTPException(status_code=409, detail="config.yaml has no server.client_keys list")
+    entry = next((k for k in keys if isinstance(k, dict) and k.get("name", "client") == name), None)
+    live = next((k for k in state.cfg.server.client_keys if k.name == name), None)
+    if entry is None or live is None:
+        raise HTTPException(status_code=404, detail=f"no client key named {name!r}")
+    new = f"gw-{secrets.token_hex(24)}"
+    entry["key"] = new
+    _atomic_write_yaml(cfg_path, raw)
+    live.key = new
+    log.warning("client key %r rotated from the dashboard", name)
+    return {"name": name, "key": new}
+
+
 # ---- account generator (ZCODEAUTO integration) ----------------------------- #
 
 def _referral_needs_finish(zjwt: str) -> bool:

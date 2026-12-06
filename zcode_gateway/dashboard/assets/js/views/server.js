@@ -69,6 +69,25 @@ function secret(value) {
   return el("span", { class: "secret row row--tight" }, [text, toggle, copy]);
 }
 
+/** Swap a client key for a fresh one; the old key dies immediately. */
+function rotateButton(k, reload) {
+  return el("button", {
+    class: "btn btn--sm btn--ghost", type: "button",
+    on: { click: async () => {
+      if (!confirm("Rotate client key \"" + (k.name || "client") + "\"?
+"
+          + "The current key stops working now; update DSH and every other client.")) return;
+      try {
+        const r = await api.post("/admin/dash/client-keys/rotate", { name: k.name || "client" });
+        toast(await copyText(r.key) ? "New key copied to clipboard" : "Key rotated", "ok", 3000);
+        await reload();
+      } catch (e) {
+        toast("Rotate failed: " + (e.message || e), "err");
+      }
+    } },
+  }, el("span", { text: "Rotate" }));
+}
+
 function kvRow(key, valueNode) {
   return [el("div", { class: "kv__key", text: key }), el("div", { class: "kv__val" }, valueNode)];
 }
@@ -99,7 +118,7 @@ function clientBase(s) {
   return scheme + "://" + (host.includes(":") ? "[" + host + "]" : host) + ":" + s.port;
 }
 
-function render(root, s) {
+function render(root, s, reload) {
   const base = clientBase(s);
   const endpoints = s.endpoints || {};
   const bindsEverywhere = ["0.0.0.0", "::", "[::]"].includes(String(s.host || "").trim());
@@ -124,7 +143,8 @@ function render(root, s) {
   const keysCard = card("Keys", "Required on /v1/* and /admin/*. Reveal to read, or copy without revealing.",
     el("div", { class: "kv" }, [
       ...kvRow("Admin key", secret(s.admin_key || "")),
-      ...clientKeys.flatMap((k) => kvRow("Client key · " + (k.name || "default"), secret(k.key || ""))),
+      ...clientKeys.flatMap((k) => kvRow("Client key · " + (k.name || "default"),
+        el("div", { class: "row" }, [secret(k.key || ""), rotateButton(k, reload)]))),
       ...(clientKeys.length ? [] : kvRow("Client keys", el("span", { class: "faint", text: "None configured" }))),
     ]));
 
@@ -195,7 +215,7 @@ export async function mount({ root, signal }) {
 
   const load = async () => {
     const data = await api.get("/admin/dash/server", { signal });
-    render(root, data);
+    render(root, data, load);
   };
 
   await load();
