@@ -2243,6 +2243,17 @@ class GeneratorManager:
         self.mail_cfg["inbox_ok"] = bool(ok)
         self._save_mail_config()
 
+    def _recheck_inbox_if_stale(self) -> None:
+        """Before refusing a start, re-test the inbox when that is the only
+        missing piece: a settings save clears inbox_ok and nothing else
+        re-verifies it, so a working worker blocked every start."""
+        mail = self.mail_cfg
+        if not mail.get("inbox_ok") and self._mail_ready({**mail, "inbox_ok": True}):
+            try:
+                self.test_inbox()
+            except RuntimeError:   # called on a running event loop: keep the old refusal
+                log.debug("inbox re-check skipped", exc_info=True)
+
     def set_routing_done(self, domain: str, done: bool = True) -> dict:
         """Record that the user finished Cloudflare email routing for a domain.
 
@@ -4123,6 +4134,7 @@ class GeneratorManager:
         display_error = self._ensure_display(interactive=self.captcha == "manual")
         if display_error:
             return {"error": display_error}
+        self._recheck_inbox_if_stale()
         with self._lock:
             if self.auto_generate.status().get("status") in ("preparing", "running", "paused", "stopping"):
                 return {"error": "Stop the Auto Generate run before starting manual workers"}
@@ -4198,6 +4210,7 @@ class GeneratorManager:
             if any(not worker.done.is_set() and worker.env.get("ZAI_AUTO_GENERATE") != "1"
                    for worker in self.workers.values()):
                 raise ValueError("Finish or stop existing signup workers first")
+        self._recheck_inbox_if_stale()
         mail = dict(self.mail_cfg)
         if not self._mail_ready(mail):
             raise ValueError(self._MAIL_SETUP_REQUIRED)
@@ -4381,6 +4394,7 @@ class GeneratorManager:
     def start_workers_checked(self, count: int = 1, emit=print) -> dict:
         """start_workers, but with a guaranteed Playwright setup first
         (streams one-time install progress to the caller via `emit`)."""
+        self._recheck_inbox_if_stale()
         if not self._mail_ready(self.mail_cfg):
             return {"error": self._MAIL_SETUP_REQUIRED}
         if self._mail_domains_in_use(self.mail_cfg) and not self._mail_domains_usable(self.mail_cfg):
