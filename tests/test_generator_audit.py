@@ -633,3 +633,16 @@ def test_summary_only_marks_no_plan_when_an_account_was_created(tmp_path, summar
     worker.proc = SimpleNamespace(stdout=iter([summary + "\n"]), wait=lambda **_: 0, returncode=0)
     worker._pump_body()
     assert worker.starter is expected
+
+
+def test_unclaimed_skips_switched_off_and_blocked_domains(manager):
+    results = manager.data_dir / "results"
+    results.mkdir(exist_ok=True)
+    live, off, refused = "a@live.test", "b@off.test", "c@refused.test"
+    (results / "accountsg2.txt").write_text(
+        "".join(f"{e}:password:{jwt(e)}\n" for e in (off, live, refused)))
+    (manager.data_dir / "mail_domains_off.txt").write_text("# note\nOFF.test\n")
+    (manager.data_dir / "blocked_domains.txt").write_text("refused.test\t2026-12-07T00:00:00Z\n")
+    assert [a["email"] for a in manager.unclaimed_accounts()] == [live]
+    (manager.data_dir / "mail_domains_off.txt").write_text("")      # switched back on
+    assert off in [a["email"] for a in manager.unclaimed_accounts()]

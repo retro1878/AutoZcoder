@@ -2609,7 +2609,25 @@ class GeneratorManager:
                                                     "chat_token": token})
                     except (ValueError, IndexError, AttributeError):
                         continue
-        return [info for email, info in accounts.items() if email not in granted]
+        dead = self._dead_mail_domains()
+        return [info for email, info in accounts.items()
+                if email not in granted and email.rsplit("@", 1)[-1] not in dead]
+
+    def _dead_mail_domains(self) -> set[str]:
+        """Domains no claim can succeed on: switched off by hand in
+        mail_domains_off.txt (z.ai stopped granting plans there) or refused by
+        z.ai (blocked_domains.txt). Their accounts stay on disk; switching a
+        domain back on makes them claimable again."""
+        dead = set(self.blocked_domains())
+        try:
+            text = (self.data_dir / "mail_domains_off.txt").read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError):
+            return dead
+        for line in text.splitlines():
+            line = line.strip().lower()
+            if line and not line.startswith("#"):
+                dead.add(line)
+        return dead
 
     def _claim_done(self, job: ClaimJob) -> None:
         if job.kind == "start" and claim_result_landed(job.result):
