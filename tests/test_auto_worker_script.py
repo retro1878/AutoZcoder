@@ -732,3 +732,63 @@ def test_mint_helper_accepts_a_logger_object(monkeypatch):
     logger = logging.getLogger('mint-logger-test')
     assert namespace['_mint_captcha'](logger) == 'P' * 280
     assert seen and callable(seen[0])
+
+
+def _late_trigger(flow, appears_after_checks):
+    """Captcha button invisible for the first N visibility checks; the slider
+    only shows once the button has been clicked. Time is faked so the waits
+    run instantly."""
+    import time as real_time
+    state = {'checks': 0, 'clicked': False, 'now': 0.0}
+
+    class Clock:
+        def __getattr__(self, name):
+            return getattr(real_time, name)
+
+        def time(self):
+            state['now'] += 0.001          # reading the clock costs ~nothing
+            return state['now']
+
+        def sleep(self, s):
+            state['now'] += s
+
+    def locator(sel):
+        el = Mock()
+        el.count.return_value = 1
+        if sel == 'slider':
+            def wait_for(**_kw):
+                if not state['clicked']:
+                    raise TimeoutError('fixture: no slider yet')
+            el.wait_for.side_effect = wait_for
+            return el
+        if sel == 'captcha_start':
+            def visible():
+                state['checks'] += 1
+                return state['checks'] > appears_after_checks
+            el.first.is_visible.side_effect = visible
+            el.first.click.side_effect = lambda **_kw: state.update(clicked=True)
+            return el
+        if sel.startswith('#aliyun') or sel.startswith('text=') or sel.startswith('[id^'):
+            el.count.return_value = 0
+            return el
+        return flow.page.locator.return_value
+
+    flow.page.locator.side_effect = locator
+    flow.ns['time'] = Clock()
+    return state
+
+
+def test_late_captcha_button_is_clicked_on_second_look(signup_flow):
+    flow = signup_flow
+    # 25 s at 1 s steps ~ 25 checks in the first look; appear after that
+    state = _late_trigger(flow, appears_after_checks=30)
+    result = flow.ns['signup']('owned@example.test', 'PRIVATE_PASSWORD', flow.worker.mail)
+    assert state['clicked'] and result != 'CAPTCHA_NOT_LOADED'
+
+
+def test_button_that_never_appears_still_skips(signup_flow):
+    flow = signup_flow
+    state = _late_trigger(flow, appears_after_checks=10**6)
+    assert flow.ns['signup']('owned@example.test', 'PRIVATE_PASSWORD',
+                             flow.worker.mail) == 'CAPTCHA_NOT_LOADED'
+    assert not state['clicked']

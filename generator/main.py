@@ -1082,34 +1082,45 @@ def signup(email, password, mail=None):
                 # Trigger the captcha. The element's id/text varies by SDK build (it
                 # reads "Click to start verification" here) and on a slow proxy it
                 # renders LATE — so wait up to 25s for it rather than assuming.
-                started = False
                 trigger_sels = (SELECTORS['captcha_start'],
                                 '#aliyunCaptcha-captcha-wrapper',
                                 '#aliyunCaptcha-captcha-img',
                                 'text=Click to start verification',
                                 '[id^="aliyunCaptcha-captcha"]')
-                deadline = time.time() + 25
-                while time.time() < deadline and not started:
-                    for sel in trigger_sels:
-                        try:
-                            el = page.locator(sel)
-                            if el.count() > 0 and el.first.is_visible():
-                                el.first.click(timeout=3000)
-                                started = True
-                                logger.info(f"Captcha trigger clicked ({sel})")
-                                break
-                        except Exception:
-                            continue
-                    if not started:
+
+                def _click_trigger(wait_s):
+                    deadline = time.time() + wait_s
+                    while time.time() < deadline:
+                        for sel in trigger_sels:
+                            try:
+                                el = page.locator(sel)
+                                if el.count() > 0 and el.first.is_visible():
+                                    el.first.click(timeout=3000)
+                                    logger.info(f"Captcha trigger clicked ({sel})")
+                                    return True
+                            except Exception:
+                                continue
                         time.sleep(1)
+                    return False
+
+                def _slider_visible():
+                    try:
+                        page.locator(SELECTORS['slider']).wait_for(state='visible', timeout=8000)
+                        return True
+                    except Exception:
+                        return False
+
+                started = _click_trigger(25)
                 if not started:
                     logger.info("Captcha start not auto-clicked (already open, or click manually)")
-
-                slider_ok = True
-                try:
-                    page.locator(SELECTORS['slider']).wait_for(state='visible', timeout=8000)
-                except Exception:
-                    slider_ok = False
+                slider_ok = _slider_visible()
+                if not slider_ok:
+                    # On a slow exit the trigger can render just after the first
+                    # wait ends (seen 2026-12-07: button on screen, never clicked).
+                    # Look once more before calling it an IP block.
+                    if _click_trigger(15):
+                        logger.info("Captcha trigger appeared late; clicked on the second look")
+                        slider_ok = _slider_visible()
 
                 _manual_env = env_flag('ZAI_MANUAL')
                 manual = (CONFIG.get('manual_captcha') if _manual_env is None
