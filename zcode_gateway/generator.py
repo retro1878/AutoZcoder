@@ -5018,7 +5018,7 @@ class GeneratorManager:
             return {"error": "too many claims running"}
         if any(j.alive() and j.email == email for j in self.claims.values()):
             return {"error": "a claim for this account is already running"}
-        mode = "direct" if mode == "direct" else "proxy"
+        mode = mode if mode in ("direct", "exits") else "proxy"
         prefix = {"500m": "claim500", "start": "startplan"}.get(kind, "claim")
         name = f"{prefix}-{int(time.time())}"
         while name in self.claims:
@@ -5028,8 +5028,9 @@ class GeneratorManager:
                        child_env=self._child_env(), ticket_pool=self._captcha_tickets)
         job._internal_token = self.internal_token
         job.on_exit = self._claim_done
-        job.lines.append("looking for a verified proxy…" if mode == "proxy"
-                         else "starting on the direct IP…")
+        job.lines.append({"proxy": "looking for a verified proxy…",
+                          "exits": "picking an exit from the auto-generate IP sources…"}
+                         .get(mode, "starting on the direct IP…"))
         job.started = time.time()          # elapsed counts from the click, not from process start
         self.claims[name] = job
         try:
@@ -5040,13 +5041,53 @@ class GeneratorManager:
             return {"error": "Could not start claim routing thread"}
         return {"started": name, "proxy": "", "mode": mode}
 
+    def _claim_route_from_sources(self, job: "ClaimJob") -> tuple[str, str]:
+        """Route a claim the way auto-generate routes a signup: one exit from
+        the ticked IP sources, AbuseIPDB-checked when that check is on.
+        Returns (mode, proxy); ("proxy", "") means "use the proxy pool"."""
+        exit_pick = self._pick_ip_exit()
+        if exit_pick is None:
+            raise VpnUnavailable(self.ip_unavailable())
+        source = exit_pick["source"]
+        rep = self._reputation_gate() if self.reputation_check else None
+        if source == "pool":
+            return "proxy", ""
+        if source == "direct":
+            job.lines.append("route: direct IP (from the IP sources)")
+            return "direct", ""
+        if source == "pin":
+            if rep:
+                ip = self._proxy_pool()._exit_ip(self.pin_proxy)
+                ok, why = rep(ip) if ip else (True, "")
+                if not ok:
+                    raise VpnUnavailable(f"Pinned proxy ({ip}) failed the AbuseIPDB check: {why}")
+            job.lines.append("route: pinned proxy")
+            return "proxy", self.pin_proxy
+        if source == "local":
+            exit_ = self.local_exits.take(prefer_ip=exit_pick.get("region", ""),
+                                          accept=self._local_accept(rep))
+            if exit_ is None:
+                raise VpnUnavailable(self.local_exits.unavailable())
+            job.lines.append(f"route: zc-xray · {exit_['exit_ip']}")
+            return "proxy", f"socks5://127.0.0.1:{exit_['port']}"
+        if rep:
+            exit_pick = self._vpn_exit_checked(exit_pick, rep)
+        job.lines.append(f"route: {exit_pick['label']}")
+        return "proxy", f"socks5://127.0.0.1:{exit_pick['port']}"
+
     def _resolve_claim_route(self, job: "ClaimJob", allow_direct_fallback: bool) -> None:
         """Background half of _launch_claim: pick the route, then launch."""
         try:
             if job.stopped or self._closed.is_set():
                 return
             mode, proxy = job.mode, ""
-            if mode == "proxy":
+            if mode == "exits":
+                try:
+                    mode, proxy = self._claim_route_from_sources(job)
+                except VpnUnavailable as exc:
+                    job.fail(str(exc))
+                    return
+            if mode == "proxy" and not proxy:
                 progress = job.lines.append
                 proxy = self._proxy_for_claim(job.kind, progress)
                 if not proxy and not job.stopped:

@@ -734,7 +734,7 @@ async def claim_start_plan(request: Request, account_id: str,
     email = (account.email or "").strip().lower()
     if not email:
         raise HTTPException(status_code=400, detail="account has no email on file")
-    mode = "direct" if str(body.get("mode") or "").lower() == "direct" else "proxy"
+    mode = _claim_mode(body, "proxy")
     from .api_dash import _generator
     mgr = _generator(request)
     if mgr is None:
@@ -804,10 +804,59 @@ async def claim_all_pending(request: Request, body: dict = Body(default={}),
                             key: str = Depends(admin_key)) -> dict:
     """Sequentially claim the Start Plan for every pending account.
     Runs in the background: returns immediately."""
-    mode = "proxy" if str(body.get("mode") or "").lower() == "proxy" else "direct"
+    mode = _claim_mode(body, "direct")
     from .api_dash import _generator
     mgr = _generator(request)
     return mgr.start_claim_all(mode=mode)
+
+
+def _claim_mode(body: dict, default: str) -> str:
+    """direct | proxy (pool, then direct) | exits (the auto-generate IP sources)."""
+    mode = str(body.get("mode") or "").lower()
+    return mode if mode in ("direct", "proxy", "exits") else default
+
+
+async def _pending_claim(request: Request, body: dict) -> tuple[object, dict]:
+    """The generator and one pending (unclaimed) signup named by email."""
+    from .api_dash import _generator
+    mgr = _generator(request)
+    if mgr is None:
+        raise HTTPException(status_code=400, detail="generator manager unavailable")
+    email = str(body.get("email") or "").strip().lower()
+    pending = await asyncio.to_thread(mgr.unclaimed_accounts)
+    info = next((a for a in pending if a["email"] == email), None)
+    if info is None:
+        raise HTTPException(status_code=404, detail="no pending signup with that email")
+    return mgr, info
+
+
+@router.get("/claims/pending")
+async def claims_pending(request: Request, key: str = Depends(admin_key)) -> dict:
+    """Saved signups with no recorded plan grant (emails only, no secrets)."""
+    from .api_dash import _generator
+    mgr = _generator(request)
+    if mgr is None:
+        return {"accounts": []}
+    pending = await asyncio.to_thread(mgr.unclaimed_accounts)
+    return {"accounts": [{"email": a["email"]} for a in pending]}
+
+
+@router.post("/claims/pending/claim")
+async def claims_pending_claim(request: Request, body: dict = Body(default={}),
+                               key: str = Depends(admin_key)) -> dict:
+    """Claim the Start Plan for one pending signup."""
+    mgr, info = await _pending_claim(request, body)
+    return await asyncio.to_thread(mgr.start_claim_start, info["email"], _claim_mode(body, "direct"))
+
+
+@router.post("/claims/pending/password")
+async def claims_pending_password(request: Request, body: dict = Body(default={}),
+                                  key: str = Depends(admin_key)) -> JSONResponse:
+    """One pending signup's password, for a manual login. POST so the email
+    stays out of URLs and logs; never cached."""
+    _mgr, info = await _pending_claim(request, body)
+    return JSONResponse({"password": info.get("password") or ""},
+                        headers={"Cache-Control": "no-store"})
 
 
 @router.get("/claims/claim_all_status")

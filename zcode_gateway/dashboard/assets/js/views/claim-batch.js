@@ -1,4 +1,4 @@
-import { el, fill } from "../core/dom.js";
+import { el, fill, copyText } from "../core/dom.js";
 import { api } from "../core/api.js";
 import { button } from "../core/ui.js";
 import { toast, confirmDialog } from "../core/toast.js";
@@ -9,6 +9,7 @@ export function createClaimBatch({ signal, compact = false } = {}) {
     style: { maxWidth: "200px" } }, [
     el("option", { value: "direct", text: "Direct (no proxy)", selected: true }),
     el("option", { value: "proxy", text: "Proxy pool, then direct" }),
+    el("option", { value: "exits", text: "Same as auto-generate (IP sources)" }),
   ]);
   const status = el("span", { class: "field__help", role: "status", "aria-live": "polite" });
   const start = button({ label: "Claim all pending", icon: "bolt", onClick: async () => {
@@ -18,7 +19,9 @@ export function createClaimBatch({ signal, compact = false } = {}) {
       body: "Only locally saved successful signups without a recorded grant are queued. "
         + "They run one at a time. " + (selected === "direct"
           ? "Direct skips proxy-pool selection; your system VPN/TUN still applies."
-          : "Proxy mode can spend time checking the pool, then fall back to direct.")
+          : selected === "exits"
+            ? "Each claim takes one exit from the IP sources ticked for auto-generate, with the same AbuseIPDB check."
+            : "Proxy mode can spend time checking the pool, then fall back to direct.")
         + " No new accounts are created. Stop batch cancels the queue and its current claim.", okLabel: "Start batch" });
     if (!ok || signal?.aborted) return;
     busy = true; start.disabled = true;
@@ -51,6 +54,39 @@ export function createClaimBatch({ signal, compact = false } = {}) {
   async function refresh() {
     try { paint(await api.get("/admin/claims/claim_all_status", { signal })); }
     catch (e) { if (!signal?.aborted) status.textContent = "Batch status unavailable; refresh to retry."; }
+    await loadPending();
+  }
+
+  // One row per saved signup without a recorded plan: claim it alone, or copy
+  // its password for a manual login. The password is fetched on click only.
+  const pendingList = el("div", { class: "stack--tight" });
+  async function claimOne(email, btn) {
+    btn.disabled = true;
+    try {
+      const r = await api.post("/admin/claims/pending/claim", { email, mode: mode.value }, { signal });
+      if (r?.error) throw new Error(r.error);
+      toast("Claim queued for " + email + " — watch it in Generator", "ok");
+    } catch (e) { if (e.name !== "AbortError") toast(e.message, "err"); }
+    finally { btn.disabled = false; }
+  }
+  async function copyPassword(email) {
+    try {
+      const r = await api.post("/admin/claims/pending/password", { email }, { signal });
+      toast(await copyText(r.password || "") ? "Password copied" : "Could not copy", "ok", 2000);
+    } catch (e) { if (e.name !== "AbortError") toast(e.message, "err"); }
+  }
+  async function loadPending() {
+    let rows = [];
+    try { rows = (await api.get("/admin/claims/pending", { signal })).accounts || []; }
+    catch (e) { if (signal?.aborted) return; }
+    fill(pendingList, rows.length ? rows.map((a) => {
+      const claimBtn = button({ label: "Claim", icon: "bolt", onClick: () => claimOne(a.email, claimBtn) });
+      return el("div", { class: "row row--tight" }, [
+        el("span", { class: "mono", text: a.email }),
+        claimBtn,
+        button({ label: "Copy password", icon: "copy", onClick: () => copyPassword(a.email) }),
+      ]);
+    }) : [el("span", { class: "field__help", text: "No pending signups." })]);
   }
   // Campaign cards (Global/Weekend Build) are upstream drops, so the window is
   // read from the delivery, not from a clock. The one stable rule is the name:
@@ -69,6 +105,7 @@ export function createClaimBatch({ signal, compact = false } = {}) {
       el("div", { class: "row row--tight" }, [
         el("strong", { text: "Pending Start Plan claims" }), mode, start, stop, status,
       ]),
+      pendingList,
       hint,
     ]);
   refresh();
