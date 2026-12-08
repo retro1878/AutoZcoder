@@ -1215,6 +1215,7 @@ class CaptchaSolver:
         self._candidates: List[float] = []
         self._cand_idx = 0
         self._cand_sig: Optional[Tuple[int, int]] = None
+        self._cand_vote: Optional[float] = None
         self._rotate = 0   # persists across puzzles (see _human_solve)
 
     def _get_ocr(self):
@@ -1518,10 +1519,18 @@ class CaptchaSolver:
             # site swapped the image. Hash the bytes instead.
             sig = (hashlib.md5(captcha_data['bg_bytes']).hexdigest(),
                    hashlib.md5(captcha_data['shadow_bytes']).hexdigest())
-            if self._cand_sig != sig:
+            # Rebuild when the image changed AND when the vote itself changed on
+            # the same image. A same-image retry re-asks the judge, and the
+            # judge answers a fresh percentage; keeping the previous candidate
+            # list dragged the OLD target while the log printed the NEW vote
+            # (live: Candidates [125.0] but vote=208.00, so every drag was off
+            # by ~80px). The vote is the only thing a same-image retry learns.
+            vote_sig = round(vote.distance, 1)
+            if self._cand_sig != sig or getattr(self, '_cand_vote', None) != vote_sig:
                 self._candidates = self._build_candidates(vote)
                 self._cand_idx = 0
                 self._cand_sig = sig
+                self._cand_vote = vote_sig
                 # Fresh puzzle -> restart rotation. The site serves a NEW image
                 # after every failed slide, so carrying `_rotate` across puzzles
                 # skipped past the rank-1 (AI) answer of each fresh list before
