@@ -568,7 +568,13 @@ def per_account_device_mid(token: str) -> str:
 APP_HEADERS = {  # exact cli/init header set captured from the desktop app
     'content-type': 'application/json',
     'http-referer': 'https://zcode.z.ai',
-    'user-agent': 'ZCode/' + APP_VERSION,
+    # The desktop client's UA is ZCode/<version> PLUS the ai-sdk runtime
+    # segment; the bare form identified as a malformed client. Verified against
+    # a live 4.2.0 /zcode-plan/anthropic/v1/messages request (2026-12-08).
+    'user-agent': (
+        f'ZCode/{APP_VERSION} '
+        'ai-sdk/provider-utils/4.0.27 runtime/node.js/24'
+    ),
     'x-client-language': 'en-US',
     'x-device-mid': '58aca3b3-3239-4cb7-9c70-df3e5488fb99',
     'x-os-category': 'windows',
