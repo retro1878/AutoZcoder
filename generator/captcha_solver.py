@@ -1717,8 +1717,16 @@ class CaptchaSolver:
                             slope = 1.0
                         delta_mouse = steps_px[si] / slope
                         si += 1
-                        # hard-cap each emitted move to keep continuity
-                        delta_mouse = max(-14.0, min(14.0, delta_mouse))
+                        # Hard-cap each emitted move for continuity — but cap in
+                        # PIECE space, not mouse space. A flat 14px mouse cap
+                        # starves the loop when the piece tracks the mouse
+                        # loosely: live, slope 0.14 meant 14px of mouse moved the
+                        # piece 2px, so nine micro-steps covered 24px of a 47px
+                        # gap, the step budget ran out, and it released ~7px short
+                        # every attempt. Allow more mouse travel as the slope
+                        # drops so one step still moves the piece a sane amount.
+                        cap = max(14.0, min(40.0, 14.0 / max(slope, 0.05)))
+                        delta_mouse = max(-cap, min(cap, delta_mouse))
                         cur_x += delta_mouse
 
                         # emit as a smooth mini-arc of 1px-ish submoves
