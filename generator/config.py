@@ -80,6 +80,10 @@ CONFIG = {
                          # the gateway passes GLM-5.3-Flash (zcode_gateway/generator.py); empty = default
                          else os.environ.get('ZAI_GATEWAY_AI_MODEL') or 'GLM-5.3-Flash'),
     'gateway_ai_effort': os.environ.get('ZAI_GATEWAY_AI_EFFORT') or 'low',
+    # The judge answers a captcha distance in one shot. 45s was too tight: a
+    # GLM-5.3-Flash call measured 56.4s end-to-end on the VPS, so every attempt
+    # died at the deadline and the run burned all 15 tries without solving one.
+    'gateway_ai_timeout': int(os.environ.get('ZAI_GATEWAY_AI_TIMEOUT') or 90),
     'gateway_ca_file': os.environ.get('ZAI_GATEWAY_CA_FILE', ''),
     'enable_gateway_ai': True,
 }
