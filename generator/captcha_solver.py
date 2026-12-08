@@ -1686,8 +1686,6 @@ class CaptchaSolver:
                     si = 0
                     cur_x = end_x
                     for step in range(max_corr * 8):
-                        if si >= micro_n:
-                            break
                         moved = pieces[-1] - pieces[0]
                         error = target - moved
                         if step % 3 == 0:
@@ -1696,15 +1694,29 @@ class CaptchaSolver:
                                 f"(target={target}px, error={error:+.1f}px)")
                         if abs(error) <= 2:
                             break
-                        # planned steps exhausted but still >2px short: extend
-                        # with one more gentle mini-arc rather than releasing short
+                        # Planned steps exhausted but still short: extend with
+                        # one more gentle mini-arc rather than release short.
+                        # This MUST run before the `si >= micro_n` guard below:
+                        # the guard was first, so as soon as si reached micro_n
+                        # the loop broke on the next pass and the extend never
+                        # took effect. Live result: released at error=+5.4px on
+                        # every attempt despite 40 grid steps still available.
                         if si >= micro_n - 1 and abs(error) <= 12:
                             steps_px.append(min(abs(error) + 2.0, 10.0))
                             micro_n += 1
+                        if si >= micro_n:
+                            break
 
                         # piece pinned (track end / slider wall): stop immediately,
-                        # further micro-moves only wiggle the mouse pointlessly
-                        if len(pieces) >= 3 and pieces[-1] == pieces[-2] == pieces[-3]:
+                        # further micro-moves only wiggle the mouse pointlessly.
+                        # Three equal readings is too eager on a low-slope drag:
+                        # the position is read in whole pixels and a 14px mouse
+                        # step can leave it unchanged twice while the piece is
+                        # still moving, so the loop aborted ~6px short (live:
+                        # "Creep 9 ... error=+6.6px" then release). Require both
+                        # more equal readings AND that real travel has stopped.
+                        if (len(pieces) >= 4 and pieces[-1] == pieces[-2] == pieces[-3] == pieces[-4]
+                                and (mouses[-1] - mouses[-4]) > 20):
                             self.logger.info("    Creep: piece pinned — releasing here")
                             break
 
