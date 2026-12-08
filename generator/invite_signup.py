@@ -51,9 +51,12 @@ def jwt_payload(token: str):
 
 
 def is_guest(token: str) -> bool:
+    """A guest JWT carries only {user_id, token_version, sub, iat} — no email
+    claim — so "no email" is the guest marker. Verified 2026-12-08 against
+    /api/v1/auths/ which reports role=guest for such tokens."""
     p = jwt_payload(token) or {}
     em = p.get('email') or ''
-    return em.endswith('@guest.com') or em.startswith('guest-') or not em
+    return not em or em.endswith('@guest.com') or em.startswith('guest-')
 
 
 def main():

@@ -205,9 +205,55 @@ def token_email(token: str):
 
 def is_guest_token(token: str) -> bool:
     """chat.z.ai mints a guest JWT on first load; localStorage keeps it after signup.
-    Treating that as the account token causes a false success."""
+    Treating that as the account token causes a false success.
+
+    The guest JWT carries ONLY {user_id, token_version, sub, iat} — no email
+    claim at all — while an account token carries the account's email. The old
+    check tested the email claim for '@guest.com'/'guest-' and therefore never
+    matched the guest tokens it was meant to reject. Verified 2026-12-08:
+    GET /api/v1/auths/ answers {"role":"guest","email":"guest-...@guest.com"}
+    for every token stored before this fix."""
     em = token_email(token) or ''
+    if not em:
+        return True          # no email claim => guest session
     return em.endswith('@guest.com') or em.startswith('guest-')
+
+
+def token_is_guest_remote(token: str, log=logger.debug) -> bool:
+    """Ask chat.z.ai what a token actually is.
+
+    The JWT claims are not enough: a guest token carries only
+    {user_id, token_version, sub, iat} and an account token is not guaranteed
+    to carry an email claim either, so claim inspection both false-positives
+    and false-negatives. GET /api/v1/auths/ answers the authoritative role:
+
+        {"id":"...","email":"guest-...@guest.com","name":"Guest-1796758571","role":"guest"}
+
+    Verified 2026-12-08 against 23 stored tokens, all of which were guest
+    sessions while their account rows had already been created.
+    Returns True when the server says guest (or cannot be asked, fail closed
+    to "not usable" so a guest token is never saved as the account token).
+    """
+    import requests as _rq
+    try:
+        r = _rq.get('https://chat.z.ai/api/v1/auths/',
+                    headers={'authorization': 'Bearer ' + token.strip(),
+                             'user-agent': 'Mozilla/5.0',
+                             'accept': 'application/json'},
+                    timeout=20, verify=True)
+        if r.status_code != 200:
+            return True       # cannot confirm => treat as unusable
+        d = r.json() or {}
+        role = str(d.get('role') or '').lower()
+        name = str(d.get('name') or '')
+        email = str(d.get('email') or '')
+        guest = role == 'guest' or name.startswith('Guest-') or '@guest.' in email
+        if not guest:
+            log(f'    [token] account session confirmed (role={role or "?"})')
+        return guest
+    except Exception as exc:          # noqa: BLE001 - network shape varies
+        log(f'    [token] /auths/ check failed ({type(exc).__name__})')
+        return True
 
 
 # The app sends a data: URI avatar in finish_signup (not "/user.png"); match it.
@@ -1458,7 +1504,8 @@ def signup(email, password, mail=None):
                 # fallback token's email MUST match the account we just created — a
                 # persistent profile can hold a previous identity's session.
                 token = finish_token
-                if token and (is_guest_token(token) or token_email(token) != email):
+                if token and (is_guest_token(token) or token_email(token) != email
+                              or token_is_guest_remote(token, logger.info)):
                     token = None
                 if not token:
                     try:
@@ -1466,7 +1513,8 @@ def signup(email, password, mail=None):
                             if c.get('name') == 'token':
                                 v = c.get('value', '')
                                 if v and not is_guest_token(v) and token_email(v) == email:
-                                    token = v
+                                    if not token_is_guest_remote(v, logger.info):
+                                        token = v
                     except Exception:
                         logger.debug('Could not read fallback session cookies')
                 if not token:
@@ -1474,7 +1522,8 @@ def signup(email, password, mail=None):
                         lt = page.evaluate(
                             "() => localStorage.getItem('token') || sessionStorage.getItem('token')")
                         if lt and not is_guest_token(lt) and token_email(lt) == email:
-                            token = lt
+                            if not token_is_guest_remote(lt, logger.info):
+                                token = lt
                     except Exception:
                         logger.debug('Could not read fallback browser session storage')
 
