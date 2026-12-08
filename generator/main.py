@@ -256,6 +256,24 @@ def token_is_guest_remote(token: str, log=logger.debug) -> bool:
         return True
 
 
+def token_shape(token: str):
+    """Classify a chat.z.ai JWT by its claim keys.
+
+    Two shapes are issued and they mean different things:
+      account / finish_signup : {"id","email","region","cli"}   <- what we want
+      guest session           : {"user_id","token_version","sub","iat"}
+
+    The guest shape carries no email, and the account shape carries no 'sub',
+    so identity must be matched on email. Verified 2026-12-08 from a live
+    finish_signup response and the stored accounts/ snapshots."""
+    p = jwt_payload(token) or {}
+    if 'email' in p:
+        return 'account'
+    if 'user_id' in p or 'sub' in p:
+        return 'guest'
+    return 'unknown'
+
+
 # The app sends a data: URI avatar in finish_signup (not "/user.png"); match it.
 AVATAR_DATA_URI = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
                    "AAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
@@ -1504,7 +1522,8 @@ def signup(email, password, mail=None):
                 # fallback token's email MUST match the account we just created — a
                 # persistent profile can hold a previous identity's session.
                 token = finish_token
-                if token and (is_guest_token(token) or token_email(token) != email
+                if token and (token_shape(token) != 'account'
+                              or token_email(token) != email
                               or token_is_guest_remote(token, logger.info)):
                     token = None
                 if not token:
