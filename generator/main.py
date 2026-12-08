@@ -242,12 +242,15 @@ def token_is_guest_remote(token: str, log=logger.debug) -> bool:
                              'accept': 'application/json'},
                     timeout=20, verify=True)
         if r.status_code != 200:
+            log(f'    [token] /auths/ answered {r.status_code} - token unusable')
             return True       # cannot confirm => treat as unusable
         d = r.json() or {}
         role = str(d.get('role') or '').lower()
         name = str(d.get('name') or '')
         email = str(d.get('email') or '')
         guest = role == 'guest' or name.startswith('Guest-') or '@guest.' in email
+        log('    [token] /auths/ role=%s name=%s -> %s'
+            % (role or '?', name, 'GUEST' if guest else 'account'))
         if not guest:
             log(f'    [token] account session confirmed (role={role or "?"})')
         return guest
