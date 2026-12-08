@@ -36,8 +36,12 @@ from invite_claim import (        # noqa: E402
     per_account_device_mid,
     _proxies,
 )
+from plan_check import APP_VERSION   # noqa: E402  (single pin, env-overridable)
 
-BALANCE = 'https://zcode.z.ai/api/v1/zcode-plan/billing/balance?app_version=4.0.0'
+BALANCE = (
+    'https://zcode.z.ai/api/v1/zcode-plan/billing/balance'
+    f'?app_version={APP_VERSION}'
+)
 CLAIM = 'https://zcode.z.ai/api/v1/zcode-plan/billing/claim'
 TOUCH = 'https://zcode.z.ai/api/v1/marketing/touch/action'
 TOUCH_FEED = 'https://zcode.z.ai/api/v1/marketing/touch?seq=0'
@@ -50,14 +54,17 @@ CAMPAIGN_ID = os.environ.get('ZAI_CAMPAIGN_ID', '')
 CLAIM_HEADERS_BASE = {
     'content-type': 'application/json',
     'http-referer': 'https://zcode.z.ai',
-    'user-agent': 'ZCode/4.0.0',
+    'user-agent': (
+        f'ZCode/{APP_VERSION} '
+        'ai-sdk/provider-utils/4.0.27 runtime/node.js/24'
+    ),
     'x-client-language': 'en-US',
     'x-os-category': 'windows',
     'x-os-version': 'Windows 11 Pro',
     'x-platform': 'win32-x64',
     'x-release-channel': 'production',
     'x-title': 'Z Code@electron',
-    'x-zcode-app-version': '4.0.0',
+    'x-zcode-app-version': APP_VERSION,
     'accept': '*/*',
 }
 

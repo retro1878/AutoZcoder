@@ -42,8 +42,9 @@ async def check(client: httpx.AsyncClient, tracked: str, notify) -> str | None:
         log.warning("zcode release check: no release links found on %s", PAGE_URL)
         return None
     if _key(latest) > _key(tracked):
-        msg = (f"ZCode {latest} is out; this gateway presents {tracked}. "
-               f"A fingerprint_drift alert follows if requests start being refused.")
+        msg = (f"ZCode {latest} is out; this gateway presents {tracked}. Capture the "
+               f"new client's request and update the fingerprint before z.ai "
+               f"starts refusing the old one.")
         log.warning(msg)
         notify("zcode_release", msg, level="warning")
     return latest

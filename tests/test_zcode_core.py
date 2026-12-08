@@ -101,7 +101,7 @@ def test_zcode_headers():
     assert headers['accept-language']=='*'
     assert headers['sec-fetch-mode']=='cors'
     assert 'x-device-mid' not in build_headers('fake-token',Fingerprint(device_mid='test-device'),include_device_mid=False)
-    assert headers['x-zcode-app-version']=='4.1.2'
+    assert headers['x-zcode-app-version']=='4.2.0'
     assert headers['x-zcode-query-source']=='main_turn'
     assert 'x-core-version' not in headers
 
