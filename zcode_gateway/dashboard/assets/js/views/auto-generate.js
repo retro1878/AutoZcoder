@@ -578,6 +578,11 @@ export async function mount({ root, signal }) {
     fields[key] = input;
     return el("label", { class: "field" }, [el("span", { class: "field__label", text: label }), input]);
   };
+  const pick = (key, label, values) => {
+    const sel = el("select", { class: "select" }, values.map((v) => el("option", { value: v, text: v })));
+    fields[key] = sel;
+    return el("label", { class: "field" }, [el("span", { class: "field__label", text: label }), sel]);
+  };
   const keyPlaceholder = (saved) => saved ? "Saved. Leave blank to keep it." : "Enter API key";
   const save = button({ label: "Save AI judge", disabled: true });
   const form = el("form", { class: "stack" }, [
@@ -585,6 +590,8 @@ export async function mount({ root, signal }) {
       field("custom_ai_url", "Endpoint URL", { type: "url", placeholder: "https://api.openai.com/v1" }),
       field("custom_ai_model", "Model ID", { placeholder: "e.g. gpt-4o-mini" }),
       field("custom_ai_key", "API key", { type: "password", autocomplete: "new-password" }),
+      pick("judge_model", "Gateway judge model", ["GLM-5.3-Flash", "GLM-5.4"]),
+      pick("judge_effort", "Gateway judge effort", ["low", "high", "max"]),
     ]), save, error,
   ]);
   save.type = "submit";
@@ -625,6 +632,8 @@ export async function mount({ root, signal }) {
       judgeLoaded = true;
       fields.custom_ai_url.value = options.custom_ai_url || "";
       fields.custom_ai_model.value = options.custom_ai_model || "";
+      fields.judge_model.value = options.judge_model || "GLM-5.3-Flash";
+      fields.judge_effort.value = options.judge_effort || "low";
       key.placeholder = keyPlaceholder(options.custom_ai_key_set);
       save.disabled = false;
       error.textContent = "";

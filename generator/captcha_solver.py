@@ -749,7 +749,8 @@ class DistanceCalculator:
                 # a smaller budget ends in finish_reason=length, no answer.
                 # Models with a lower cap get one retry at 4096 below.
                 'max_tokens': 4096 if is_gateway else 32000,
-                **({'reasoning_effort': 'low'} if is_gateway else {}),
+                **({'reasoning_effort': self.config.get('gateway_ai_effort') or 'low'}
+                   if is_gateway else {}),
                 'messages': [{'role': 'user', 'content': [
                     {'type': 'text', 'text': prompt},
                     {'type': 'image_url', 'image_url': {'url': _b64(bg)}},

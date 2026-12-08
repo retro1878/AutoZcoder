@@ -79,6 +79,7 @@ CONFIG = {
     'gateway_ai_model': (os.environ.get('ZAI_AI_MODEL', 'gpt-4o-mini') if os.environ.get('ZAI_CUSTOM_AI') == '1'
                          # the gateway passes GLM-5.3-Flash (zcode_gateway/generator.py); empty = default
                          else os.environ.get('ZAI_GATEWAY_AI_MODEL') or 'GLM-5.3-Flash'),
+    'gateway_ai_effort': os.environ.get('ZAI_GATEWAY_AI_EFFORT') or 'low',
     'gateway_ca_file': os.environ.get('ZAI_GATEWAY_CA_FILE', ''),
     'enable_gateway_ai': True,
 }

@@ -1991,6 +1991,11 @@ class GeneratorManager:
     """Owns worker processes + pipeline options. One manager per gateway."""
 
     judge_model = "GLM-5.4"     # set from generator.judge_model (api_dash)
+    # Dashboard overrides for the gateway judge; "" = use config.yaml's model.
+    judge_model_saved = ""
+    judge_effort = "low"
+    JUDGE_MODELS = ("GLM-5.3-Flash", "GLM-5.4")
+    JUDGE_EFFORTS = ("low", "high", "max")
 
     def __init__(self, gen_dir: str | Path, on_account=None, python_exe: str = "",
                  data_dir: str | Path = None, captcha_tickets: int = 0,
@@ -3702,7 +3707,7 @@ class GeneratorManager:
                       "pin_proxy", "retries", "claim", "claim500", "claim_start", "headless",
                       "invite_code", "captcha_strategy", "browser_display",
                       "custom_ai_url", "custom_ai_key", "custom_ai_model", "reputation_check",
-                      "countries")
+                      "countries", "judge_model", "judge_effort")
 
     def save_options(self) -> None:
         """Persist dashboard generator options so they survive restarts."""
@@ -3712,6 +3717,8 @@ class GeneratorManager:
             "custom_ai_url": self.custom_ai_url,
             "custom_ai_key": self.custom_ai_key,
             "custom_ai_model": self.custom_ai_model,
+            "judge_model": self.judge_model_saved,
+            "judge_effort": self.judge_effort,
             "ip_source": self.ip_source,
             "ip_sources": self.ip_sources,
             "ip_mode": self.ip_mode,
@@ -3767,6 +3774,10 @@ class GeneratorManager:
             self.custom_ai_key = str(kw["custom_ai_key"] or "").strip()
         if "custom_ai_model" in kw:
             self.custom_ai_model = str(kw["custom_ai_model"] or "").strip()
+        if kw.get("judge_model") in self.JUDGE_MODELS:
+            self.judge_model = self.judge_model_saved = kw["judge_model"]
+        if kw.get("judge_effort") in self.JUDGE_EFFORTS:
+            self.judge_effort = kw["judge_effort"]
         if "ip_source" in kw and kw["ip_source"] in ("socks", "pool", "local", "direct", "pin",
                                                      "psiphon", "surfshark"):
             # 'socks' was the old socks-only pool entry — now the pool with the
@@ -3960,6 +3971,8 @@ class GeneratorManager:
                 "captcha_strategy": self.captcha_strategy,
                 "custom_ai_url": self.custom_ai_url,
                 "custom_ai_model": self.custom_ai_model,
+                "judge_model": self.judge_model, "judge_effort": self.judge_effort,
+                "judge_models": list(self.JUDGE_MODELS), "judge_efforts": list(self.JUDGE_EFFORTS),
                 # never leak the key back to the browser; the UI keeps its own
                 # value and only sends non-empty when the user edits it
                 "custom_ai_key_set": bool(self.custom_ai_key),
@@ -4440,6 +4453,7 @@ class GeneratorManager:
         env["ZAI_CUSTOM_AI"] = "1" if self.custom_ai_url else "0"
         env["ZAI_GATEWAY_KEY"] = self._client_key_for_children
         env["ZAI_GATEWAY_AI_MODEL"] = self.judge_model
+        env["ZAI_GATEWAY_AI_EFFORT"] = self.judge_effort
         env["ZAI_AI_URL"] = self.custom_ai_url
         env["ZAI_AI_KEY"] = self.custom_ai_key
         env["ZAI_AI_MODEL"] = self.custom_ai_model or "gpt-4o-mini"
