@@ -20,3 +20,10 @@ certifi
 # non-Windows fallback for decrypting ZCode desktop credentials
 # (zcode_gateway/credential_cipher.py uses Windows CNG on win32 only)
 cryptography>=42
+# The slide captcha's CV ensemble (generator/captcha_solver.py) imports cv2 at
+# module scope and sets _HAS_CV2=False when it is absent. Without these, every
+# CV method returns None, `captcha_strategy: auto` silently degrades to the AI
+# judge alone (methods=1, spread=0.0) and _ai_seed_refine() bails out, so the
+# drag uses one unverified guess per attempt.
+numpy>=1.26,<3
+opencv-python-headless>=4.9,<5

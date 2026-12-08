@@ -139,6 +139,11 @@ VPN_ARGS+=(
     --hidden-import zcode_gateway.generator \
     --hidden-import zcode_gateway.accounts_dir_bridge \
     --hidden-import fastapi.staticfiles \
+    --hidden-import cv2 \
+    --collect-submodules cv2 \
+    --hidden-import numpy \
+    --collect-submodules numpy \
+    --collect-binaries cv2 \
     --add-data "$ROOT/config.example.yaml:." \
     --add-data "$ROOT/zcode_gateway/dashboard:zcode_gateway/dashboard" \
     --add-data "$MAIL_STAGE:mail-worker" \
