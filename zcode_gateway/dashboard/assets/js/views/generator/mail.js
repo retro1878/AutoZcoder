@@ -623,13 +623,13 @@ export function createMailCard() {
       autocapitalize: "none", placeholder: "example.com, another-domain.com",
       "aria-describedby": "mail-domain-help mail-domain-warning",
     }),
-    token: el("input", { class: "input", id: "mail-cf-token", type: "password", autocomplete: "off" }),
-    globalKey: el("input", { class: "input", id: "mail-cf-global-key", type: "password", autocomplete: "off" }),
+    token: el("input", { class: "input", id: "mail-cf-token", type: "password", autocomplete: "new-password" }),
+    globalKey: el("input", { class: "input", id: "mail-cf-global-key", type: "password", autocomplete: "new-password" }),
     cfEmail: el("input", { class: "input", id: "mail-cf-email", type: "email", autocomplete: "off",
                            placeholder: "you@example.com" }),
     account: el("input", { class: "input", id: "mail-cf-account", type: "text", autocomplete: "off" }),
     inboxUrl: el("input", { class: "input input--mono", id: "mail-inbox-url", type: "text" }),
-    inboxSecret: el("input", { class: "input", id: "mail-inbox-secret", type: "password", autocomplete: "off" }),
+    inboxSecret: el("input", { class: "input", id: "mail-inbox-secret", type: "password", autocomplete: "new-password" }),
   };
   const domainWarning = el("p", { class: "mail-domain-warning text-sm text-warn", id: "mail-domain-warning", role: "status" });
   const domainError = el("p", { class: "field__error", id: "mail-domain-error", role: "alert" });

@@ -6,7 +6,7 @@ import { api } from "../../core/api.js";
 import { card, button } from "../../core/ui.js";
 
 export function createReputationCard() {
-  const keyInput = el("input", { class: "input input--mono", type: "password", autocomplete: "off",
+  const keyInput = el("input", { class: "input input--mono", type: "password", autocomplete: "new-password",
     placeholder: "AbuseIPDB API key", style: { maxWidth: "340px" } });
   const keyState = el("span", { class: "faint text-xs" });
   const mode = el("select", { class: "select", style: { maxWidth: "220px" } }, [

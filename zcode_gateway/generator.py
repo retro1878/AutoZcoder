@@ -3242,6 +3242,11 @@ class GeneratorManager:
             self.mail_cfg["cf_email"] = email
             self.mail_cfg.pop("cf_api_token", None)
         if token:
+            # Browser autofill has put the dashboard admin key (32 hex) in this
+            # field; account and zone ids have the same shape.
+            if re.fullmatch(r"[0-9a-fA-F]{32}", token):
+                return ("that is not a Cloudflare API token: it looks like an ID or your "
+                        "dashboard key (check your browser did not autofill the field)")
             if not re.fullmatch(r"[A-Za-z0-9_\-]{20,128}", token):
                 return "that does not look like a Cloudflare API token"
             self.mail_cfg["cf_api_token"] = token

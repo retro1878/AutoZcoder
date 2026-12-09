@@ -62,3 +62,10 @@ def test_dismiss_endpoint_only_for_pending_emails(client):
     mgr.dismiss_claim.assert_called_once_with("a@x.sbs")
     assert c.post('/admin/claims/pending/dismiss', json={"email": "nope@x.sbs"}).status_code == 404
     assert c.post('/admin/claims/pending/dismiss', json={"email": "a@x.sbs"}, headers={'Authorization': 'Bearer wrong'}).status_code in (401, 403)
+
+
+def test_autofilled_dashboard_key_is_not_saved_as_cloudflare_token():
+    m = GeneratorManager.__new__(GeneratorManager)
+    m.mail_cfg = {"cf_api_token": "keep-me"}
+    assert "not a Cloudflare API token" in m._set_cf_credentials_locked(token="0123456789abcdef" * 2)
+    assert m.mail_cfg["cf_api_token"] == "keep-me"

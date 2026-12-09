@@ -7,7 +7,7 @@ import { card, table, badge, button } from "../../core/ui.js";
 import { num, relative } from "../../core/format.js";
 
 export function createSubsCard() {
-  const urlInput = el("input", { class: "input input--mono", type: "password", autocomplete: "off",
+  const urlInput = el("input", { class: "input input--mono", type: "password", autocomplete: "new-password",
     placeholder: "https://… subscription URL", style: { minWidth: "320px", flex: "1" } });
   const msg = el("span", { class: "text-sm" });
   const listBox = el("div");

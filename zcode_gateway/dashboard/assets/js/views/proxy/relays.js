@@ -180,7 +180,7 @@ export function createRelaysCard() {
 
   function askRedeployToken(relay, need, btn) {
     const cf = relay.type === "cloudflare";
-    const token = el("input", { class: "input", type: "password", autocomplete: "off", placeholder: "API token" });
+    const token = el("input", { class: "input", type: "password", autocomplete: "new-password", placeholder: "API token" });
     const account = el("input", { class: "input input--mono", type: "text",
       placeholder: relay.type === "deno" ? "Your Deno organization domain" : "Account ID" });
     const errorBox = el("p", { class: "field__error", hidden: true });
@@ -244,9 +244,9 @@ export function createRelaysCard() {
     const fields = {
       name: el("input", { class: "input", type: "text", placeholder: "My relay" }),
       url: el("input", { class: "input input--mono", type: "text", placeholder: "https://relay.example.workers.dev" }),
-      token: el("input", { class: "input", type: "password", autocomplete: "off", placeholder: "API token" }),
+      token: el("input", { class: "input", type: "password", autocomplete: "new-password", placeholder: "API token" }),
       account: el("input", { class: "input input--mono", type: "text", placeholder: "Account ID (optional)" }),
-      secret: el("input", { class: "input", type: "password", autocomplete: "off", placeholder: "Relay secret (optional)" }),
+      secret: el("input", { class: "input", type: "password", autocomplete: "new-password", placeholder: "Relay secret (optional)" }),
     };
     const logBox = el("pre", { class: "code", hidden: true });
     const errorBox = el("p", { class: "field__error", hidden: true });
