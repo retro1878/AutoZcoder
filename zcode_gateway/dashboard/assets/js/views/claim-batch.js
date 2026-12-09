@@ -69,6 +69,19 @@ export function createClaimBatch({ signal, compact = false } = {}) {
     } catch (e) { if (e.name !== "AbortError") toast(e.message, "err"); }
     finally { btn.disabled = false; }
   }
+  async function dismissOne(email) {
+    const ok = await confirmDialog({ title: "Remove " + email + " from the pending list?",
+      body: "It will not be claimed or shown here again. Nothing is deleted from disk: "
+        + "its saved row stays, and removing the line from claims_dismissed.txt brings it back.",
+      okLabel: "Remove", danger: true });
+    if (!ok) return;
+    try {
+      const r = await api.post("/admin/claims/pending/dismiss", { email }, { signal });
+      if (r?.error) throw new Error(r.error);
+      toast("Removed " + email, "ok", 2200);
+      await loadPending();
+    } catch (e) { if (e.name !== "AbortError") toast(e.message, "err"); }
+  }
   async function copyPassword(email) {
     try {
       const r = await api.post("/admin/claims/pending/password", { email }, { signal });
@@ -85,6 +98,7 @@ export function createClaimBatch({ signal, compact = false } = {}) {
         el("span", { class: "mono", text: a.email }),
         claimBtn,
         button({ label: "Copy password", icon: "copy", onClick: () => copyPassword(a.email) }),
+        button({ label: "Remove", onClick: () => dismissOne(a.email) }),
       ]);
     }) : [el("span", { class: "field__help", text: "No pending signups." })]);
   }

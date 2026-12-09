@@ -881,6 +881,16 @@ async def claims_pending_claim(request: Request, body: dict = Body(default={}),
     return await asyncio.to_thread(mgr.start_claim_start, info["email"], _claim_mode(body, "direct"))
 
 
+@router.post("/claims/pending/dismiss")
+async def claims_pending_dismiss(request: Request, body: dict = Body(default={}),
+                                 key: str = Depends(admin_key)) -> dict:
+    """Take one pending signup off the list. Nothing is deleted: its ledger row
+    stays on disk and only claims_dismissed.txt records the hiding."""
+    mgr, info = await _pending_claim(request, body)
+    await asyncio.to_thread(mgr.dismiss_claim, info["email"])
+    return {"dismissed": info["email"]}
+
+
 @router.post("/claims/pending/password")
 async def claims_pending_password(request: Request, body: dict = Body(default={}),
                                   key: str = Depends(admin_key)) -> JSONResponse:

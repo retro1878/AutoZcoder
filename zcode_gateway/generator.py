@@ -2771,8 +2771,34 @@ class GeneratorManager:
                     except (ValueError, IndexError, AttributeError):
                         continue
         dead = self._dead_mail_domains()
+        dismissed = self.dismissed_claims()
         return [info for email, info in accounts.items()
-                if email not in granted and email.rsplit("@", 1)[-1] not in dead]
+                if email not in granted and email not in dismissed
+                and email.rsplit("@", 1)[-1] not in dead]
+
+    @property
+    def _dismissed_claims_path(self) -> Path:
+        return self.data_dir / "claims_dismissed.txt"
+
+    def dismissed_claims(self) -> set[str]:
+        """Emails taken off the pending list by hand. Their ledger rows stay on
+        disk (the password is still recoverable); delete a line from
+        claims_dismissed.txt to bring one back."""
+        try:
+            lines = self._dismissed_claims_path.read_text(encoding="utf-8-sig").splitlines()
+        except (OSError, UnicodeError):
+            return set()
+        return {line.strip().lower() for line in lines if line.strip()}
+
+    def dismiss_claim(self, email: str) -> bool:
+        """Hide one pending account; False when it was already hidden."""
+        email = str(email or "").strip().lower()
+        if not email or email in self.dismissed_claims():
+            return False
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        with open(self._dismissed_claims_path, "a", encoding="utf-8") as f:
+            f.write(email + "\n")
+        return True
 
     def _dead_mail_domains(self) -> set[str]:
         """Domains no claim can succeed on: switched off by hand in
