@@ -1702,8 +1702,15 @@ class CaptchaSolver:
                         # took effect. Live result: released at error=+5.4px on
                         # every attempt despite 40 grid steps still available.
                         if si >= micro_n - 1 and abs(error) <= 20:
-                            steps_px.append(min(abs(error) + 2.0, 10.0))
-                            micro_n += 1
+                            # Add enough steps to actually cover the residual,
+                            # not just one: si advances 1 per iteration, so
+                            # micro_n += 1 only ever ties and the guard below
+                            # fires on the very next pass (live: released at
+                            # error=+4.9px with the extend apparently running).
+                            need = max(1, int(abs(error) / 2) + 1)
+                            for _ in range(need):
+                                steps_px.append(min(abs(error) + 2.0, 10.0))
+                            micro_n += need
                         if si >= micro_n:
                             break
 
