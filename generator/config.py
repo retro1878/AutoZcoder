@@ -84,6 +84,15 @@ CONFIG = {
     # GLM-5.3-Flash call measured 56.4s end-to-end on the VPS, so every attempt
     # died at the deadline and the run burned all 15 tries without solving one.
     'gateway_ai_timeout': int(os.environ.get('ZAI_GATEWAY_AI_TIMEOUT') or 90),
+    # Spread above which the AI answer is promoted to rank 1. Ranking matters
+    # more than it looks: a failed drag serves a NEW image and resets
+    # _rotate, so only rank 1 is ever dragged — a wrong rank 1 wastes the
+    # attempt outright. Live data 2026-12-09: gradient/laplacian lock onto the
+    # yellow grid lines (peaks at exactly 300/360/420 on a 600px image), so
+    # their agreement is a false consensus, and promoting the lone AI answer
+    # above every cluster lost ~20 attempts. The one solve of the session had
+    # no AI answer and let a 2-method cluster at the true hole lead.
+    'ai_first_spread': float(os.environ.get('ZAI_AI_FIRST_SPREAD') or 1000),
     'gateway_ca_file': os.environ.get('ZAI_GATEWAY_CA_FILE', ''),
     'enable_gateway_ai': True,
 }

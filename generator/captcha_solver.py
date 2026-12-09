@@ -1481,7 +1481,7 @@ class CaptchaSolver:
         ai_d = vote.methods.get('gateway_ai')
         if ai_d is not None:
             ai_d = round(float(ai_d), 1)
-            if vote.spread > self.config.get('ai_first_spread', 80.0):
+            if vote.spread > self.config.get('ai_first_spread', 1000.0):
                 cands = ([ai_d] + [c for c in cands if abs(c - ai_d) > tol]) \
                     or [ai_d]
             elif any(abs(c - ai_d) <= tol for c in cands[:1]):
