@@ -1701,7 +1701,7 @@ class CaptchaSolver:
                         # the loop broke on the next pass and the extend never
                         # took effect. Live result: released at error=+5.4px on
                         # every attempt despite 40 grid steps still available.
-                        if si >= micro_n - 1 and abs(error) <= 12:
+                        if si >= micro_n - 1 and abs(error) <= 20:
                             steps_px.append(min(abs(error) + 2.0, 10.0))
                             micro_n += 1
                         if si >= micro_n:
