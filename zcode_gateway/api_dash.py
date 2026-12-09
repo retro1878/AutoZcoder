@@ -63,6 +63,11 @@ _EDITABLE = {
     "models.force_default": bool,
     "models.auto_free_fallback.enabled": bool,
     "models.default_effort": str,
+    "models.glm54_reasoning.enabled": bool,
+    "models.glm54_reasoning.max_effort": str,
+    "models.glm54_reasoning.thinking_history": str,
+    "models.glm54_reasoning.discuss_before_diverging": bool,
+    "models.glm54_reasoning.execution_pacing": bool,
     "models.pacing.enabled": bool,
     "models.pacing.min_gap_ms": int,
     "models.pacing.max_gap_ms": int,
@@ -109,6 +114,16 @@ _CHOICES: dict[str, list[tuple[str, str, str]]] = {
         ("low", "Low", "Fastest answers, least reasoning"),
         ("high", "High", "Balanced (recommended)"),
         ("max", "Max", "Deepest reasoning, slowest"),
+    ],
+    "models.glm54_reasoning.max_effort": [
+        ("low", "Low", "Cap GLM-5.4 at low effort; thinking remains enabled"),
+        ("high", "High", "Cap maximum effort at high; keep lower requests unchanged"),
+        ("max", "Max", "Allow all three effort levels"),
+    ],
+    "models.glm54_reasoning.thinking_history": [
+        ("follow_client", "Follow client/provider", "Keep the client's value or the provider default"),
+        ("clear", "Clear previous thinking", "Set clear_thinking=true; may reduce reasoning continuity and cache reuse"),
+        ("preserve", "Preserve previous thinking", "Set clear_thinking=false for reasoning continuity"),
     ],
     "logging.level": [
         ("DEBUG", "Debug", "Everything, very noisy"),
@@ -302,6 +317,8 @@ async def dash_capabilities(request: Request, key: str = Depends(admin_key)) -> 
 @router.get("/admin/dash/settings")
 async def dash_settings(request: Request, key: str = Depends(admin_key)) -> dict:
     """Current settings + the raw editable values, plus server-side keys."""
+    from .zcode_bootstrap import DISCUSS_BEFORE_DIVERGING, EXECUTION_PACING
+
     state = get_state(request)
     cfg = state.cfg
     cfg_path = _config_path(state)
@@ -334,6 +351,8 @@ async def dash_settings(request: Request, key: str = Depends(admin_key)) -> dict
         "choices": {path: [{"value": v, "label": lab, "desc": desc} for v, lab, desc in opts]
                     for path, opts in _CHOICES.items()},
         "models": _model_ids(state),
+        "reasoning_guidance": DISCUSS_BEFORE_DIVERGING,
+        "execution_pacing_guidance": EXECUTION_PACING,
     }
 
 
@@ -462,6 +481,8 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
         # Read per request from the registry, so no restart.
         state.cfg.models.force_default = validated.models.force_default
         state.registry.force_default = validated.models.force_default
+    if any(k.startswith("models.glm54_reasoning.") for k in values):
+        state.cfg.models.glm54_reasoning = validated.models.glm54_reasoning
     if "pool.allow_token_refresh" in values:
         state.cfg.pool.allow_token_refresh = validated.pool.allow_token_refresh
     if "accounts.purge_suspended" in values:
@@ -474,7 +495,7 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
     return {"changed": changed, "restart_required": any(
         k not in ("pool.strategy", "models.default_effort", "models.force_default",
                   "pool.allow_token_refresh", "accounts.purge_suspended")
-        and not k.startswith("desktop.") for k in changed)}
+        and not k.startswith(("desktop.", "models.glm54_reasoning.")) for k in changed)}
 
 
 @router.post("/admin/dash/import")
@@ -631,6 +652,53 @@ def _update_phase(state, status):
     return phase
 
 
+def _activity_finished(request: Request, kind: str, ok: bool) -> None:
+    # Activity tracking is advisory: a missing app state must never turn a
+    # finished download or deploy into a 500.
+    shell = getattr(getattr(request, "app", None), "state", None)
+    if shell is None:
+        return
+    outcomes = getattr(shell, "activity_outcomes", None)
+    if outcomes is None:
+        outcomes = shell.activity_outcomes = {}
+    outcomes[kind] = (time.monotonic(), ok)
+
+
+@router.get("/admin/dash/activity")
+async def dashboard_activity(request: Request, key: str = Depends(admin_key)) -> dict:
+    state = get_state(request)
+    shell = request.app.state
+    manager = getattr(state, "generator", None)
+    setup = getattr(manager, "env_setup", None) or getattr(state, "_env_setup", None)
+    setup_state = setup.state if setup else "idle"
+    updater = getattr(state, "updater", None)
+    phase = _update_phase(state, updater.status if updater else {})
+    running = {"setup": setup_state == "installing", "inbox": bool(getattr(shell, "inbox_checks", 0)),
+               "mail": bool(getattr(shell, "mail_deploys", 0)), "update": phase in ("downloading", "applying")}
+    outcomes = getattr(shell, "activity_outcomes", {})
+    activity = {kind: "running" for kind, active in running.items() if active}
+    for kind, (when, ok) in outcomes.items():
+        if kind not in activity and time.monotonic() - when < 120:
+            activity[kind] = "done" if ok else "failed"
+    if setup_state in ("done", "failed") and setup.finished_at and time.time() - setup.finished_at < 120:
+        activity["setup"] = setup_state
+    attention = []
+    webview = getattr(shell, "desktop_webview", {})
+    if webview.get("status") in ("missing", "error"):
+        attention.append("webview")
+    if setup_state == "failed":
+        attention.append("setup")
+    if manager is not None:
+        mail = manager.mail_config()
+        if mail.get("routing_pending") and not mail.get("routing_in_use_done"):
+            attention.append("routing")
+        if mail.get("inbox_url") and mail.get("inbox_secret_set") and not mail.get("inbox_ok"):
+            attention.append("inbox")
+    if phase == "ready":
+        attention.append("update")
+    return {"activity": activity, "attention": attention}
+
+
 @router.get("/admin/dash/update/status")
 async def update_status(request: Request, key: str = Depends(admin_key)) -> dict:
     """Cached update check result (never hits GitHub from this route)."""
@@ -685,9 +753,11 @@ async def update_download(request: Request, key: str = Depends(admin_key)) -> di
         raise
     except RuntimeError as exc:
         state.update_phase = "idle"
+        _activity_finished(request, "update", False)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         state.update_phase = "idle"
+        _activity_finished(request, "update", False)
         raise HTTPException(status_code=502,
                             detail=f"download failed ({exc.__class__.__name__})") \
             from exc
@@ -696,6 +766,7 @@ async def update_download(request: Request, key: str = Depends(admin_key)) -> di
         raise HTTPException(409, "A different release is available; download it before applying")
     state.staged_update = identity
     state.update_phase = "ready"
+    _activity_finished(request, "update", True)
     return {"downloaded": str(path), "size": path.stat().st_size}
 
 
@@ -1288,7 +1359,8 @@ def _generator_for_state(state):
                     if auto and cancelled():
                         return cancelled_result()
                     try:
-                        zjwt = get_zcode_jwt(chat_token, log=lambda *a: None)
+                        zjwt = get_zcode_jwt(chat_token, log=lambda *a: None,
+                                             refresh_cookie=info.get("refresh_cookie") or "")
                     except Exception as exc:
                         # transient network failure: cost ONE attempt, not all
                         # three (an escaping exception used to jump straight
@@ -1364,7 +1436,8 @@ def _generator_for_state(state):
                 account = mint_and_register(
                     state.cfg.accounts.dir, email, zjwt,
                     token_device_mid(zjwt),
-                    plan=chosen_plan)
+                    plan=chosen_plan, password=info.get("password"),
+                    refresh_cookie=info.get("refresh_cookie") or "")
                 if account:
                     log.info("generator: %s joined the pool (plan=%s)", email, chosen_plan)
                     fut = asyncio.run_coroutine_threadsafe(
@@ -1695,6 +1768,46 @@ async def generator_mail_deploy_status(request: Request, key: str = Depends(admi
         return {"exported": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+@router.get("/admin/dash/generator/mail/preflight")
+async def generator_mail_preflight(request: Request, key: str = Depends(admin_key)) -> dict:
+    """Fast read-only verdict on whether setup can succeed, so a missing domain
+    or an expired token is caught in seconds instead of two minutes into a run."""
+    mgr = _generator(request)
+    try:
+        return await asyncio.to_thread(mgr.preflight)
+    except Exception as exc:
+        return {"ok": False, "checks": [],
+                "error": f"Could not check the setup ({type(exc).__name__})."}
+
+
+@router.get("/admin/dash/generator/mail/deploy-progress")
+async def generator_mail_deploy_progress(request: Request, after: int = 0,
+                                         key: str = Depends(admin_key)) -> dict:
+    """Lines and per-stage status for a running setup. Polled by the wizard, so
+    it stays cheap: in-memory only, no subprocess and no Cloudflare call."""
+    return _generator(request).deploy_progress(after)
+
+
+@router.post("/admin/dash/generator/mail/deploy-cancel")
+async def generator_mail_deploy_cancel(request: Request, key: str = Depends(admin_key)) -> dict:
+    """Stop a running setup instead of waiting out a ten-minute login timeout."""
+    return _generator(request).cancel_deploy()
+
+
+@router.get("/admin/dash/generator/mail/delivery")
+async def generator_mail_delivery(request: Request, domain: str = "",
+                                  key: str = Depends(admin_key)) -> dict:
+    """Prove mail can actually arrive for one domain: zone active, catch-all on
+    the worker, and the Cloudflare MX records really in DNS. A correct catch-all
+    with foreign MX records looks fine but silently drops every signup email."""
+    mgr = _generator(request)
+    try:
+        return await asyncio.to_thread(mgr.domain_delivery_status, domain)
+    except Exception as exc:
+        return {"domain": domain, "ok": False,
+                "error": f"Could not check mail delivery ({type(exc).__name__})."}
+
+
 @router.post("/admin/dash/generator/mail/deploy")
 async def generator_mail_deploy(request: Request, body: dict = Body(default={}),
                                 key: str = Depends(admin_key)) -> dict:
@@ -1707,6 +1820,8 @@ async def generator_mail_deploy(request: Request, body: dict = Body(default={}),
     def progress(msg: str) -> None:
         log_lines.append(msg)
 
+    shell = request.app.state
+    shell.mail_deploys = getattr(shell, "mail_deploys", 0) + 1
     try:
         body = body if isinstance(body, dict) else {}
         result = await asyncio.to_thread(
@@ -1714,7 +1829,13 @@ async def generator_mail_deploy(request: Request, body: dict = Body(default={}),
             str(body.get("cf_token") or ""), str(body.get("cf_account_id") or ""),
             str(body.get("cf_global_key") or ""), str(body.get("cf_email") or ""))
     except Exception as exc:
-        result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        result = {"ok": False, "error": f"Email setup failed ({type(exc).__name__}). Retry it."}
+    finally:
+        shell.mail_deploys -= 1
+    # A refused start (another run already going) is not an attempt: recording
+    # it would clear the activity flag the running setup still owns.
+    if not result.get("busy"):
+        _activity_finished(request, "mail", bool(result.get("ok")))
     result["steps"] = log_lines
     return result
 
@@ -1723,10 +1844,16 @@ async def generator_mail_deploy(request: Request, body: dict = Body(default={}),
 async def generator_mail_test(request: Request, key: str = Depends(admin_key)) -> dict:
     """Round-trip check: is the worker inbox reachable with the stored secret?"""
     mgr = _generator(request)
+    shell = request.app.state
+    shell.inbox_checks = getattr(shell, "inbox_checks", 0) + 1
     try:
-        return await asyncio.to_thread(mgr.test_inbox)
+        result = await asyncio.to_thread(mgr.test_inbox)
     except Exception as exc:
-        return {"ok": False, "error": f"inbox verification failed ({type(exc).__name__}); retry after deployment"}
+        result = {"ok": False, "error": f"inbox verification failed ({type(exc).__name__}); retry after deployment"}
+    finally:
+        shell.inbox_checks -= 1
+    _activity_finished(request, "inbox", bool(result.get("ok")))
+    return result
 
 
 @router.post("/admin/dash/generator/blocked-domains/clear")
@@ -1940,6 +2067,96 @@ def _env_setup_shared(request: Request):
 async def setup_check(request: Request, key: str = Depends(admin_key)) -> dict:
     """Full environment check for the setup modal (python/deps/chromium)."""
     return await asyncio.to_thread(_env_setup_shared(request).check)
+
+
+@router.get("/admin/dash/doctor")
+async def doctor_check(request: Request, key: str = Depends(admin_key)) -> dict:
+    """Readiness by feature. Never installs tools or contacts third parties."""
+    import shutil
+    from . import __version__
+    from .generator import _private_node_bin
+
+    def report():
+        def item(label, status, detail, action=None):
+            return dict(label=label, status=status, detail=detail, action=action)
+
+        def found(label, ok, present, absent, action=None):
+            return item(label, "ready" if ok else "missing", present if ok else absent,
+                        None if ok else action)
+
+        env = _env_setup_shared(request)
+        installing = env.status()["state"] == "installing"
+        check = None if installing else env.check(doctor=True)
+        webview = getattr(request.app.state, "desktop_webview", {}) or {}
+        native = webview.get("status", "not_applicable")
+        desktop = item("Microsoft Edge WebView2 Runtime", native,
+                       webview.get("message", "Not needed when using a browser or running as a server."),
+                       "webview" if native in ("missing", "error") else None)
+        steps = {step["id"]: step for step in check["steps"]} if check else {}
+        python = steps.get("python", {})
+        chromium = steps.get("chromium", {})
+        generator = [
+            item(python.get("label", "Python"), "checking" if installing else "ready" if python.get("ok") else "missing",
+                 "Compatible interpreter detected." if python.get("ok") else
+                 "The installer is checking Python." if installing else "No compatible interpreter could be run."),
+            item("Playwright Chromium", chromium.get("status", "checking"),
+                 chromium.get("detail", "Waiting for the installer to finish.")),
+        ]
+        manager = getattr(get_state(request), "generator", None)
+        node_path = os.pathsep.join((str(_private_node_bin()), os.environ.get("PATH", "")))
+        node = all(shutil.which(tool, path=node_path) for tool in ("node", "npm", "npx"))
+        if node:
+            import subprocess
+            from .generator import external_process_env, _child_kwargs
+            try:
+                result = subprocess.run([shutil.which("node", path=node_path), "--version"],
+                                        capture_output=True, text=True, timeout=5,
+                                        env=external_process_env(), **_child_kwargs())
+                import re
+                match = re.fullmatch(r"v(\d+)\.\d+\.\d+", result.stdout.strip())
+                node = result.returncode == 0 and bool(match and int(match[1]) >= 22)
+            except (OSError, subprocess.SubprocessError):
+                node = False
+        optional = [
+            found("Node.js 22+, npm and npx", node, "Available for email deployment.",
+                  "Email setup can install these when deploying the Cloudflare Worker.", "mail"),
+        ]
+        optional.append(found("Native captcha helper", bool(manager and manager._mint_available()),
+                              "Helper executable found.",
+                              "Only needed for the native solver. Use an official packaged build or choose another solver.",
+                              "generator"))
+        if manager is not None:
+            optional.extend(found(label, bool(pool.find_client()), "Client binary found.",
+                                  "Not required for direct or proxy connections.", action)
+                            for label, pool, action in (("Psiphon", manager.psiphon, "psiphon"),
+                                                        ("Surfshark wireproxy", manager.surfshark, "surfshark")))
+        if sys.platform.startswith("linux"):
+            optional.append(found("Xvfb and xauth", bool(shutil.which("Xvfb") and shutil.which("xauth")),
+                                  "Available for virtual display mode.",
+                                  "Only needed for virtual display mode. Use the Linux server installer or your OS package manager."))
+        recent = [kind for kind, (when, ok) in dict(getattr(request.app.state, "activity_outcomes", {})).items()
+                  if not ok and time.monotonic() - when <= 3600]
+        if env.state == "failed":
+            recent.append("setup")
+        if native in ("missing", "error"):
+            recent.append("webview")
+        return {"version": __version__, "startup": native, "recent_errors": recent,
+                "repairable": check is not None and not check["all_ok"],
+                "sections": [
+                    {"title": "App runtime", "description": "The gateway and the Windows desktop window.",
+                     "items": [item("Gateway", "ready", "The local gateway responded to this check."), desktop]},
+                    {"title": "Generator runtime", "description": "Required for browser-based generator features.",
+                     "items": generator},
+                    {"title": "Python packages", "description": "Each package is checked in the generator's own Python environment.",
+                     "items": [item(package["label"], package["status"],
+                                    {"ready": "Import succeeded.", "missing": "Missing or could not be imported.",
+                                     "unchecked": "Install a compatible Python first."}[package["status"]])
+                               for package in check["packages"]] if check else []},
+                    {"title": "Feature-specific tools", "description": "Only needed if you use the matching feature.",
+                     "items": optional},
+                ]}
+
+    return await asyncio.to_thread(report)
 
 
 @router.post("/admin/dash/setup/install")

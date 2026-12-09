@@ -20,8 +20,11 @@ from fastapi.responses import JSONResponse
 
 from .zcode_device import account_device_mid
 from .deps import admin_key, get_state
+from .accounts_dir import resolve_account_passwords
+from .peer import peer_is_local
 from .pool import Account, load_accounts
 from .tokens import _parse_expiry, persist_pool_snapshot
+from .upstream import suspended_account
 
 log = logging.getLogger("zcode_gateway.admin")
 
@@ -53,7 +56,8 @@ async def pool_state(request: Request, key: str = Depends(admin_key)) -> dict:
 async def list_accounts(request: Request, key: str = Depends(admin_key)) -> dict:
     state = get_state(request)
     accounts = await state.pool.all()
-    result = {"accounts": [a.to_public() for a in accounts]}
+    passwords = await asyncio.to_thread(resolve_account_passwords, state.cfg.accounts.dir, accounts)
+    result = {"accounts": [{**a.to_public(), "has_password": a.id in passwords} for a in accounts]}
     registry = getattr(state, "registry", None)
     if registry is not None:
         result["models"] = [entry["id"] for entry in registry.catalogue() if "alias_of" not in entry]
@@ -365,6 +369,22 @@ async def current_account_token(request: Request, account_id: str,
 _EXPORT_HEADERS = {"Cache-Control": "no-store, private", "Pragma": "no-cache"}
 
 
+@router.get("/accounts/{account_id}/password")
+async def current_account_password(request: Request, account_id: str,
+                                   key: str = Depends(admin_key)) -> JSONResponse:
+    """Re-read a saved password only for an authenticated same-machine click."""
+    if not peer_is_local(request):
+        raise HTTPException(403, "account passwords are local-only", headers=_EXPORT_HEADERS)
+    state = get_state(request)
+    account = await state.pool.find(account_id)
+    passwords = (await asyncio.to_thread(resolve_account_passwords, state.cfg.accounts.dir, [account])
+                 if account is not None else {})
+    password = passwords.get(account_id)
+    if password is None:
+        raise HTTPException(404, "account password unavailable", headers=_EXPORT_HEADERS)
+    return JSONResponse({"password": password}, headers=_EXPORT_HEADERS)
+
+
 def _account_export(account: Account) -> dict:
     exported = {"format": "autozcoder-account", "version": 1,
                 "account_id": account.id, "email": account.email,
@@ -410,15 +430,12 @@ async def export_account(request: Request, account_id: str,
 @router.post("/accounts/purge_drained")
 async def purge_drained_accounts(request: Request,
                                  key: str = Depends(admin_key)) -> dict:
-    """Remove drained AND dead accounts.
+    """Remove drained, dead, and confirmed suspended accounts.
 
     Drained: quota data exists AND every bucket is empty with no pending
-    reset. Dead: state is DEAD (plan lost / credential invalid / auth
-    strikes) — the user clicking purge after seeing red accounts expects
-    them GONE, files included; keeping them as "unknown" (empty quotas)
-    left plan-lost zombies un-purgeable.
-    Takes them out of rotation, deletes their snapshot file from the
-    accounts/ folder."""
+    reset. Dead accounts and accounts with a confirmed Start Plan suspension
+    qualify even if quota data shows a reset. Removes matching snapshots from
+    the accounts folder."""
     return await _purge_drained(get_state(request))
 
 
@@ -446,12 +463,27 @@ def _purge_locked(state, review):
     now = time.time()
     purge_suspended = getattr(state.cfg.accounts, "purge_suspended", False)
     for account in state.pool._accounts.values():
+        # Confirmed suspensions (a model cap whose message IS a suspension)
+        # always qualify, matching upstream's unconditional contract. The
+        # older `last_error` / error_history markers only qualify when
+        # accounts.purge_suspended is on, which keeps that dashboard setting
+        # meaningful instead of inert.
+        suspended = bool(getattr(state.cfg.accounts, "purge_suspended", False))
+        confirmed_suspension = any(
+            account.model_caps.get(model, 0) > now
+            and suspended_account(info.get("message"))
+            for model, info in account.model_cap_info.items()
+        )
+        legacy_suspension = account.last_error == "ACCOUNT_SUSPENDED" or any(
+            e.get("code") == "ACCOUNT_SUSPENDED"
+            for e in (account.error_history or [])
+        )
+        if (account.state is AccountState.DEAD or confirmed_suspension
+                or account.last_error == "ACCOUNT_SUSPENDED"
+                or (suspended and legacy_suspension)):
+            candidates.append(account)
+            continue
         quotas = (account.notes or {}).get("quotas") or {}
-        # A suspended account answers every model with 3012; it is as gone as
-        # a dead one, so purge it whatever its quota says.
-        is_dead = account.state is AccountState.DEAD or (purge_suspended and (
-            account.last_error == "ACCOUNT_SUSPENDED"
-            or any(e.get("code") == "ACCOUNT_SUSPENDED" for e in account.error_history)))
         # proven-drained: quota data exists AND every bucket is empty
         drained = bool(quotas) and all(
             type(q.get("remaining")) is int and q["remaining"] == 0 for q in quotas.values())
@@ -465,11 +497,11 @@ def _purge_locked(state, review):
             (q.get("pending_remaining") or 0) > 0 or (q.get("resets_at") or 0) > 0
             for q in quotas.values()
         )
-        if not is_dead and not drained:
+        if not drained:
             if not quotas:
                 kept_unknown += 1
             continue
-        if not is_dead and recovers:
+        if recovers:
             continue          # daily quota: it will refill — keep the account
         candidates.append(account)
     if review is not None:
