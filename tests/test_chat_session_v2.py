@@ -175,3 +175,19 @@ def test_refresh_grant_stays_out_of_public_account_data(tmp_path):
     loaded, = load_from_accounts_dir(tmp_path)
     for item in (account, loaded):
         assert "refresh_cookie" not in item.to_public()["notes"]
+
+
+def test_dropped_request_is_retried_but_a_real_answer_is_not():
+    main = _import("main")
+    answers = [{"status": -1, "body": "Failed to fetch"}, {"status": 200, "body": "ok"}]
+    assert main.retry_dropped(lambda: answers.pop(0), pause=0)["status"] == 200
+    calls = []
+    def dead():
+        calls.append(1)
+        return {"status": -1, "body": "x"}
+    assert main.retry_dropped(dead, pause=0)["status"] == -1 and len(calls) == 3
+    calls.clear()
+    def refused():
+        calls.append(1)
+        return {"status": 429, "body": ""}
+    assert main.retry_dropped(refused, pause=0)["status"] == 429 and len(calls) == 1

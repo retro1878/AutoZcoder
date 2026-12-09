@@ -305,6 +305,19 @@ def token_shape(token: str):
 LAST_REFRESH_COOKIE = ''
 
 
+def retry_dropped(send, tries=3, pause=3.0):
+    """Call send() again while the request never got an answer (status -1:
+    "Failed to fetch"). Any real HTTP status is returned at once."""
+    r = send()
+    for _ in range(tries - 1):
+        if r['status'] != -1:
+            break
+        logger.info("request dropped (%s) — retrying", str(r['body'])[:120])
+        time.sleep(pause)
+        r = send()
+    return r
+
+
 def finish_signup_token(body) -> str:
     """Session token from either protocol shape.
 
@@ -1552,9 +1565,10 @@ def signup(email, password, mail=None):
                 if verify_token:
                     # verify_email deliberately omits x-device-id, matching the
                     # app: the token, not the device, authorizes this step.
-                    r = _page_post('/api/v1/auths/verify_email',
-                                   {'username': username, 'email': email, 'token': verify_token},
-                                   {'x-region': os.environ.get('ZAI_X_REGION', 'overseas')})
+                    r = retry_dropped(lambda: _page_post(
+                        '/api/v1/auths/verify_email',
+                        {'username': username, 'email': email, 'token': verify_token},
+                        {'x-region': os.environ.get('ZAI_X_REGION', 'overseas')}))
                     verify_status = r['status']
                     logger.info(f"verify_email: status={r['status']} body={str(r['body'])[:200]}")
                     # finish_signup returns the session token in its body:

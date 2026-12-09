@@ -297,7 +297,7 @@ def test_finish_failure_never_enters_success_or_signup_retry(worker, monkeypatch
 def signup_flow(worker, monkeypatch):
     names = {'signup', '_save_recovery_account', 'jwt_payload', 'token_email', 'is_guest_token',
              '_captcha_verify_hook', '_captcha_options_hook', '_signup_payload',
-             'finish_signup_token', '_read_refresh_cookie',
+             'finish_signup_token', 'retry_dropped', '_read_refresh_cookie',
              'credential_line'}
     tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
     module = ast.Module(body=[node for node in tree.body
