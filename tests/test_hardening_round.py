@@ -222,7 +222,7 @@ async def test_pacing_gate_enforces_gap():
 @pytest.mark.asyncio
 async def test_concurrent_pacing_reserves_distinct_slots_and_waits_outside_lock(monkeypatch):
     monkeypatch.setattr(UpstreamClient, '_pace_lock', asyncio.Lock())
-    monkeypatch.setattr(UpstreamClient, '_last_send_slot', float('-inf'))
+    monkeypatch.setattr(UpstreamClient, '_last_send_slot', {})
     monkeypatch.setattr(upstream, 'time', SimpleNamespace(monotonic=lambda: 10.0))
     waits = []
 
@@ -236,6 +236,29 @@ async def test_concurrent_pacing_reserves_distinct_slots_and_waits_outside_lock(
     try:
         await asyncio.gather(*(client._pace() for _ in range(4)))
         assert waits == [0.25, 0.5, 0.75]
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pacing_is_per_egress_so_relays_do_not_queue_behind_each_other(monkeypatch):
+    monkeypatch.setattr(UpstreamClient, '_pace_lock', asyncio.Lock())
+    monkeypatch.setattr(UpstreamClient, '_last_send_slot', {})
+    monkeypatch.setattr(upstream, 'time', SimpleNamespace(monotonic=lambda: 10.0))
+    waits = []
+
+    async def wait(delay):
+        waits.append(delay)
+
+    monkeypatch.setattr(upstream, 'asyncio', SimpleNamespace(sleep=wait))
+    pacing = PacingConfig(enabled=True, min_gap_ms=250, max_gap_ms=250)
+    client = UpstreamClient(UpstreamConfig(), pacing=pacing)
+    try:
+        for egress in ("https://a.workers.dev", "https://b.workers.dev", "direct"):
+            await client._pace(egress)
+        assert waits == []            # three different IPs: none waits
+        await client._pace("direct")
+        assert waits == [0.25]        # the same IP again does
     finally:
         await client.aclose()
 
