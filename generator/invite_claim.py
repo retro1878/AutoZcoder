@@ -26,7 +26,7 @@ sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
 from utils import BROWSER_ARGS
 from plan_check import (APP_VERSION, _request, client_timezone, direct_requests,
-                        refresh_chat_session)
+                        is_legacy_chat_token, refresh_chat_session)
 
 # NOTE: playwright is imported lazily inside claim_invite(). The referral
 # helpers below (referral_summary / send_one_message) are imported by the
@@ -764,7 +764,9 @@ def device_login(chat_token, log=print, force_direct: bool = False,
     except Exception:
         rj = {}
     m = _re.search(r'code=(code-[0-9a-fA-F]+)', str(rj.get('redirect_url', '')))
-    if not m and refresh_cookie:
+    # A legacy signup token is refused whatever the cookie situation, so ask for
+    # the upgrade on the token's own evidence too, not only when a cookie exists.
+    if not m and (refresh_cookie or is_legacy_chat_token(chat_token)):
         # chat.z.ai rejects the legacy signup token after its 2026-12-07
         # session change; the stored refresh cookie upgrades it in place.
         fresh, _rotated = refresh_chat_session(chat_token, refresh_cookie, log=log)

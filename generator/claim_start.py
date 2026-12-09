@@ -286,8 +286,28 @@ def _captcha_token(log, force_direct=False, scene=None, region=None, prefix=None
     return "", ""
 
 
-def _find_token(email: str) -> str:
-    tok = ''
+def _parse_credential_line(line: str, email: str):
+    """Split one ledger row into (token, refresh_cookie).
+
+    Rows are `email:password[:refresh_cookie]:token` (see
+    main.credential_line), which says readers key on `parts[-1]` for the token
+    so a colon inside an imported password cannot shift the token. Indexing
+    `parts[2]` unconditionally handed back the 43-char refresh cookie as if it
+    were the bearer token, so authorize answered 200 "User not logged in" for
+    every freshly created account."""
+    parts = line.split(':')
+    if len(parts) < 3:
+        return '', ''
+    token = parts[-1]
+    cookie = parts[2] if len(parts) >= 4 else ''
+    return (token, cookie) if token else ('', '')
+
+
+def _ledger_rows(email: str):
+    """Every ledger file holding `email`, newest file first.
+
+    Yields (path, [row, ...]) with rows in file order, so a caller can take the
+    LAST row to mean the newest one."""
     here = os.path.dirname(os.path.abspath(__file__))
     out_dir = os.environ.get('ZAI_OUTPUT_DIR') or os.path.join(here, 'output')
     roots = [out_dir, here]
@@ -297,39 +317,60 @@ def _find_token(email: str) -> str:
                       os.path.join(parent, 'accounts'),
                       os.path.join(parent, 'generator-data'),
                       os.path.join(parent, 'generator-data', 'results')])
-    seen = set()
+    seen_roots, seen_files, found = set(), set(), []
     for root in roots:
-        if not os.path.isdir(root) or root in seen:
+        if not os.path.isdir(root) or root in seen_roots:
             continue
-        seen.add(root)
-        direct_file = os.path.join(root, f"{email}.txt")
-        if os.path.isfile(direct_file):
-            try:
-                for line in open(direct_file, 'r', encoding='utf-8', errors='ignore'):
-                    line = line.strip()
-                    if line.startswith(email + ':'):
-                        parts = line.split(':')
-                        if len(parts) >= 3 and parts[2]:
-                            return parts[2]
-            except OSError:
-                pass
-        for name in os.listdir(root):
-            if not ((name.startswith('accountsg') or name.startswith('accounts')
-                     or name.startswith('starter') or name.startswith('startplan'))
+        seen_roots.add(root)
+        paths = [os.path.join(root, f"{email}.txt")]
+        try:
+            names = os.listdir(root)
+        except OSError:
+            names = []
+        for name in names:
+            if ((name.startswith('accountsg') or name.startswith('accounts')
+                 or name.startswith('starter') or name.startswith('startplan'))
                     and name.endswith('.txt')):
+                paths.append(os.path.join(root, name))
+        for path in paths:
+            if path in seen_files or not os.path.isfile(path):
                 continue
-            path = os.path.join(root, name)
+            seen_files.add(path)
+            rows = []
             try:
                 with open(path, 'r', encoding='utf-8', errors='ignore') as f:
                     for line in f:
                         line = line.strip()
                         if line.startswith(email + ':'):
-                            parts = line.split(':')
-                            if len(parts) >= 3 and parts[2]:
-                                return parts[2]
+                            rows.append(line)
             except OSError:
                 continue
-    return tok
+            if rows:
+                try:
+                    mtime = os.path.getmtime(path)
+                except OSError:
+                    mtime = 0.0
+                found.append((mtime, path, rows))
+    found.sort(key=lambda item: item[0], reverse=True)
+    for mtime, path, rows in found:
+        yield path, rows
+
+
+def _find_credentials(email: str):
+    """(token, refresh_cookie) from the newest ledger row for `email`.
+
+    Newest wins: the most recently modified ledger that holds the email, and
+    the last matching row inside it."""
+    for _path, rows in _ledger_rows(email):
+        for line in reversed(rows):
+            token, cookie = _parse_credential_line(line, email)
+            if token:
+                return token, cookie
+    return '', ''
+
+
+def _find_token(email: str) -> str:
+    return _find_credentials(email)[0]
 
 
 def _is_route_problem(code, msg) -> bool:
@@ -620,7 +661,7 @@ def main():
         print("usage: claim_start.py <email> [--direct | --proxy URL] [--plan PLAN_ID]")
         return 2
 
-    token = _find_token(email)
+    token, refresh_cookie = _find_credentials(email)
     if not token:
         print(f"no chat token found for {email} in the account ledgers")
         return 1
@@ -636,7 +677,8 @@ def main():
         + (f" proxy={proxy[:40]}…" if proxy and mode == 'proxy' else ""))
     try:
         res = claim_start(token, log=log, force_direct=(mode == 'direct'),
-                          plan_id=plan_id, dry_run=('--dry-run' in args))
+                          plan_id=plan_id, dry_run=('--dry-run' in args),
+                          refresh_cookie=refresh_cookie)
     except Exception as e:
         log(f"claim_start: crashed: {type(e).__name__}: {e}")
         res = {'zjwt': False, 'claimed': False, 'error': f'{type(e).__name__}: {e}'}

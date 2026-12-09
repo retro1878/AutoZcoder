@@ -49,8 +49,10 @@ def _find_token(email: str) -> str:
                     line = line.strip()
                     if line.startswith(email + ':'):
                         parts = line.split(':')
-                        if len(parts) >= 3 and parts[2]:
-                            return parts[2]
+                        # parts[-1] is the token: rows can carry a refresh
+                        # cookie before it (email:password[:cookie]:token)
+                        if len(parts) >= 3 and parts[-1]:
+                            return parts[-1]
             except OSError:
                 pass
         for name in os.listdir(root):
@@ -64,8 +66,8 @@ def _find_token(email: str) -> str:
                         line = line.strip()
                         if line.startswith(email + ':'):
                             parts = line.split(':')
-                            if len(parts) >= 3 and parts[2]:
-                                return parts[2]
+                            if len(parts) >= 3 and parts[-1]:
+                                return parts[-1]
             except OSError:
                 continue
     return tok
