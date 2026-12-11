@@ -58,9 +58,10 @@ CHAT_REFRESH = "https://chat.z.ai/api/v1/auths/refresh"
 # name the plan, marketing offers need 3.17.1+, and 4.x requires the 4.0.0
 # client (3.18.2 silently empties the preview as of 2026-11). Track the
 # current desktop build; a stale pin reads as "no claimable plan".
-# Do NOT bump this with the gateway fingerprint: signup/claim with 4.2.0 got an
-# empty plan preview (0 of 11 Start Plans, 2026-12-09/10); 4.0.0 grants again.
-APP_VERSION = (os.environ.get("ZAI_APP_VERSION") or "4.0.0").strip() or "4.0.0"
+# 2026-12-09/10: 4.2.0 got no Start Plan, 4.0.0 granted. 2026-12-11: flipped -
+# 4.0.0 got none, 4.2.0 granted (same account, seconds apart). Z.ai moves this
+# gate; when signups stop yielding plans, probe the version first.
+APP_VERSION = (os.environ.get("ZAI_APP_VERSION") or "4.2.0").strip() or "4.2.0"
 BRIDGE_REDIRECT = (
     "https://zcode.z.ai/app/oauth/login?redirect=zcode%3A%2F%2Foauth%2Fcallback"
     f"&app_version={APP_VERSION}"

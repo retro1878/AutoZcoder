@@ -94,7 +94,7 @@ def _balance(ids):
 
 def test_app_version_pins_the_preview_gate():
     # < 3.16.1 answers an empty list upstream, so the pin is load-bearing
-    assert plan_check.APP_VERSION == "4.0.0"  # 4.2.0 gets no Start Plan
+    assert plan_check.APP_VERSION == "4.2.0"  # the version Z.ai currently grants the Start Plan at
     assert f"app_version={plan_check.APP_VERSION}" in plan_check.PREVIEW
     assert f"app_version={plan_check.APP_VERSION}" in plan_check.BALANCE
 
