@@ -1,5 +1,6 @@
 import time
 import os
+import re
 import random
 import math
 import logging
@@ -18,10 +19,15 @@ except ImportError:
 
 try:
     import cv2
-    import numpy as np
     _HAS_CV2 = True
 except ImportError:
     _HAS_CV2 = False
+
+# numpy is imported on its own: the masked matcher and the seed refine need only
+# numpy + PIL, so losing OpenCV must not take them down with it.
+try:
+    import numpy as np
+except ImportError:
     np = None
 
 try:
@@ -194,15 +200,85 @@ class HumanBehaviorSimulator:
         return click_x, click_y
 
 
+def _img_to_data_uri(img) -> str:
+    """PNG data URI for a vision request.
+
+    Module-level because both the first-pass judge and the crop-zoom confirm
+    pass need it; it used to be a closure inside _method_gateway_ai, which the
+    confirm pass could not reach.
+    """
+    buf = io.BytesIO()
+    img.save(buf, format='PNG')
+    return 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode()
+
+
+# Methods that share one computation and must not be counted as independent
+# agreement. `gradient` and `laplacian` are the same column-energy sweep over the
+# same window with two different kernels; adding a third such variant means
+# adding a group here, not another free vote.
+CORRELATED_GROUPS = (('gradient', 'laplacian'),)
+
+
+def _collapse_correlated_groups(results, tol, enabled=True):
+    """Fold each correlated group of DistanceResults into a single vote.
+
+    `gradient` and `laplacian` are the same computation twice: both slide a
+    piece-width window over column energy (Sobel vs Laplacian) across the same
+    range, so they agree with each other by construction, not by evidence.
+    Counting them as two backers let "energy" outvote the AI judge on a live
+    puzzle where the judge was right (vote 103px, truth ~50px, judge said 45px).
+
+    Shared by DistanceCalculator._vote and CaptchaSolver._build_candidates so
+    both rank on the same collapsed view — collapsing in only one of them made
+    the candidate list lead with the clone pair while the vote had chosen the
+    judge's answer.
+
+    The group's distance is the mean when members agree within `tol`, otherwise
+    the confident member's answer; the weight is the strongest member's, not the
+    sum, so a pair of clones carries the weight of one method.
+    """
+    if not enabled:
+        return results
+    by_method: Dict[str, DistanceResult] = {r.method: r for r in results}
+    consumed = set()
+    out: List[DistanceResult] = []
+    for group in CORRELATED_GROUPS:
+        present = [by_method[m] for m in group if m in by_method]
+        if len(present) < 2:
+            continue
+        consumed.update(r.method for r in present)
+        best = max(present, key=lambda r: r.confidence)
+        close = all(abs(r.distance - best.distance) <= tol for r in present)
+        distance = (sum(r.distance for r in present) / len(present)
+                    if close else best.distance)
+        out.append(DistanceResult(method=('+'.join(group)),
+                                  distance=distance,
+                                  hole_x1=best.hole_x1,
+                                  hole_x2=best.hole_x2,
+                                  confidence=best.confidence))
+    out.extend(r for r in results if r.method not in consumed)
+    return out
+
+
 class DistanceCalculator:
 
+    # Confidence weights, ranked by MEASURED hit rate against real solved drags
+    # (captcha_labels.jsonl, 5 distinct solves, +-6px), not by intuition:
+    #   cv2_gray 3/5 · gateway_ai 1/3 · ddddocr_cropped 1/4 · masked_match 1/5
+    #   variance 1/5 · gradient 0/5 · laplacian 0/5 · ddddocr_full 0/5
+    # The previous table had ddddocr_cropped (0.90) above cv2_gray (0.80), which
+    # is close to inverted. n is small; re-score with labels_score.py as it grows.
     DEFAULT_CONFIDENCE = {
-        'ddddocr_cropped': 0.90,
-        'ddddocr_full':    0.85,
-        'cv2_edge':        0.85,
-        'cv2_gray':        0.80,
-        'variance':        0.50,
-        'gateway_ai':      0.70,
+        'cv2_gray':        0.92,   # best measured hitter
+        'gateway_ai':      0.85,
+        'ddddocr_cropped': 0.70,
+        'masked_match':    0.65,
+        'variance':        0.60,
+        'ddddocr_full':    0.40,   # 0/5 measured
+        'cv2_edge':        0.35,   # 0/2 measured, and rarely answers
+        'gradient':        0.00,   # 0/5 measured: a constant, not a detector
+        'laplacian':       0.00,
+        'jev':             0.60,   # calibrated confidence overrides this anyway
     }
 
     def __init__(self, ocr, logger, config: Optional[Dict] = None):
@@ -282,7 +358,11 @@ class DistanceCalculator:
             # missing, so classic-with-missing-cv2 silently called the judge
             if (strategy in ('auto', 'ai') and _HAS_PIL
                     and self.config.get('enable_gateway_ai', True)):
-                r = self._method_gateway_ai(captcha_data)
+                # No CV here at all, so the judge is the only method: it gets
+                # its FULL budget, never the bounded with-CV wait.
+                r = self._method_gateway_ai(
+                    captcha_data,
+                    timeout_override=int(self.config.get('gateway_ai_timeout', 45)))
                 ai_done = True
                 if r:
                     results.append(r)
@@ -307,6 +387,10 @@ class DistanceCalculator:
                 if r:
                     results.append(r)
 
+            r = self._method_masked_match(captcha_data)
+            if r:
+                results.append(r)
+
             r = self._method_cv2_edge(captcha_data)
             if r:
                 results.append(r)
@@ -327,6 +411,15 @@ class DistanceCalculator:
                 if r:
                     results.append(r)
 
+        # Jev votes on every strategy: it is an independent judge with calibrated
+        # confidence, not a fused pair with the gateway model, so the
+        # 'classic must not call AI' rule applies to it as well — 'classic' stays
+        # local by definition.
+        if strategy in ('auto', 'ai'):
+            r = self._method_jev(captcha_data)
+            if r:
+                results.append(r)
+
         # Gateway-AI method: the local gateway's GLM vision model reads the
         # gridded background + enlarged piece and estimates the hole center.
         # On wisp-type puzzles the CV methods all fail; this keeps the vote
@@ -337,15 +430,42 @@ class DistanceCalculator:
         ai_needed = (strategy == 'auto'
                      and self.config.get('enable_gateway_ai', True) and not ai_done)
         if ai_needed and results:
-            local = [r.distance for r in results]
-            spread = max(local) - min(local)
-            agreeing = sum(1 for d in local
-                           if abs(d - sorted(local)[len(local) // 2]) <= self.voting_tolerance)
-            if spread <= self.voting_tolerance and agreeing == len(local):
+            # Short-circuit only when the locals genuinely agree. The old test
+            # was `spread <= tolerance and agreeing == len(local)`, i.e. every
+            # single method within 8px — impossible with 6-7 methods on a wisp
+            # puzzle, so the AI ran every time and the "short-circuit" never
+            # fired. Require a real cluster instead: at least
+            # `ai_skip_min_agreement` methods within tolerance of each other,
+            # passing the abstention bar.
+            min_conf = float(self.config.get('vote_min_confidence', 0.10))
+            strong = [r.distance for r in results if r.confidence >= min_conf]
+            need = int(self.config.get('ai_skip_min_agreement', 3))
+            clusters: List[List[float]] = []
+            for d in sorted(strong):
+                for c in clusters:
+                    if abs(d - (sum(c) / len(c))) <= self.voting_tolerance:
+                        c.append(d)
+                        break
+                else:
+                    clusters.append([d])
+            agreed = max((len(c) for c in clusters), default=0)
+            if agreed >= max(need, 2):
                 ai_needed = False
-                self.logger.debug("gateway_ai: local methods agree — skipping AI call")
+                self.logger.debug(
+                    f"gateway_ai: {agreed} local methods agree — skipping AI call")
         if ai_needed:
-            r = self._method_gateway_ai(captcha_data)
+            # The judge is the best method when it answers (3/4 on real solved
+            # drags) but it takes a MEDIAN of 69s to do so, and every drag used
+            # to block on it: 58% of drags lost 90s to a timeout, and the vote
+            # went ahead without the judge anyway. So bound the wait. When the
+            # CV methods already produced a candidate, give the judge only
+            # `ai_wait_with_cv` seconds; if it has not answered by then, vote on
+            # what we have. Nothing is wasted: a late answer still lands in the
+            # cache and the NEXT drag (always a fresh puzzle) re-asks.
+            with_cv = [r for r in results if r.confidence >= min_conf]
+            budget = (int(self.config.get('ai_wait_with_cv', 25)) if with_cv
+                      else int(self.config.get('gateway_ai_timeout', 45)))
+            r = self._method_gateway_ai(captcha_data, timeout_override=budget)
             if r:
                 results.append(r)
 
@@ -549,6 +669,17 @@ class DistanceCalculator:
             if ph > bh or pw > bw:
                 return None
 
+            # Restrict the match to the piece's own row band. Without the band a
+            # wisp background scores just as well on rows the hole can never
+            # occupy, and the answer drifts there.
+            band = self._vertical_band(data, bh)
+            dy = 0
+            if band:
+                by0, by1 = band
+                if by1 - by0 >= ph:
+                    bg_edges = bg_edges[by0:by1]
+                    dy = by0
+
             res = cv2.matchTemplate(bg_edges, piece_edges, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, max_loc = cv2.minMaxLoc(res)
 
@@ -602,6 +733,10 @@ class DistanceCalculator:
             if ph > bh or pw > bw:
                 return None
 
+            band = self._vertical_band(data, bh)
+            if band and (band[1] - band[0]) >= ph:
+                bg_inv = bg_inv[band[0]:band[1]]
+
             res = cv2.matchTemplate(bg_inv, alpha, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, max_loc = cv2.minMaxLoc(res)
 
@@ -628,7 +763,54 @@ class DistanceCalculator:
             self.logger.debug(f"cv2_gray failed: {e}")
             return None
 
-    def _method_gateway_ai(self, data: Dict) -> Optional[DistanceResult]:
+    @staticmethod
+    def _grid_background(bg, upscale: int = 2, step: int = 5):
+        """The judged background: `bg` upscaled with a labeled % grid drawn on it.
+
+        Split out of _method_gateway_ai so the crop-zoom confirm pass can draw
+        a FINER grid on a zoomed window with the same code instead of a second
+        hand-rolled copy that drifts from this one.
+        """
+        from PIL import Image, ImageDraw
+        img = bg.convert('RGB')
+        if upscale != 1:
+            img = img.resize((img.width * upscale, img.height * upscale),
+                             Image.LANCZOS)
+        W, H = img.size
+        dr = ImageDraw.Draw(img)
+        label_font = None
+        try:
+            from PIL import ImageFont
+            label_font = ImageFont.load_default(size=max(16, W // 26))
+        except Exception:
+            try:
+                from PIL import ImageFont
+                label_font = ImageFont.load_default()
+            except Exception:
+                label_font = None
+
+        def _draw_pct(pct, x):
+            dr.line([(x, 0), (x, H)], fill=(255, 255, 0), width=2)
+            txt = f"{pct}"
+            # outlined text: black stroke keeps it readable on any bg
+            if label_font is not None:
+                dr.text((x + 4, 4), txt, font=label_font,
+                        fill=(255, 255, 0), stroke_width=2,
+                        stroke_fill=(0, 0, 0))
+            else:
+                dr.text((x + 4, 4), txt, fill=(255, 255, 0))
+
+        # multiples of 10 (or `step*2`) get a line + label; the marks between
+        # them get a short top tick only
+        for pct in range(0, 101, step):
+            x = int(W * pct / 100)
+            if pct % (step * 2) == 0:
+                _draw_pct(pct, x)
+            else:
+                dr.line([(x, 0), (x, H // 12)], fill=(255, 255, 0), width=1)
+        return img
+
+    def _method_gateway_ai(self, data: Dict, timeout_override: Optional[int] = None) -> Optional[DistanceResult]:
         """Ask the local gateway's GLM vision model where the hole is.
 
         Sends the background with a labeled 5% grid + the piece enlarged on
@@ -654,41 +836,8 @@ class DistanceCalculator:
             # are legible for the vision model. The default ~6px bitmap font
             # was unreadable at 300px width and the model miscounted grid
             # lines (live-measured: answered 40% when the hole was at 60%).
-            bg = Image.open(_io.BytesIO(data['bg_bytes'])).convert('RGB')
-            W, H = bg.size
-            UP = 2
-            bg = bg.resize((W * UP, H * UP), Image.LANCZOS)
-            W, H = bg.size
-            dr = ImageDraw.Draw(bg)
-            label_font = None
-            try:
-                from PIL import ImageFont
-                label_font = ImageFont.load_default(size=max(16, W // 26))
-            except Exception:
-                try:
-                    from PIL import ImageFont
-                    label_font = ImageFont.load_default()
-                except Exception:
-                    label_font = None
-
-            def _draw_pct(pct, x):
-                dr.line([(x, 0), (x, H)], fill=(255, 255, 0), width=2)
-                txt = f"{pct}"
-                # outlined text: black stroke keeps it readable on any bg
-                if label_font is not None:
-                    dr.text((x + 4, 4), txt, font=label_font,
-                            fill=(255, 255, 0), stroke_width=2,
-                            stroke_fill=(0, 0, 0))
-                else:
-                    dr.text((x + 4, 4), txt, fill=(255, 255, 0))
-
-            # every 10% gets a line+label; 5% marks get a short top tick only
-            for pct in range(0, 101, 5):
-                x = int(W * pct / 100)
-                if pct % 10 == 0:
-                    _draw_pct(pct, x)
-                else:
-                    dr.line([(x, 0), (x, H // 12)], fill=(255, 255, 0), width=1)
+            bg_plain = Image.open(_io.BytesIO(data['bg_bytes'])).convert('RGB')
+            bg = self._grid_background(bg_plain, upscale=2, step=5)
 
             # piece cropped to alpha bbox, on a plate, 4x
             pz = Image.open(_io.BytesIO(data['shadow_bytes'])).convert('RGBA')
@@ -717,6 +866,14 @@ class DistanceCalculator:
                     bg.save(bg_png)
                     plate.save(plate_png)
                     ai_dbg = (bg_png, plate_png)
+                    # ALSO the untouched pair, same timestamp. The ai_* files
+                    # are what the judge sees: 2x upscaled with a grid burned
+                    # in, and the piece flattened onto a plate (alpha gone).
+                    # Two days of offline analysis ran on those and measured
+                    # the overlay, not the puzzle. raw_* are the real bytes.
+                    bg_plain.save(os.path.join(dbg_dir, f'raw_bg_{ts}.png'))
+                    with open(os.path.join(dbg_dir, f'raw_piece_{ts}.png'), 'wb') as fh:
+                        fh.write(data['shadow_bytes'])
                 except Exception as e:
                     self.logger.debug(f"ai debug save failed: {e}")
 
@@ -727,10 +884,19 @@ class DistanceCalculator:
                 "are printed at the top (every 10). Short top ticks are the "
                 "5s between them.\n"
                 "Image 2: the puzzle piece (enlarged), cut out of image 1.\n"
-                "Find the hole in image 1 where the piece fits (matching "
-                "outline and vertical position). Read the nearest label, then "
-                "interpolate. Answer with the horizontal position of the "
-                "CENTER of the hole as a percentage of image width.\n"
+                "The hole is a CUT-OUT: a region of image 1 whose texture is "
+                "smoothed or inpainted, usually showing a faint outline of the "
+                "piece's shape. It is NOT a drawn shape and is rarely darker "
+                "than its surroundings — do not look for a shadow or a solid "
+                "block.\n"
+                "Method: match the piece's SHAPE and its vertical position. The "
+                "piece can only sit in the horizontal band that shares its "
+                "outline, so use that to eliminate candidates left to right. "
+                "Then read the nearest label and interpolate between labels — "
+                "if the hole sits a quarter of the way from 40 to 50, answer "
+                "42.5, not 40.\n"
+                "Answer with the horizontal position of the CENTER of the hole "
+                "as a percentage of image width.\n"
                 'Reply with ONLY: {"percent": <number>}'
             )
             # Conditional reasoning_effort: only the gateway's GLM models
@@ -738,91 +904,137 @@ class DistanceCalculator:
             # most third-party endpoints 400 on it. Send it only when the
             # target IS the local gateway (no custom_ai_url override set).
             is_gateway = not self.config.get('custom_ai', False)
-            body = json.dumps({
-                'model': model,
-                # GLM ALWAYS thinks (zcode_protocol forces it) — 512 total
-                # output tokens had to cover thinking + JSON answer and ran
-                # out (finish_reason=length, empty content). 4096 leaves
-                # room for thinking plus the answer.
-                # outside judges are often thinking models (deepseek-flash
-                # reasons ~90s at its default high effort before answering);
-                # a smaller budget ends in finish_reason=length, no answer.
-                # Models with a lower cap get one retry at 4096 below.
-                'max_tokens': 12288 if is_gateway else 32000,
-                **({'reasoning_effort': self.config.get('gateway_ai_effort') or 'low'}
-                   if is_gateway else {}),
-                'messages': [{'role': 'user', 'content': [
-                    {'type': 'text', 'text': prompt},
-                    {'type': 'image_url', 'image_url': {'url': _b64(bg)}},
-                    {'type': 'image_url', 'image_url': {'url': _b64(plate)}},
-                ]}],
-            }).encode()
             endpoint = gw_url.rstrip('/')
             if not endpoint.endswith('/chat/completions'):
                 endpoint += '/chat/completions' if endpoint.endswith('/v1') else '/v1/chat/completions'
-            req = _ur.Request(endpoint, data=body,
-                              headers={'Authorization': f'Bearer {gw_key}',
-                                       'Content-Type': 'application/json'})
-            # Hard wall-clock deadline around the whole call. urlopen's
-            # timeout is PER SOCKET OPERATION — the gateway retries upstream
-            # overloads for up to ~6 minutes, and a fresh socket op resets
-            # the timer. Wrap the request in a worker thread and cap the
-            # total wait so one judgement can never stall the drag loop.
-            timeout = int(self.config.get('gateway_ai_timeout', 45))
-            deadline = time.monotonic() + timeout
-            import ssl
-            context = ssl.create_default_context()
-            if is_gateway and self.config.get('gateway_ca_file'):
-                context.load_verify_locations(cafile=self.config['gateway_ca_file'])
-            opener = _ur.build_opener(_ur.ProxyHandler({}), _ur.HTTPSHandler(context=context))
-            import threading as _threading
-            box = {}
 
-            def _fetch():
-                try:
+            def _judge(text, images, timeout):
+                """One vision call; returns (percent, finish_reason) or (None, why).
+
+                Extracted from the body of _method_gateway_ai so the crop-zoom
+                confirm pass issues the same request shape (proxy bypass, SSL
+                trust, token budget fallback, hard wall-clock deadline) instead
+                of a second hand-rolled copy.
+                """
+                body = json.dumps({
+                    'model': model,
+                    # GLM ALWAYS thinks (zcode_protocol forces it) — 512 total
+                    # output tokens had to cover thinking + JSON answer and ran
+                    # out (finish_reason=length, empty content). 4096 leaves
+                    # room for thinking plus the answer.
+                    # outside judges are often thinking models (deepseek-flash
+                    # reasons ~90s at its default high effort before answering);
+                    # a smaller budget ends in finish_reason=length, no answer.
+                    # Models with a lower cap get one retry at 4096 below.
+                    'max_tokens': 12288 if is_gateway else 32000,
+                    **({'reasoning_effort': self.config.get('gateway_ai_effort') or 'low'}
+                       if is_gateway else {}),
+                    'messages': [{'role': 'user', 'content':
+                                  [{'type': 'text', 'text': text}] + images}],
+                }).encode()
+                req = _ur.Request(endpoint, data=body,
+                                  headers={'Authorization': f'Bearer {gw_key}',
+                                           'Content-Type': 'application/json'})
+                # Hard wall-clock deadline around the whole call. urlopen's
+                # timeout is PER SOCKET OPERATION — the gateway retries upstream
+                # overloads for up to ~6 minutes, and a fresh socket op resets
+                # the timer. Wrap the request in a worker thread and cap the
+                # total wait so one judgement can never stall the drag loop.
+                deadline = time.monotonic() + timeout
+                import ssl
+                context = ssl.create_default_context()
+                if is_gateway and self.config.get('gateway_ca_file'):
+                    context.load_verify_locations(cafile=self.config['gateway_ca_file'])
+                opener = _ur.build_opener(_ur.ProxyHandler({}),
+                                          _ur.HTTPSHandler(context=context))
+                import threading as _threading
+                box = {}
+
+                def _fetch():
                     try:
-                        with opener.open(req, timeout=timeout) as resp:
-                            box['out'] = json.loads(resp.read().decode('utf-8', 'replace'))
-                    except _ur.HTTPError as e:
-                        detail = e.read().decode('utf-8', 'replace')
-                        if is_gateway or e.code != 400 or 'max_tokens' not in detail:
-                            raise
-                        # this model caps output lower: retry once at 4096
-                        small = json.loads(body); small['max_tokens'] = 4096
-                        retry = _ur.Request(endpoint, data=json.dumps(small).encode(),
-                                            headers=dict(req.header_items()))
-                        with opener.open(retry, timeout=timeout) as resp:
-                            box['out'] = json.loads(resp.read().decode('utf-8', 'replace'))
-                except Exception as e:  # noqa: BLE001 - transported to caller
-                    box['err'] = e
+                        try:
+                            with opener.open(req, timeout=timeout) as resp:
+                                box['out'] = json.loads(resp.read().decode('utf-8', 'replace'))
+                        except _ur.HTTPError as e:
+                            detail = e.read().decode('utf-8', 'replace')
+                            if is_gateway or e.code != 400 or 'max_tokens' not in detail:
+                                raise
+                            # this model caps output lower: retry once at 4096
+                            small = json.loads(body); small['max_tokens'] = 4096
+                            retry = _ur.Request(endpoint, data=json.dumps(small).encode(),
+                                                headers=dict(req.header_items()))
+                            with opener.open(retry, timeout=timeout) as resp:
+                                box['out'] = json.loads(resp.read().decode('utf-8', 'replace'))
+                    except Exception as e:  # noqa: BLE001 - transported to caller
+                        box['err'] = e
 
-            t = _threading.Thread(target=_fetch, daemon=True)
-            t.start()
-            while t.is_alive() and time.monotonic() < deadline:
-                t.join(0.5)
-            if t.is_alive():
-                self.logger.warning(
-                    f"gateway_ai: no answer within {timeout}s hard deadline — giving up")
+                t = _threading.Thread(target=_fetch, daemon=True)
+                t.start()
+                while t.is_alive() and time.monotonic() < deadline:
+                    t.join(0.5)
+                if t.is_alive():
+                    self.logger.warning(
+                        f"gateway_ai: no answer within {timeout}s hard deadline — giving up")
+                    return None, 'deadline'
+                if 'err' in box:
+                    raise box['err']
+                out = box['out']
+                choice = (out.get('choices') or [{}])[0]
+                msg = choice.get('message') or {}
+                # answer lives in content; reasoning models may put everything
+                # in the reasoning channel when content is empty — check both.
+                content = (msg.get('content') or msg.get('reasoning_content')
+                           or msg.get('reasoning') or '')
+                finish = choice.get('finish_reason')
+                pct = self._parse_percent(content)
+                if pct is None:
+                    why = ("ran out of output tokens while reasoning — use a model "
+                           "without thinking, or turn its thinking off"
+                           if finish == 'length'
+                           else f"finish_reason={finish}, reply began {content[:120]!r}")
+                    return None, why
+                return pct, finish
+
+            timeout = int(timeout_override if timeout_override is not None
+                          else self.config.get('gateway_ai_timeout', 45))
+            pct, why = _judge(prompt, [
+                {'type': 'image_url', 'image_url': {'url': _b64(bg)}},
+                {'type': 'image_url', 'image_url': {'url': _b64(plate)}},
+            ], timeout)
+            if pct is None:
+                self.logger.warning(f"gateway_ai: {model} gave no answer ({why})")
                 return None
-            if 'err' in box:
-                raise box['err']
-            out = box['out']
-            msg = (out.get('choices') or [{}])[0].get('message') or {}
-            # answer lives in content; reasoning models may put everything in
-            # the reasoning channel when content is empty — check both keys.
-            content = msg.get('content') or msg.get('reasoning_content') or msg.get('reasoning') or ''
-            js = content[content.find('{'):content.rfind('}') + 1]
-            if not js:
-                finish = (out.get('choices') or [{}])[0].get('finish_reason')
-                why = ("ran out of output tokens while reasoning — use a model "
-                       "without thinking, or turn its thinking off"
-                       if finish == 'length' else f"finish_reason={finish}")
-                self.logger.warning(f"gateway_ai: {model} gave no answer ({why}); "
-                                    f"reply began {content[:120]!r}")
-                return None
-            pct = float(json.loads(js)['percent'])
             if not (2.0 <= pct <= 98.0):
                 return None
+
+            # --- crop-zoom confirm pass -------------------------------------
+            # The grid is 5% wide between ticks, so even a perfect reading of
+            # it is quantized: the AI landed ~3% right of the hole on live
+            # data. Re-asking on a magnified window around the first answer,
+            # with a 1% grid and the same piece, turns "which line is it near"
+            # into "which line is it".
+            #
+            # BUDGET: the confirm pass gets its OWN ceiling, not a share of the
+            # first call's. Handing both the same `timeout` meant a slow model
+            # burned the whole budget on the first answer and the second was
+            # abandoned anyway; a live run lost both at the 90 s deadline with
+            # the gateway having answered 200. The first answer is what the drag
+            # depends on, so the refinement is the cheaper, shorter call.
+            # OFF by default since the latency audit: the judge's first answer
+            # already takes a median 69s, and the confirm pass timed out on 23
+            # of 34 drags (40s each) with zero accepted refinements — it never
+            # rejected a drift because it never finished. Enable only with a
+            # judge fast enough to afford a second call.
+            confirm_dbg = None
+            confirm_timeout = int(self.config.get('ai_confirm_timeout',
+                                                  min(timeout, 40)))
+            if self.config.get('ai_confirm_pass', False):
+                shot = self._confirm_pass(_judge, bg_plain, plate, pct,
+                                          confirm_timeout)
+                if shot is not None:
+                    pct, confirm_dbg = shot
+                    self.logger.info(f"    gateway_ai: confirm pass 1 -> {pct:.1f}%")
+
             if ai_dbg:
                 self.logger.info(
                     f"    gateway_ai: hole={pct:.1f}% "
@@ -880,6 +1092,293 @@ class DistanceCalculator:
             # decides the whole drag in ai/auto mode, and a silent DEBUG line
             # left users staring at "all distance methods failed" x15.
             self.logger.warning(f"gateway_ai failed: {type(e).__name__}: {e}")
+            return None
+
+    def _vertical_band(self, data: Dict, bg_h: int):
+        """Native-pixel y range the hole can occupy, or None when unknown.
+
+        The piece sprite is parked at the hole's own height while the puzzle is
+        unsolved, so `puzzle_top_css` is where the hole starts. Searching the
+        full height lets a shape match score well on a row the piece can never
+        sit in — on wisp puzzles where every score is noise, that is exactly how
+        the answer drifts. Native coordinates, because that is what the images
+        are in.
+
+        Returns (y0, y1) tightly around the piece's row, or None when the page
+        geometry was not captured (older callers, or a popup still opening).
+        """
+        top = data.get('puzzle_top_css')
+        height = data.get('puzzle_css_height')
+        bg_css_h = data.get('bg_css_height')
+        if top is None or not height or not bg_css_h:
+            return None
+        scale = bg_h / float(bg_css_h) if bg_css_h else 1.0
+        margin = float(self.config.get('vertical_band_margin', 0.10))
+        pad = int(bg_h * margin)
+        y0 = max(0, int(float(top) * scale) - pad)
+        y1 = min(bg_h, int((float(top) + float(height)) * scale) + pad)
+        if y1 - y0 < 8:
+            return None
+        return y0, y1
+
+    def _masked_match(self, data: Dict, bg_gray, pz_rgba, x0: int, x1: int,
+                      y0: int, y1: int, step: int = 2):
+        """Alpha-masked normalised cross-correlation of the piece over a window.
+
+        This is the same scoring `_ai_seed_refine` uses, promoted out of that
+        method so it can run over a broad area instead of only near an AI seed.
+        Two things make it better than the gradient/gray matchers:
+
+          * the piece's TRANSPARENT padding is masked out, so the sprite's own
+            bounding box does not vote on background it does not cover;
+          * the score is normalised (`2*num/(sum a*region^2 + sum a*tmpl^2)`),
+            which tolerates the brightness/contrast shift between the sprite and
+            the background — a raw difference match fails there.
+
+        Returns the top peaks as (score, center_x_native), best first.
+        """
+        alpha = np.array(pz_rgba.split()[-1], dtype=np.float32) / 255.0
+        tmpl = np.array(pz_rgba.convert('L'), dtype=np.float32)
+        th, tw = tmpl.shape
+        if th > (y1 - y0) + 4 or tw > (x1 - x0) + 4:
+            return []
+        region = np.array(bg_gray.crop((x0, y0, x1, y1)), dtype=np.float32)
+        peaks = []
+        for dy in range(0, max(1, region.shape[0] - th + 1), step):
+            band = region[dy:dy + th]
+            if band.shape[0] < th:
+                break
+            for dx in range(0, max(1, region.shape[1] - tw + 1), step):
+                patch = band[:, dx:dx + tw]
+                if patch.shape[1] < tw:
+                    break
+                num = float((patch * tmpl * alpha).sum())
+                den = float((alpha * (patch * patch + tmpl * tmpl)).sum()) or 1.0
+                peaks.append((2.0 * num / den, x0 + dx + tw / 2.0))
+        if not peaks:
+            return []
+        peaks.sort(key=lambda p: -p[0])
+        # keep distinct peaks only: neighbouring offsets are the same answer
+        keep, min_gap = [], max(8.0, tw * 0.6)
+        for score, cx in peaks:
+            if all(abs(cx - k) > min_gap for _, k in keep):
+                keep.append((score, cx))
+            if len(keep) >= 3:
+                break
+        return keep
+
+    def _method_masked_match(self, data: Dict) -> Optional[DistanceResult]:
+        """Piece-outline match with the transparent padding masked out.
+
+        Complements the gradient/gray matchers rather than replacing them: on a
+        wisp the gradient pair has nothing to grip and reports its floor
+        confidence, while a masked correlation still peaks at the hole because
+        the smoothed patch correlates with the piece's own interior.
+        """
+        if not (_HAS_PIL and np is not None):
+            return None
+        if not self.config.get('enable_masked_match', True):
+            return None
+        try:
+            bg = Image.open(io.BytesIO(data['bg_bytes'])).convert('L')
+            pz = Image.open(io.BytesIO(data['shadow_bytes'])).convert('RGBA')
+            bb = pz.getbbox() or (0, 0, pz.width, pz.height)
+            pz = pz.crop(bb)
+            if pz.width < 6 or pz.height < 6:
+                return None
+            bg_w, bg_h = bg.size
+            y0, y1 = 0, bg_h
+            band = self._vertical_band(data, bg_h)
+            if band:
+                y0, y1 = band
+            # the piece cannot start closer to the edge than the track allows
+            x0 = int(self.min_hole_x)
+            x1 = bg_w
+            if x1 - x0 <= pz.width:
+                return None
+            peaks = self._masked_match(data, bg, pz, x0, x1, y0, y1)
+            if not peaks:
+                return None
+            score, center_x = peaks[0]
+            floor = float(self.config.get('masked_match_floor', 0.45))
+            if score < floor:
+                self.logger.debug(f"masked_match: low score {score:.3f}")
+                return None
+
+            scale = float(data['bg_css_width']) / max(1.0, bg_w)
+            hole_center_screen = center_x * scale
+            # same piece-centre convention every other method uses
+            puzzle_natural = data.get('puzzle_natural_width') or pz.width
+            puzzle_css = data.get('puzzle_css_width') or puzzle_natural
+            puzzle_scale = (puzzle_css / puzzle_natural) if puzzle_natural else 1.0
+            piece_center_screen = (float(data.get('puzzle_left_css', 0.0))
+                                   + ((bb[0] + bb[2]) / 2.0) * puzzle_scale)
+            distance = hole_center_screen - piece_center_screen
+            if distance <= 5:
+                return None
+            conf = min(0.95, max(0.20, (score - floor) / max(0.01, 1.0 - floor)))
+            if band:
+                # a banded search already excluded the impossible rows, and a
+                # confident masked peak deserves to outrank an unbanded guess
+                conf = min(0.95, conf + 0.10)
+            return DistanceResult(method='masked_match',
+                                  distance=distance,
+                                  hole_x1=center_x - pz.width / 2.0,
+                                  hole_x2=center_x + pz.width / 2.0,
+                                  confidence=conf)
+        except Exception as e:
+            self.logger.debug(f"masked_match failed: {e}")
+            return None
+
+    def _method_jev(self, data: Dict) -> Optional[DistanceResult]:
+        """Ask TypeSafe's Jev for a box around the slot, as an extra voter.
+
+        Jev is a System One model: it returns typed answers with calibrated
+        confidence instead of prose (https://docs.typesafe.ai/primitives/box).
+        Measured on 12 real puzzles it is WEAKER than the masked matcher and
+        self-reports low confidence (0.05-0.37), so it votes as one more method
+        and abstains when unsure — it never overrides on its own.
+
+        Two format constraints from the docs: PNG/JPEG inside 280..1568 px per
+        side (a piece sprite can be 52px wide, so it is upscaled on a light
+        plate), and the `TypeSafe-Danger-Zone-Images` header on every request
+        that carries an image.
+        """
+        if not self.config.get('jev_enabled', False):
+            return None
+        key = self.config.get('jev_key', '')
+        if not key or not (_HAS_PIL and data.get('bg_bytes')
+                           and data.get('shadow_bytes')):
+            return None
+        try:
+            import io as _io
+            import ssl
+            import threading as _threading
+            import urllib.request as _ur
+
+            min_side = int(self.config.get('jev_min_side', 280))
+            max_side = 1568      # TypeSafe's documented ceiling per side
+
+            def _prep(blob, plate=False):
+                """Bring an image inside 280..1568 on BOTH sides.
+
+                Scaling up to the 280px minimum overshot the 1568px maximum on
+                tall, thin pieces: a 35x300 sprite became 280x2400 and TypeSafe
+                rejected it with "Invalid image dimensions". Small images are
+                therefore PADDED onto a square canvas at native scale (which the
+                docs sanction) rather than stretched; large ones are scaled down.
+                """
+                img = Image.open(_io.BytesIO(blob))
+                img = (img.convert('RGBA') if plate else img.convert('RGB'))
+                if plate:
+                    # drop the transparent padding first so the plate is tight
+                    bb = img.getbbox()
+                    if bb:
+                        img = img.crop(bb)
+                    base = Image.new('RGB', img.size, (245, 245, 245))
+                    base.paste(img, mask=img.split()[-1])
+                    img = base
+                if max(img.size) > max_side:
+                    f = float(max_side) / max(img.size)
+                    img = img.resize((max(8, int(img.width * f)),
+                                      max(8, int(img.height * f))), Image.LANCZOS)
+                if min(img.size) < min_side:
+                    # pad, never stretch: keep the piece's true pixel size so
+                    # its width still reads honestly against the background
+                    side = max(min_side, max(img.size))
+                    if side > max_side:
+                        f = float(max_side) / side
+                        img = img.resize((max(1, int(img.width * f)),
+                                          max(1, int(img.height * f))), Image.LANCZOS)
+                        side = max_side
+                    canvas = Image.new('RGB', (side, side), (128, 128, 128))
+                    canvas.paste(img, ((side - img.width) // 2,
+                                       (side - img.height) // 2))
+                    img = canvas
+                buf = _io.BytesIO()
+                img.save(buf, format='PNG')
+                return base64.b64encode(buf.getvalue()).decode()
+
+            body = json.dumps({
+                'model': self.config.get('jev_model', 'typesafe-ai/jev-latest'),
+                'state': {'bg': 'bg'},
+                'assets': {
+                    'bg': {'type': 'image', 'format': 'png',
+                           'data_base64': _prep(data['bg_bytes'])},
+                    'pz': {'type': 'image', 'format': 'png',
+                           'data_base64': _prep(data['shadow_bytes'], plate=True)},
+                },
+                'questions': {'slot': {
+                    'type': 'box',
+                    'instructions': ('Locate the slot in `bg` where the piece in '
+                                     '`pz` fits. It is a smoothed, inpainted patch '
+                                     'with the piece outline. Box the slot.')}},
+            }).encode()
+            req = _ur.Request(
+                self.config.get('jev_url') or 'https://api.impossibl.com/v1/systemone',
+                data=body, headers={
+                'Authorization': 'Bearer ' + key,
+                'Content-Type': 'application/json',
+                'TypeSafe-Danger-Zone-Images': 'true',
+            })
+            timeout = int(self.config.get('jev_timeout', 30))
+            deadline = time.monotonic() + timeout
+            context = ssl.create_default_context()
+            opener = _ur.build_opener(_ur.ProxyHandler({}),
+                                      _ur.HTTPSHandler(context=context))
+            box = {}
+
+            def _fetch():
+                try:
+                    with opener.open(req, timeout=timeout) as resp:
+                        box['out'] = json.loads(resp.read().decode('utf-8', 'replace'))
+                except Exception as exc:      # noqa: BLE001 - transported
+                    box['err'] = exc
+
+            t = _threading.Thread(target=_fetch, daemon=True)
+            t.start()
+            while t.is_alive() and time.monotonic() < deadline:
+                t.join(0.5)
+            if t.is_alive():
+                self.logger.warning(f"jev: no answer within {timeout}s — giving up")
+                return None
+            if 'err' in box:
+                raise box['err']
+            ans = ((box['out'].get('answers') or {}).get('slot') or {})
+            edges = ans.get('box')
+            if not edges:
+                return None
+            conf = float(ans.get('confidence') or 0.0)
+            floor = float(self.config.get('jev_min_confidence', 0.10))
+            if conf < floor:
+                self.logger.debug(f"jev: low confidence {conf:.2f}")
+                return None
+
+            centre_native = ((float(edges['left']) + float(edges['right'])) / 2.0)
+            if not (0.02 <= centre_native <= 0.98):
+                return None
+            bg_w = float(data.get('bg_natural_width') or 1) or 1.0
+            hole_center_screen = (centre_native
+                                  * float(data['bg_css_width']))
+            pz = Image.open(_io.BytesIO(data['shadow_bytes'])).convert('RGBA')
+            bb = pz.getbbox() or (0, 0, pz.width, pz.height)
+            puzzle_natural = data.get('puzzle_natural_width') or pz.width
+            puzzle_css = data.get('puzzle_css_width') or puzzle_natural
+            puzzle_scale = (puzzle_css / puzzle_natural) if puzzle_natural else 1.0
+            piece_center_screen = (float(data.get('puzzle_left_css', 0.0))
+                                   + ((bb[0] + bb[2]) / 2.0) * puzzle_scale)
+            distance = hole_center_screen - piece_center_screen
+            if distance <= 5:
+                return None
+            self.logger.info(
+                f"    jev: slot={centre_native * 100:.1f}% conf={conf:.2f} "
+                f"({bg_w:.0f}px natural)")
+            return DistanceResult(method='jev', distance=distance,
+                                  hole_x1=hole_center_screen - 20,
+                                  hole_x2=hole_center_screen + 20,
+                                  confidence=conf)
+        except Exception as e:
+            self.logger.warning(f"jev failed: {type(e).__name__}: {e}")
             return None
 
     def _ai_seed_refine(self, data: Dict, hole_center_screen: float) -> Optional[float]:
@@ -941,6 +1440,106 @@ class DistanceCalculator:
             return refined
         except Exception as e:
             self.logger.debug(f"ai_seed_refine failed: {e}")
+            return None
+
+    @staticmethod
+    def _parse_percent(content: str) -> Optional[float]:
+        """Pull the hole percentage out of a judge reply.
+
+        The old path required the reply to contain a JSON object and then did
+        `json.loads(js)['percent']` — any prose like `the hole is at 62%` or a
+        missing key raised, and a single malformed answer killed the whole AI
+        method (KeyError caught by the outer except, logged as "AI failed").
+        Now: JSON first, then a bare number / `<n>%`, so one flaky reply format
+        does not cost the only method that can see wisp holes.
+        """
+        if not content:
+            return None
+        text = str(content)
+        start, end = text.find('{'), text.rfind('}')
+        if start != -1 and end > start:
+            try:
+                blob = json.loads(text[start:end + 1])
+                if isinstance(blob, dict):
+                    for key in ('percent', 'percentage', 'x_percent', 'value'):
+                        if blob.get(key) is not None:
+                            return float(blob[key])
+            except (ValueError, TypeError, KeyError):
+                pass
+        m = re.search(r'(-?\d+(?:\.\d+)?)\s*(?:%|percent)?', text)
+        if m:
+            try:
+                return float(m.group(1))
+            except ValueError:
+                return None
+        return None
+
+    def _confirm_pass(self, judge, bg_plain, plate, first_pct: float,
+                      timeout: int):
+        """Re-ask on a magnified window around the first answer.
+
+        The 5% grid quantizes every reading: a hole at 47.3% can only be
+        answered "45" or "50" plus an eyeballed fraction, and the live error was
+        a consistent ~3% (i.e. most of one grid cell). Zooming to +-12% of the
+        width around the first answer lets a 1% grid do the work, so the model
+        only has to interpolate inside a cell instead of across the whole image.
+
+        Returns (refined_percent, debug_info) or None to keep the first answer.
+        """
+        if not _HAS_PIL:
+            return None
+        try:
+            import io as _io
+            bg_w, bg_h = bg_plain.size
+            span = bg_w * float(self.config.get('ai_confirm_span', 0.12))
+            lo = max(0, int(first_pct / 100.0 * bg_w - span))
+            hi = min(bg_w, int(first_pct / 100.0 * bg_w + span))
+            if hi - lo < 20:
+                return None
+            crop = bg_plain.crop((lo, 0, hi, bg_h))
+            # 8x keeps 1% ticks several pixels apart even on a 300px image
+            window = self._grid_background(crop, upscale=8, step=1)
+
+            prompt = (
+                f"You are solving an Aliyun slider captcha. This is a ZOOMED "
+                f"window of the background, taken from {100.0 * lo / bg_w:.1f}% "
+                f"to {100.0 * hi / bg_w:.1f}% of the full image width.\n"
+                "Vertical yellow lines are labelled 0 to 100 for THIS WINDOW "
+                "only; labelled lines are every 2, the ticks between them are "
+                "1. Ignore the numbers' absolute meaning — they are window "
+                "coordinates.\n"
+                "Image 2 is the puzzle piece.\n"
+                "Find the CUT-OUT in the window where this exact piece fits "
+                "(same outline, same vertical position, look for the smoothed "
+                "patch or the faint slot outline). The piece's shape pins the "
+                "vertical band; use it to reject candidates.\n"
+                "Answer the horizontal CENTER of that cut-out as a percentage "
+                "of THIS WINDOW's width, interpolating between the labelled "
+                "lines (e.g. 43.5, not 40).\n"
+                'Reply with ONLY: {"percent": <number>}'
+            )
+            frac, why = judge(prompt, [
+                {'type': 'image_url', 'image_url': {'url': _img_to_data_uri(window)}},
+                {'type': 'image_url', 'image_url': {'url': _img_to_data_uri(plate)}},
+            ], timeout)
+            if frac is None:
+                self.logger.debug(f"gateway_ai: confirm pass gave nothing ({why})")
+                return None
+            frac = float(frac)
+            if not (0.0 <= frac <= 100.0):
+                return None
+            refined = (lo + (hi - lo) * frac / 100.0) / bg_w * 100.0
+            # a confirm pass that wanders outside the window is not a
+            # confirmation, it is a different guess — keep the first answer
+            drift_limit = float(self.config.get('ai_confirm_max_drift', 12.0))
+            if abs(refined - first_pct) > drift_limit:
+                self.logger.info(
+                    f"gateway_ai: confirm rejected {refined:.1f}% "
+                    f"(> {drift_limit:.0f}% from {first_pct:.1f}%)")
+                return None
+            return refined, (lo, hi)
+        except Exception as e:
+            self.logger.debug(f"confirm pass failed: {e}")
             return None
 
     def _method_variance(self, data: Dict) -> Optional[DistanceResult]:
@@ -1063,6 +1662,15 @@ class DistanceCalculator:
             bg = bg.astype(np.float32)
             H, W = bg.shape
 
+            # Column energy is summed over the whole height, so a busy sky row
+            # votes as loudly as the hole's own row. Cut to the piece's band
+            # first: the gap is a smoothed patch, and inside the band it is the
+            # only low-energy region instead of one of many.
+            band = self._vertical_band(data, H)
+            if band and (band[1] - band[0]) > 8:
+                bg = bg[band[0]:band[1]]
+                H = bg.shape[0]
+
             if kind == 'gradient':
                 gx = cv2.Sobel(bg, cv2.CV_32F, 1, 0, 3)
                 gy = cv2.Sobel(bg, cv2.CV_32F, 0, 1, 3)
@@ -1101,18 +1709,100 @@ class DistanceCalculator:
             hole_x1 = float(best_x)
             hole_x2 = float(best_x + piece_w)
             distance = self._to_drag_distance(hole_x1, hole_x2, x1, x2, data)
+            # 0/5 measured against real solved drags: the pair answered ~36px
+            # regardless of the puzzle. The weight is read from the measured
+            # table; at 0.00 the vote's abstention filter drops them, while the
+            # answer still shows in `methods` so the labels keep recording it.
             return DistanceResult(
                 method=kind,
                 distance=distance,
                 hole_x1=hole_x1,
                 hole_x2=hole_x2,
-                confidence=0.75,
+                confidence=self.DEFAULT_CONFIDENCE.get(kind, 0.0),
             )
         except Exception as e:
             self.logger.debug(f"{kind} failed: {e}")
             return None
 
+    # Methods that share one computation and must not be counted as independent
+    # agreement. `gradient` and `laplacian` are the same column-energy sweep over
+    # the same window with two different Laplacian kernels; adding a third such
+    # variant means adding a group here, not another free vote.
+    CORRELATED_GROUPS = (('gradient', 'laplacian'),)
+
+    def _collapse_correlated(self, results: List['DistanceResult']) -> List['DistanceResult']:
+        """Fold each correlated group into a single vote.
+
+        The group's distance is the CONFIDENT member's answer when they disagree
+        (the two kernels usually land on the same gap, and when they do not, the
+        disagreement is a detection failure rather than two opinions), otherwise
+        their mean. The weight is the strongest member's — not the sum — so a
+        pair of clones still carries the weight of one method.
+        """
+        if not self.config.get('vote_collapse_correlated', True):
+            return results
+        return _collapse_correlated_groups(results, self.voting_tolerance)
+
+    def _prefer_judge_when_lead_is_weak(self, voters, fused: float, support,
+                                        densest: int):
+        """Move the fused answer to the judge when the vote has nothing to stand on.
+
+        Two triggers, both meaning "the CV ensemble is guessing":
+          * no cluster has more than one member (every method answered
+            differently), or
+          * the methods backing the fused answer ALL report at the floor of
+            their own confidence — the value they use when their internal test
+            failed (cv2_edge's 0.85 ceiling is never reached on a wisp; it
+            reports low and votes anyway).
+
+        Grading the judge above such a cluster is not trusting the AI blindly:
+        the judge is asked to localise the hole directly, while these methods
+        each answered "no clear match".
+        """
+        ai = next((r for r in voters if r.method == 'gateway_ai'), None)
+        if ai is None:
+            return fused
+        if abs(ai.distance - fused) <= self.voting_tolerance:
+            return fused          # vote and judge already agree
+        backing = [r for r in voters
+                   if abs(r.distance - fused) <= self.voting_tolerance]
+        ceiling = float(self.config.get('vote_weak_cluster_ceiling', 0.80))
+        # `fused` is a mean, so it can land on a value NO method reported (the
+        # live wisp case averaged 45..203 into 134). An unbacked fused value
+        # means nothing is standing behind the vote at all — treat it as the
+        # weakest possible cluster rather than skipping the check.
+        weak_cluster = (not backing
+                        or densest <= 1
+                        or all(r.confidence < ceiling for r in backing))
+        if not weak_cluster:
+            return fused
+        self.logger.info(
+            f"    Vote: nothing backs {fused:.1f}px (densest cluster={densest}, "
+            f"backers={[r.method for r in backing] or 'none'}) "
+            f"— preferring the judge's {ai.distance:.1f}px")
+        return ai.distance
+
     def _vote(self, results: List[DistanceResult]) -> VoteResult:
+        """Fuse the methods into ONE distance.
+
+        Two deliberate departures from a plain weighted median:
+
+        * Per-method rescale. A single stray answer otherwise owns the result:
+          with the live sample {36, 36, 99, 133, 199, 223, 248} the weighted
+          median sat exactly on the widest outlier (248) while two methods
+          agreed on 36 — the drag then went 200px wrong and the close pair was
+          never tried first. Each vote is now weighted by its own confidence
+          TIMES the number of methods sharing its cluster, and clusters with a
+          single backer are dropped when denser ones exist. Agreement beats
+          confidence, which matters because DEFAULT_CONFIDENCE ranks the worst
+          contributors highest (ddddocr_cropped 0.90 sits mid-garbage).
+
+        * Abstention. A shape matcher that failed its own threshold still
+          reports (cv2_edge logs "low confidence 0.087" and votes anyway) and
+          drags the median toward the piece's starting position. Methods whose
+          confidence is below `vote_min_confidence` are dropped from the
+          answer, though they stay visible in `methods` for the log.
+        """
         sorted_results = sorted(results, key=lambda r: r.distance)
 
         if len(sorted_results) == 1:
@@ -1124,22 +1814,84 @@ class DistanceCalculator:
                 spread=0.0,
             )
 
-        distances = [r.distance for r in sorted_results]
-        weights = [r.confidence for r in sorted_results]
+        min_conf = float(self.config.get('vote_min_confidence', 0.10))
+        voters = [r for r in sorted_results if r.confidence >= min_conf]
+        if not voters:
+            # nothing trustworthy: keep everything rather than refuse to answer
+            voters = sorted_results
 
-        total_w = sum(weights)
-        cumulative = 0.0
-        weighted_median = distances[-1]
-        for d, w in zip(distances, weights):
-            cumulative += w
-            if cumulative >= total_w / 2.0:
-                weighted_median = d
-                break
+        # 0. collapse CORRELATED methods into one vote.
+        #    gradient and laplacian are the same computation twice: both slide a
+        #    piece-width window over column energy (Sobel vs Laplacian) across the
+        #    same range, so they agree with each other by construction, not by
+        #    evidence. Counting them as two backers let "energy" outvote the AI
+        #    judge 2-to-1 on a live puzzle where the judge was right (vote 103px,
+        #    truth ~50px, gateway_ai had answered 45px). One computation = one vote.
+        voters = self._collapse_correlated(voters)
 
-        spread = max(distances) - min(distances)
+        distances = [r.distance for r in voters]
+        spread = max(r.distance for r in sorted_results) - min(
+            r.distance for r in sorted_results)
 
-        agreeing = sum(1 for d in distances
-                       if abs(d - weighted_median) <= self.voting_tolerance)
+        # 1. agreement, not confidence: every method that backs a dense cluster
+        #    gets its weight multiplied by how many methods share that cluster.
+        #    Confidence alone cannot beat an outlier — DEFAULT_CONFIDENCE puts
+        #    ddddocr_cropped (0.90) at median+90px, so the widest outlier would
+        #    still pull the mean. Support can: two methods agreeing is evidence
+        #    that one confident method is not.
+        clusters: List[List[float]] = []
+        for d in sorted(distances):
+            for c in clusters:
+                if abs(d - (sum(c) / len(c))) <= self.voting_tolerance:
+                    c.append(d)
+                    break
+            else:
+                clusters.append([d])
+        # Keyed on the distance value: two methods that land on the SAME float
+        # share one key, which is correct (they are in the same cluster and get
+        # the same backer count). Distinct floats keep distinct counts.
+        support = {}
+        for c in clusters:
+            for d in c:
+                support[d] = len(c)
+        densest = max(len(c) for c in clusters)
+
+        # 2. only clusters with a real backer count (or most of them when the
+        #    puzzle is so hard that each method answers differently)
+        min_backers = int(self.config.get('vote_min_cluster', 2))
+        min_backers = min(min_backers, max(len(c) for c in clusters))
+        strong = [c for c in clusters if len(c) >= min_backers]
+        if not strong:
+            strong = clusters
+        keep = {d for c in strong for d in c}
+
+        weighted_sum = 0.0
+        weight_total = 0.0
+        for r in voters:
+            if r.distance not in keep:
+                continue
+            # Support is capped at the number of DISTINCT methods left after the
+            # correlated collapse, so a clone pair cannot outvote twice.
+            w = float(r.confidence) * float(support.get(r.distance, 1))
+            weighted_sum += r.distance * w
+            weight_total += w
+        plain_median = sorted(distances)[len(distances) // 2]
+        fused = weighted_sum / weight_total if weight_total else float(plain_median)
+
+        # 3. The winner is an average, and on a wisp puzzle the average of
+        #    "nothing in particular" is another nothing. Two cases prefer the
+        #    judge, which never gates itself on a template threshold:
+        #      * the winning cluster is backed only by methods reporting at the
+        #        floor of their own confidence, or
+        #      * nothing agrees with anything (every cluster is a singleton), so
+        #        the vote has no majority to stand on.
+        #    Live case: gradient+laplacian both at their 0.75 floor said 103px,
+        #    the judge said 45px, the true hole was ~50px, and the drag went 103.
+        if self.config.get('vote_prefer_judge_on_weak_lead', True):
+            fused = self._prefer_judge_when_lead_is_weak(voters, fused,
+                                                         support, densest)
+
+        agreeing = sum(1 for d in distances if abs(d - fused) <= self.voting_tolerance)
         confidence = agreeing / len(distances)
 
         if spread > 25:
@@ -1152,13 +1904,14 @@ class DistanceCalculator:
         methods_dict = {r.method: r.distance for r in sorted_results}
 
         self.logger.info(
-            f"    Vote: median={weighted_median:.2f}px "
+            f"    Vote: median={fused:.2f}px "
             f"spread={spread:.2f} conf={confidence:.2f} "
+            f"voters={len(voters)}/{len(sorted_results)} "
             f"methods={ {k: round(v, 1) for k, v in methods_dict.items()} }"
         )
 
         return VoteResult(
-            distance=weighted_median,
+            distance=fused,
             confidence=confidence,
             methods=methods_dict,
             spread=spread,
@@ -1217,6 +1970,46 @@ class CaptchaSolver:
         self._cand_sig: Optional[Tuple[int, int]] = None
         self._cand_vote: Optional[float] = None
         self._rotate = 0   # persists across puzzles (see _human_solve)
+
+        # label capture: what the last drag aimed at and what every method said.
+        # A solve turns these into a ground-truth row, which is the only way to
+        # score a method against reality instead of against other guesses.
+        self._last_target: Optional[int] = None
+        self._last_methods: Dict[str, float] = {}
+        self._last_target_pct: Optional[float] = None
+        # stamp of the raw pair saved for this drag; joins label -> image
+        self._drag_stamp: Optional[int] = None
+
+    def _record_label(self, outcome: str, extra: Optional[Dict] = None):
+        """Append one JSONL label row: which candidate passed, and the methods.
+
+        Only a SUCCESS carries ground truth (the target that passed). Failures
+        are still recorded because they bound the answer to "not here" and give
+        the sample size. Writing never raises — labels are diagnostics.
+        """
+        if not self.config.get('captcha_labels', True):
+            return
+        try:
+            row = {
+                'ts': round(time.time(), 3),
+                'attempt': self.attempts,
+                'outcome': outcome,
+                'target': self._last_target,
+                'target_pct': self._last_target_pct,
+                'stamp': getattr(self, '_drag_stamp', None),
+                'methods': {k: round(float(v), 1)
+                            for k, v in (self._last_methods or {}).items()},
+            }
+            if extra:
+                row.update(extra)
+            path = (self.config.get('captcha_labels_file')
+                    or os.path.join(os.environ.get('ZAI_OUTPUT_DIR') or 'output',
+                                    'captcha_labels.jsonl'))
+            os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+            with open(path, 'a', encoding='utf-8') as fh:
+                fh.write(json.dumps(row, ensure_ascii=False) + '\n')
+        except Exception as e:
+            self.logger.debug(f"label write failed: {e}")
 
     def _get_ocr(self):
         if self._ddddocr is None:
@@ -1335,6 +2128,7 @@ class CaptchaSolver:
 
             if result == 'success':
                 self.consecutive_fails = 0
+                self._record_label('solved')
                 return self._on_success(page)
             elif result == 'nodata':
                 # The widget stopped serving a challenge image. Same IP/edge block as
@@ -1347,6 +2141,7 @@ class CaptchaSolver:
             elif result == 'failed':
                 nodata_streak = 0
                 self.consecutive_fails += 1
+                self._record_label('failed')
             elif result == 'refresh':
                 nodata_streak = 0
                 self._fast_refresh(page)
@@ -1457,8 +2252,20 @@ class CaptchaSolver:
         if not vote or not vote.methods:
             return [vote.distance] if vote else []
         tol = max(self.config.get('distance_voting_tolerance', 8.0), 12.0)
+        # Collapse the correlated groups FIRST, exactly as _vote does. Using the
+        # raw methods dict let a clone pair cluster as TWO backers here while the
+        # vote had already folded them into one — so on a wisp puzzle the clone
+        # pair outranked the answer the vote had just chosen. Live: the vote said
+        # "preferring the judge's 145px", the candidate list led with
+        # gradient+laplacian's 36, and the drag went 36 while the log printed
+        # vote=145.
+        raw = [DistanceResult(method=m, distance=float(d), confidence=0.0)
+               for m, d in vote.methods.items()]
+        collapsed = _collapse_correlated_groups(
+            raw, tol, self.config.get('vote_collapse_correlated', True))
+
         clusters: List[List[float]] = []
-        for d in sorted(vote.methods.values()):
+        for d in sorted(r.distance for r in collapsed):
             for c in clusters:
                 if abs(d - (sum(c) / len(c))) <= tol:
                     c.append(d)
@@ -1470,18 +2277,33 @@ class CaptchaSolver:
         if all(abs(vote.distance - c) > tol for c in cands):
             cands.insert(0, round(vote.distance, 1))
 
-        # High spread == wisp puzzle == every CV cluster is essentially noise
-        # (validated live: the AI judge was right but its cluster ranked 3rd
-        # behind garbage, burning the low-risk first attempts). When the AI
-        # participated and the spread is this large, trust the AI first.
-        # On TIGHT votes the CV cluster still leads, but the AI answer is
-        # promoted to rank 2 if it isn't already at/near the top — live data:
-        # necklace puzzle, spread=30, CV said 153 / AI said 176; cand #1 (CV)
-        # failed, the AI answer was never reached that attempt.
+        # The vote fuses agreement, so it always echoes the densest cluster. That
+        # is why the AI promotion below needs a VOTE-INDEPENDENT backer count:
+        # rank 1 winning on its own fused arithmetic proves nothing.
+        #
+        # When no cluster has >= `ai_promote_min_backers` methods (the AI agrees
+        # with nobody, and so does everyone else), the judging chain leads: the
+        # AI answer first, then whatever the vote said. Live data this protects:
+        # wisp puzzles where corrupted CV clusters agree with each other on
+        # garbage and the AI, the only method that can actually see the hole,
+        # would otherwise be buried at rank 2+.
+        #
+        # When a real cluster exists, rank 1 keeps a backed cluster's answer and
+        # the AI is promoted to rank 2 only — live data: necklace puzzle,
+        # spread=30, CV said 153 / AI said 176, cand #1 failed and the AI answer
+        # was never reached that attempt.
         ai_d = vote.methods.get('gateway_ai')
         if ai_d is not None:
             ai_d = round(float(ai_d), 1)
-            if vote.spread > self.config.get('ai_first_spread', 1000.0):
+            min_backers = int(self.config.get('ai_promote_min_backers', 2))
+            ai_tol = max(tol, self.config.get('ai_first_tolerance', 40.0))
+            wispy = (vote.spread > self.config.get('ai_first_spread', 1000.0)
+                     or vote.spread > float(self.config.get('max_acceptable_spread',
+                                                           30.0)) * 4)
+            backed = [c for c in clusters
+                      if not any(abs(float(d) - ai_d) <= ai_tol for d in c)
+                      and len(c) >= min_backers]
+            if wispy and not backed:
                 cands = ([ai_d] + [c for c in cands if abs(c - ai_d) > tol]) \
                     or [ai_d]
             elif any(abs(c - ai_d) <= tol for c in cands[:1]):
@@ -1490,6 +2312,24 @@ class CaptchaSolver:
                 rest = [c for c in cands if abs(c - ai_d) > tol]
                 cands = [cands[0], ai_d] + rest
         return cands
+
+    def _save_drag_pair(self, data: Dict) -> None:
+        """Write the raw pair with a stamp, remember the stamp for the label.
+
+        Failure must never cost a solve, so everything is wrapped.
+        """
+        try:
+            stamp = int(time.time() * 1000)
+            dbg_dir = os.path.join(os.environ.get('ZAI_OUTPUT_DIR')
+                                   or 'output', 'screenshots')
+            os.makedirs(dbg_dir, exist_ok=True)
+            with open(os.path.join(dbg_dir, f'raw_bg_{stamp}.png'), 'wb') as fh:
+                fh.write(data['bg_bytes'])
+            with open(os.path.join(dbg_dir, f'raw_piece_{stamp}.png'), 'wb') as fh:
+                fh.write(data['shadow_bytes'])
+            self._drag_stamp = stamp
+        except Exception as e:
+            self.logger.debug(f"raw pair save failed: {e}")
 
     def _human_solve(self, page: Page, min_confidence: float) -> str:
         try:
@@ -1505,6 +2345,13 @@ class CaptchaSolver:
             if not captcha_data:
                 self.logger.warning("    captcha data unavailable (image not ready/closed)")
                 return 'nodata'
+
+            # Save the RAW pair for EVERY drag, not only when the AI judge runs.
+            # Images used to be written inside _method_gateway_ai, so a solve
+            # that skipped the judge (local-agreement short-circuit, or a judge
+            # timeout) left no picture — and those were exactly the solved drags
+            # whose known-correct position we needed. The stamp joins the label.
+            self._save_drag_pair(captcha_data)
 
             vote = self._calculate_distance_v2(captcha_data)
             if vote is None:
@@ -1581,6 +2428,13 @@ class CaptchaSolver:
                 f"target={target}px (vote={vote.distance:.2f}, spread={vote.spread:.2f}, "
                 f"methods={len(vote.methods)})"
             )
+
+            # label capture: remember what this drag aims at and what every
+            # method answered, so a success becomes a ground-truth row
+            self._last_target = target
+            self._last_methods = dict(vote.methods)
+            self._last_target_pct = (
+                round(target / bg_css_w * 100.0, 2) if bg_css_w else None)
 
             slider_cx = box['x'] + box['width'] / 2
             slider_cy = box['y'] + box['height'] / 2
@@ -1949,7 +2803,10 @@ class CaptchaSolver:
                         bg_natural_width: bg.naturalWidth || bg.width || 300,
                         puzzle_css_width: puzzleRect.width,
                         puzzle_natural_width: puzzle.naturalWidth || puzzle.width || 60,
-                        puzzle_left_css: puzzleRect.left - bgRect.left
+                        puzzle_left_css: puzzleRect.left - bgRect.left,
+                        puzzle_top_css: puzzleRect.top - bgRect.top,
+                        puzzle_css_height: puzzleRect.height,
+                        bg_css_height: bgRect.height
                     };
                 }
             """)
@@ -1979,7 +2836,10 @@ class CaptchaSolver:
                             bg_natural_width: bg.naturalWidth || bg.width || 300,
                             puzzle_css_width: puzzleRect.width,
                             puzzle_natural_width: puzzle.naturalWidth || puzzle.width || 60,
-                            puzzle_left_css: puzzleRect.left - bgRect.left
+                            puzzle_left_css: puzzleRect.left - bgRect.left,
+                            puzzle_top_css: puzzleRect.top - bgRect.top,
+                            puzzle_css_height: puzzleRect.height,
+                            bg_css_height: bgRect.height
                         };
                     }
                 """)
@@ -2010,6 +2870,14 @@ class CaptchaSolver:
                 'puzzle_css_width': data['puzzle_css_width'],
                 'puzzle_natural_width': data['puzzle_natural_width'],
                 'puzzle_left_css': data['puzzle_left_css'],
+                # Geometry for the vertical band: the piece sprite sits at the
+                # hole's own height while unsolved, so its offset from the
+                # background top is where the hole has to be. Without this every
+                # CV method scans the full height and matches rows the piece can
+                # never occupy.
+                'puzzle_top_css': data.get('puzzle_top_css'),
+                'puzzle_css_height': data.get('puzzle_css_height'),
+                'bg_css_height': data.get('bg_css_height'),
             }
         except Exception as e:
             self.logger.debug(f"Error getting captcha data: {e}")

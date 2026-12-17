@@ -2109,6 +2109,10 @@ class GeneratorManager:
     # Dashboard overrides for the gateway judge; "" = use config.yaml's model.
     judge_model_saved = ""
     judge_effort = "low"
+    # Jev (TypeSafe System One) as an extra captcha voter. Off while "" — the
+    # generator only enables the method when a key is passed down.
+    jev_key = ""
+    jev_model = ""
     JUDGE_MODELS = ("GLM-5.3-Flash", "GLM-5.4")
     JUDGE_EFFORTS = ("low", "high", "max")
 
@@ -5030,6 +5034,14 @@ class GeneratorManager:
         env["ZAI_GATEWAY_KEY"] = self._client_key_for_children
         env["ZAI_GATEWAY_AI_MODEL"] = self.judge_model
         env["ZAI_GATEWAY_AI_EFFORT"] = self.judge_effort
+        # Jev is an extra voter in the captcha vote, off unless a key is present.
+        # Passing the key here is what makes the picker in the dashboard reach a
+        # spawned worker; without it the method abstains silently.
+        if self.jev_key:
+            env["ZAI_JEV_ENABLED"] = "1"
+            env["ZAI_JEV_KEY"] = self.jev_key
+            if self.jev_model:
+                env["ZAI_JEV_MODEL"] = self.jev_model
         env["ZAI_AI_URL"] = self.custom_ai_url
         env["ZAI_AI_KEY"] = self.custom_ai_key
         env["ZAI_AI_MODEL"] = self.custom_ai_model or "gpt-4o-mini"

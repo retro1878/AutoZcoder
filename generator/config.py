@@ -27,8 +27,25 @@ CONFIG = {
     'enable_adaptive_offset': True,
     'enable_variance_method': True,
     'enable_cv2_gray': True,
+    'enable_masked_match': True,      # alpha-masked correlation, the wisp specialist
+    'masked_match_floor': 0.45,       # below this the match is noise, not a peak
+    'vertical_band_margin': 0.10,     # band padding, as a fraction of bg height
+    # Jev (TypeSafe System One) as an extra voter. Off by default: it needs a
+    # relay key and it has not yet been measured against ground truth, so it
+    # must not change behaviour until someone opts in.
+    'jev_enabled': os.environ.get('ZAI_JEV_ENABLED', '0').strip() in ('1', 'true', 'yes', 'on'),
+    'jev_url': os.environ.get('ZAI_JEV_URL', 'https://api.impossibl.com/v1/systemone'),
+    'jev_key': os.environ.get('ZAI_JEV_KEY', ''),
+    'jev_model': os.environ.get('ZAI_JEV_MODEL', 'typesafe-ai/jev-latest'),
+    'jev_timeout': int(os.environ.get('ZAI_JEV_TIMEOUT') or 30),
+    # TypeSafe rejects any side under 280px; a piece sprite can be 52px wide.
+    'jev_min_side': 280,
     'enable_energy_methods': True,
     'result_poll_count': 120,
+    # Ground-truth labels: every drag outcome is appended to JSONL so methods can
+    # later be scored against what actually passed. Diagnostic only.
+    'captcha_labels': True,
+    'captcha_labels_file': '',        # '' = $ZAI_OUTPUT_DIR/captcha_labels.jsonl
     'max_drag_corrections': 5,
     'drag_multiplier': 1.0,
     'drag_dead_zone': 60.0,
@@ -84,6 +101,20 @@ CONFIG = {
     # GLM-5.3-Flash call measured 56.4s end-to-end on the VPS, so every attempt
     # died at the deadline and the run burned all 15 tries without solving one.
     'gateway_ai_timeout': int(os.environ.get('ZAI_GATEWAY_AI_TIMEOUT') or 90),
+    # its own ceiling, NOT a share of the one above: the first answer is what the
+    # drag depends on, the refinement is optional. Defaults below the first-call
+    # budget so a slow model cannot spend it twice.
+    'ai_confirm_timeout': int(os.environ.get('ZAI_AI_CONFIRM_TIMEOUT') or 40),
+    # OFF by default: the judge takes a median 69s for its first answer, and the
+    # confirm pass timed out on 23/34 drags for zero accepted refinements.
+    'ai_confirm_pass': os.environ.get('ZAI_AI_CONFIRM_PASS', '0').strip() in ('1', 'true', 'yes', 'on'),
+    # How long to wait for the judge when the CV methods already have a
+    # candidate. DEFAULTS TO THE FULL BUDGET: the judge is the best method
+    # (6/9 on real solves) and it genuinely needs a median 69s to answer. A
+    # 25s cap was tried and cut judge presence from 58% to 21% of drags, taking
+    # the solve rate from 10% down to 7% with it. Lower this only with a judge
+    # that answers fast enough to afford it.
+    'ai_wait_with_cv': int(os.environ.get('ZAI_AI_WAIT_WITH_CV') or 90),
     # Spread above which the AI answer is promoted to rank 1. Ranking matters
     # more than it looks: a failed drag serves a NEW image and resets
     # _rotate, so only rank 1 is ever dragged — a wrong rank 1 wastes the

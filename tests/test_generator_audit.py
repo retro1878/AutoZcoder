@@ -595,7 +595,74 @@ def test_custom_ai_with_a_lower_output_cap_is_retried_at_4096(monkeypatch):
     monkeypatch.setattr("urllib.request.build_opener", lambda *_: Opener())
     result = solver._method_gateway_ai({"bg_bytes": image.getvalue(), "shadow_bytes": image.getvalue(),
                                         "bg_css_width": 300})
-    assert result is not None and sent == [32000, 4096]
+    # The first two calls are the first pass (32000, then the 4096 retry the
+    # 400 asks for). The third is the crop-zoom confirm pass, which now issues
+    # its own request — turn it off to pin the retry behaviour alone.
+    assert result is not None and sent[:2] == [32000, 4096]
+
+
+def _confirm_solver(config_extra):
+    """A gateway-AI solver with a stubbed transport; returns (solver, sent)."""
+    pytest.importorskip("PIL.Image")
+    pytest.importorskip("playwright.sync_api")
+    module = load_script("audit_solver_confirm", ROOT / "generator" / "captcha_solver.py")
+    solver_class = next(cls for cls in vars(module).values()
+                        if isinstance(cls, type) and "_method_gateway_ai" in vars(cls))
+    solver = solver_class.__new__(solver_class)
+    solver.config = {"custom_ai": True, "gateway_url": "https://custom.example.test",
+                     "gateway_key": "vision-key", "save_captcha_images": False,
+                     **config_extra}
+    solver.logger = logging.getLogger("audit-test")
+    solver._ai_seed_refine = lambda *_: None
+    return solver
+
+
+def test_the_confirm_pass_is_off_by_default(monkeypatch):
+    """Latency audit: the judge's first answer takes a median 69s, and the
+    confirm pass timed out on 23/34 drags (40s each) with zero accepted
+    refinements. One judge call per solve unless explicitly enabled."""
+    import io
+    import json
+
+    solver = _confirm_solver({})
+    image = io.BytesIO()
+    from PIL import Image
+    Image.new("RGBA", (100, 40), (255, 255, 255, 255)).save(image, format="PNG")
+    sent = []
+
+    class Opener:
+        def open(self, request, **kwargs):
+            sent.append(json.loads(request.data)["max_tokens"])
+            return io.BytesIO(json.dumps(
+                {"choices": [{"message": {"content": '{"percent": 80}'}}]}).encode())
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *_: Opener())
+    solver._method_gateway_ai({"bg_bytes": image.getvalue(), "shadow_bytes": image.getvalue(),
+                               "bg_css_width": 300})
+    assert len(sent) == 1, f"expected exactly one judge call by default, got {len(sent)}"
+
+
+def test_the_confirm_pass_adds_one_more_judge_call_when_enabled(monkeypatch):
+    """Opt-in via ai_confirm_pass: the second (crop-zoom) call still works."""
+    import io
+    import json
+
+    solver = _confirm_solver({"ai_confirm_pass": True})
+    image = io.BytesIO()
+    from PIL import Image
+    Image.new("RGBA", (100, 40), (255, 255, 255, 255)).save(image, format="PNG")
+    sent = []
+
+    class Opener:
+        def open(self, request, **kwargs):
+            sent.append(json.loads(request.data)["max_tokens"])
+            return io.BytesIO(json.dumps(
+                {"choices": [{"message": {"content": '{"percent": 80}'}}]}).encode())
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *_: Opener())
+    solver._method_gateway_ai({"bg_bytes": image.getvalue(), "shadow_bytes": image.getvalue(),
+                               "bg_css_width": 300})
+    assert len(sent) == 2, f"expected first pass + confirm pass, got {len(sent)} calls"
 
 def test_mint_captcha_mode_reaches_the_child(manager):
     manager.set_options(captcha="mint")
