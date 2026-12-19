@@ -64,25 +64,34 @@ function workerCard(w, onStop, onRemove, onDetail) {
 
 function claimCard(c, onStop, onRemove) {
   const live = c.state === "running" || c.state === "starting";
-  const kind = c.kind === "500m" ? "500M" : c.kind === "start" ? "Start Plan" : "100M";
+  const kind = c.dry_run ? "Offer check" : c.kind === "500m" ? "500M" : c.kind === "start" ? "Start Plan" : "100M";
   const issued = c.result?.summary?.issued;
   const unavailable = c.result?.unavailable;
   const lines = (c.lines || []).slice(-10);
+  const offers = c.dry_run ? (c.result?.candidates || []) : [];
 
   return el("div", { class: "job job--claim" }, [
     el("div", { class: "job__head" }, [
       el("span", { class: "dot dot--" + (WORKER_TONE[c.state] || "") + (c.state === "running" ? " dot--live" : "") }),
-      el("b", { class: "job__name truncate", text: kind + " claim · " + (c.email || c.name) }),
+      el("b", { class: "job__name truncate", text: (c.dry_run ? kind : kind + " claim") + " · " + (c.email || c.name) }),
       badge(c.state, WORKER_TONE[c.state]),
       el("span", { class: "mono text-xs muted", text: c.mode || "proxy" }),
       c.proxy ? el("span", { class: "mono text-xs faint", title: c.proxy, text: trimProxy(c.proxy) }) : null,
       el("span", { class: "faint text-xs", text: (c.elapsed || 0) + "s" }),
       issued ? badge("100M issued", "warn") : unavailable ? badge("giveaway unavailable", "warn") : null,
+      !live && c.dry_run && c.result
+        ? badge(offers.length ? offers.length + " offer" + (offers.length > 1 ? "s" : "") : "no offer",
+                offers.length ? "ok" : "warn")
+        : null,
       el("span", { class: "spacer" }),
       live
         ? button({ label: "Kill", variant: "danger", onClick: () => onStop(c.name) })
         : button({ icon: "eyeOff", title: "Remove from list", variant: "quiet", onClick: () => onRemove(c.name) }),
     ]),
+    !live && c.dry_run && c.result
+      ? el("p", { class: "field__help", text: offers.length
+          ? "Would claim: " + offers.join(", ")
+          : c.result.error || "Nothing is on offer for this account right now." }) : null,
     unavailable
       ? el("p", { class: "text-warn text-sm", text:
           (c.result.error || "The giveaway is not available right now.")

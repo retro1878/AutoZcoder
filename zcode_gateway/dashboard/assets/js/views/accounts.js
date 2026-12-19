@@ -143,6 +143,14 @@ async function claimStart(id, mode) {
   } catch (e) { toast("claim_start: " + e.message, "err"); }
 }
 
+async function claimCheck(id) {
+  try {
+    const r = await api.post("/admin/accounts/" + encodeURIComponent(id) + "/claim_check");
+    if (r?.error) toast(r.error, "err");
+    else toast("Offer check queued — the answer appears in Generator", "ok");
+  } catch (e) { toast("claim_check: " + e.message, "err"); }
+}
+
 async function purgeDrained(reload) {
   const ok = await confirmDialog({
     title: "Purge unusable accounts?",
@@ -396,6 +404,10 @@ function render(root, accounts, pool, reload, signal, actions, campaign = {}, mo
           disabled: !a.has_password, onClick: () => copyAccountPassword(a.id) }),
         button({ icon: "refresh", title: "Reload token", onClick: () => accountAction("refresh", a.id, reload) }),
         button({ icon: "chart", title: "Check quotas", onClick: () => accountAction("balance", a.id, reload) }),
+        button({ icon: "eye", title: campaignOpen
+                 ? "Check what a claim would get (claims nothing; reads the marketing feed once)"
+                 : "Locked until the Weekend Build window opens", disabled: !campaignOpen,
+                 onClick: () => claimCheck(a.id) }),
         button({ icon: "bolt", title: claimTitle("proxy"), disabled: !campaignOpen,
                  onClick: () => claimStart(a.id, "proxy") }),
         button({ icon: "terminal", title: claimTitle("direct"), disabled: !campaignOpen,

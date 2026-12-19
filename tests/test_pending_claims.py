@@ -1,6 +1,6 @@
 """Pending claims list: one-account claim, password copy, and the exits route."""
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -45,6 +45,32 @@ def test_single_claim_passes_the_route(client):
     c.post('/admin/claims/pending/claim', json={"email": "a@x.sbs", "mode": "exits"})
     mgr.start_claim_start.assert_called_once_with("a@x.sbs", "exits")
     assert c.post('/admin/claims/pending/claim', json={"email": "nope@x.sbs"}).status_code == 404
+
+
+def test_account_claim_never_goes_direct_when_the_config_forbids_it(client, monkeypatch):
+    """The ⚡ button asked for a proxy and left from the server's own IP when
+    the pool had nothing. claims.allow_direct_fallback: false ends that."""
+    c, mgr = client
+    state = c.app.state.app_state
+    account = SimpleNamespace(email='pool@x.sbs')
+    monkeypatch.setattr(state.pool, 'find', AsyncMock(return_value=account))
+    state.cfg.claims.allow_direct_fallback = False
+    assert c.post('/admin/accounts/acc-1/claim_start', json={"mode": "proxy"}).status_code == 200
+    assert mgr.start_claim_start.call_args.kwargs['allow_direct_fallback'] is False
+    state.cfg.claims.allow_direct_fallback = True
+    c.post('/admin/accounts/acc-1/claim_start', json={"mode": "proxy"})
+    assert mgr.start_claim_start.call_args.kwargs['allow_direct_fallback'] is True
+
+
+def test_offer_check_runs_a_dry_claim(client, monkeypatch):
+    c, mgr = client
+    state = c.app.state.app_state
+    monkeypatch.setattr(state.pool, 'find', AsyncMock(
+        side_effect=lambda aid: SimpleNamespace(email='pool@x.sbs') if aid == 'acc-1' else None))
+    assert c.post('/admin/accounts/acc-1/claim_check').status_code == 200
+    mgr.start_claim_start.assert_called_once_with('pool@x.sbs', 'direct',
+                                                  allow_direct_fallback=True, dry_run=True)
+    assert c.post('/admin/accounts/missing/claim_check').status_code == 404
 
 
 def test_claim_mode():

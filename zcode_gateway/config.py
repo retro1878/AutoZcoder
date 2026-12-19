@@ -473,6 +473,10 @@ class ClaimsConfig(BaseModel):
     # campaign_gate = false to keep them live all week.
     campaign_utc_offset_hours: float = Field(default=8.0, ge=-12.0, le=14.0)
     campaign_gate: bool = True
+    # "proxy" is a request, not a promise: when no pool proxy passes its live
+    # test the claim used to leave from this machine's own IP without saying
+    # so. Off = the claim fails visibly instead ("run a proxy scan first").
+    allow_direct_fallback: bool = True
 
 
 class ReputationConfig(BaseModel):

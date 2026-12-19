@@ -84,6 +84,27 @@ def test_no_proxy_and_no_fallback_fails_the_job_visibly(tmp_path, monkeypatch):
     assert any("no usable proxy" in ln for ln in job.lines) and not job.alive()
 
 
+def test_offer_check_adds_dry_run_and_claims_nothing_even_on_a_dead_pool(tmp_path, monkeypatch):
+    mgr = _mgr(tmp_path)
+    started = []
+    monkeypatch.setattr(mgr, "_proxy_for_claim", lambda *a, **k: "")      # the pool is empty
+    seq = [True]
+    monkeypatch.setattr(mgr.checker, "alive", lambda: seq.pop(0) if seq else False)
+    monkeypatch.setattr(ClaimJob, "start", lambda self: started.append((self.mode, self.argv)))
+    res = mgr.start_claim_start("g@x.me", "proxy", allow_direct_fallback=False, dry_run=True)
+    job = mgr.claims[res["started"]]
+    assert _wait(lambda: started) and job.state == "starting"
+    mode, argv = started[0]
+    assert mode == "direct" and "--direct" in argv and "--dry-run" in argv
+    assert job.to_public()["dry_run"] is True
+    # a real claim with the same settings must still refuse the direct IP
+    started.clear()
+    res = mgr.start_claim_start("h@x.me", "proxy", allow_direct_fallback=False)
+    job = mgr.claims[res["started"]]
+    assert _wait(lambda: job.state == "failed") and started == []
+    assert job.to_public()["dry_run"] is False
+
+
 def test_500m_claim_never_waits_for_playwright_but_100m_does(tmp_path, monkeypatch):
     mgr = _mgr(tmp_path)
     monkeypatch.setattr(mgr, "_ensure_display", lambda **kw: "")

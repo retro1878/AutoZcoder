@@ -771,7 +771,34 @@ async def claim_start_plan(request: Request, account_id: str,
     mgr = _generator(request)
     if mgr is None:
         raise HTTPException(status_code=400, detail="generator manager unavailable")
-    return await asyncio.to_thread(mgr.start_claim_start, email, mode)
+    claims_cfg = getattr(get_state(request).cfg, "claims", None)
+    allow_direct = bool(getattr(claims_cfg, "allow_direct_fallback", True))
+    return await asyncio.to_thread(mgr.start_claim_start, email, mode,
+                                   allow_direct_fallback=allow_direct)
+
+
+@router.post("/accounts/{account_id}/claim_check")
+async def claim_check(request: Request, account_id: str,
+                      body: dict = Body(default={}),
+                      key: str = Depends(admin_key)) -> dict:
+    """Which plans a claim would get for this account right now, without
+    claiming. Reads the same feeds a claim does, so the answer is the claim's;
+    the marketing feed is impression-deduped, so this spends that one read."""
+    state = get_state(request)
+    account = await state.pool.find(account_id)
+    if account is None:
+        raise HTTPException(status_code=404, detail="account not found")
+    email = (account.email or "").strip().lower()
+    if not email:
+        raise HTTPException(status_code=400, detail="account has no email on file")
+    from .api_dash import _generator
+    mgr = _generator(request)
+    if mgr is None:
+        raise HTTPException(status_code=400, detail="generator manager unavailable")
+    claims_cfg = getattr(state.cfg, "claims", None)
+    allow_direct = bool(getattr(claims_cfg, "allow_direct_fallback", True))
+    return await asyncio.to_thread(mgr.start_claim_start, email, _claim_mode(body, "direct"),
+                                   allow_direct_fallback=allow_direct, dry_run=True)
 
 
 @router.post("/accounts/{account_id}/claim500m")

@@ -1917,9 +1917,10 @@ class ClaimJob:
     def __init__(self, name: str, email: str, mode: str, proxy: str,
                  gen_dir: Path, python_exe: str, invite_code: str,
                  data_dir: Path | None = None, kind: str = "start", child_env=None,
-                 ticket_pool: "CaptchaTicketPool | None" = None):
+                 ticket_pool: "CaptchaTicketPool | None" = None, dry_run: bool = False):
         self.name, self.email, self.mode, self.proxy = name, email, mode, proxy
         self.kind = kind if kind in ("100m", "500m", "start") else "start"
+        self.dry_run = dry_run
         self.gen_dir = Path(gen_dir)
         self.data_dir = Path(data_dir) if data_dir else self.gen_dir / "output"
         self.python_exe = python_exe
@@ -1955,6 +1956,8 @@ class ClaimJob:
             argv.append("--direct")
         elif self.proxy:
             argv += ["--proxy", self.proxy]
+        if self.dry_run:
+            argv.append("--dry-run")
         return argv
 
     def set_route(self, mode: str, proxy: str) -> None:
@@ -2035,7 +2038,7 @@ class ClaimJob:
         if isinstance(res, dict):
             res = {k: v for k, v in res.items() if k != "_claim_jwt"}
         return {"name": self.name, "email": self.email, "mode": self.mode,
-                "kind": self.kind,
+                "kind": self.kind, "dry_run": self.dry_run,
                 "proxy": re.sub(r"//[^/]*@", "//", self.proxy) if self.proxy else "", "state": self.state,
                 "elapsed": int((self.finished or time.time()) - self.started) if self.started else 0,
                 "result": res,
@@ -5607,7 +5610,7 @@ class GeneratorManager:
     # ---- per-account 100M claims (Accounts tab) ------------------------------ #
 
     def _launch_claim(self, kind: str, email: str, mode: str,
-                      allow_direct_fallback: bool = True) -> dict:
+                      allow_direct_fallback: bool = True, dry_run: bool = False) -> dict:
         if kind == "100m":
             display_error = self._ensure_display(interactive=True)
             if display_error:
@@ -5615,10 +5618,10 @@ class GeneratorManager:
         with self._lock:
             if self._closed.is_set():
                 return {"error": "generator is shut down"}
-            return self._queue_claim(kind, email, mode, allow_direct_fallback)
+            return self._queue_claim(kind, email, mode, allow_direct_fallback, dry_run)
 
     def _queue_claim(self, kind: str, email: str, mode: str,
-                     allow_direct_fallback: bool = True) -> dict:
+                     allow_direct_fallback: bool = True, dry_run: bool = False) -> dict:
         """Queue one claim job and return AT ONCE.
 
         Picking a verified proxy can take minutes (live probes, a busy checker).
@@ -5641,7 +5644,8 @@ class GeneratorManager:
             name += "x"
         job = ClaimJob(name, email, mode, "", self.gen_dir, self.python_exe,
                        self._invite_code, data_dir=self.data_dir, kind=kind,
-                       child_env=self._child_env(), ticket_pool=self._captcha_tickets)
+                       child_env=self._child_env(), ticket_pool=self._captcha_tickets,
+                       dry_run=dry_run)
         job._internal_token = self.internal_token
         job.on_exit = self._claim_done
         job.lines.append({"proxy": "looking for a verified proxy…",
@@ -5729,7 +5733,9 @@ class GeneratorManager:
                     except Exception:
                         log.exception("claim: auto-recheck failed")
                 if not proxy:
-                    if not allow_direct_fallback:
+                    # the offer check claims nothing, so it may read from the
+                    # direct IP even where a claim may not leave from it
+                    if not allow_direct_fallback and not job.dry_run:
                         job.fail("no usable proxy in the pool (run a proxy scan first)")
                         return
                     job.lines.append("no verified proxy available — falling back to the DIRECT IP")
@@ -5769,13 +5775,16 @@ class GeneratorManager:
         return self._launch_claim("500m", email, mode, allow_direct_fallback)
 
     def start_claim_start(self, email: str, mode: str = "proxy",
-                          allow_direct_fallback: bool = True) -> dict:
+                          allow_direct_fallback: bool = True, dry_run: bool = False) -> dict:
         """Claim the Start Plan from the billing preview for one account.
 
         Runs generator/claim_start.py (device_login -> app activity ->
         billing/preview -> billing/claim -> billing/balance). Pure HTTP: no
-        browser and no Playwright, unlike the 100M invite claim."""
-        return self._launch_claim("start", email, mode, allow_direct_fallback)
+        browser and no Playwright, unlike the 100M invite claim.
+        dry_run stops after the preview: what would be claimed, without
+        spending the one-shot claim or the impression-deduped marketing feed
+        (it still reads that feed once, as a claim would)."""
+        return self._launch_claim("start", email, mode, allow_direct_fallback, dry_run)
 
     def socks_ready_count(self) -> int:
         """Live socks count for the claim health badge (cheap heuristic:
