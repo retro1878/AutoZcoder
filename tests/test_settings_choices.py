@@ -122,6 +122,8 @@ def test_every_editable_setting_round_trips(tmp_path, monkeypatch):
     cfg, conf, app = _client(tmp_path, monkeypatch)
     values = {
         "server.host": "localhost", "server.port": 18788,
+        "server.allow_direct": False,
+        "notify.webhook_url": "https://hook.example/t", "notify.min_level": "error",
         "pool.strategy": "round_robin", "pool.min_balance_micro": 2,
         "pool.refresh_lead_seconds": 90, "pool.cooldown_seconds": 12,
         "pool.allow_token_refresh": False,
@@ -152,10 +154,14 @@ def test_every_editable_setting_round_trips(tmp_path, monkeypatch):
         assert result.status_code == 200, result.json()
         # Tray behaviour is read live by the desktop shell; nothing to restart.
         assert result.json()["restart_required"]
-        assert client.get("/admin/dash/settings", headers=headers).json()["values"] == values
+        shown = client.get("/admin/dash/settings", headers=headers).json()["values"]
+        # the webhook URL is a secret: the GET never carries it, the file does
+        assert shown == {**values, "notify.webhook_url": ""}
+        assert client.get("/admin/dash/settings", headers=headers).json()["notify_hint"] == "…ok.example/t"
         for invalid in ({"server.port": 1.5}, {"logging.capture": []}, {"accounts.dir": " "},
                         {"upstream.timeout_read": -1}, {"upstream.max_attempts": 0},
-                        {"models.pacing.min_gap_ms": 200}, {"desktop.close_to_tray": "maybe"}):
+                        {"models.pacing.min_gap_ms": 200}, {"desktop.close_to_tray": "maybe"},
+                        {"notify.webhook_url": "ftp://hook.example"}):
             assert client.put("/admin/dash/settings", headers=headers,
                               json={"values": invalid}).status_code == 400
     effective = load_config(conf).model_dump()

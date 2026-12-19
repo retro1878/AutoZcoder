@@ -44,7 +44,81 @@ async def list_models(request: Request, key: str = Depends(client_key)) -> dict:
     state = get_state(request)
     if state.catalog is not None:
         await state.catalog.refresh_if_due()
-    return {"object": "list", "data": state.registry.catalogue()}
+    data = state.registry.catalogue()
+    if state.kilo is not None:
+        try:
+            await state.kilo.refresh_catalog(state.kilo_http)
+        except Exception:
+            pass                      # the ZCode list must still answer
+        data = data + state.kilo.catalogue()
+    return {"object": "list", "data": data}
+
+
+async def _kilo_chat(state, body: dict[str, Any]):
+    """Pass a `kilo/` model straight through. Returns a Response, or None when
+    the model is not Kilo's (the caller then takes the ZCode path)."""
+    kilo = state.kilo
+    if kilo is None or not kilo.is_kilo(body.get("model")):
+        return None
+    model = body["model"]
+    if not kilo.knows(model):
+        try:
+            await kilo.refresh_catalog(state.kilo_http)
+        except Exception as exc:
+            return _error_response(502, "kilo_unavailable", f"Kilo catalog unreachable: {exc}")
+        if not kilo.knows(model):
+            return _error_response(404, "model_not_found", f"unknown Kilo model: {model}")
+    wait = kilo.limited()
+    if wait:
+        return _error_response(429, "free_allowance_reached",
+                               "Kilo's free allowance for this address is spent",
+                               {"retry_after": wait})
+    upstream = {k: v for k, v in body.items() if not k.startswith("_")}
+    upstream["model"] = kilo.upstream_id(model)
+    upstream.pop("stream_options", None)      # Kilo rejects unknown fields on some models
+    wants_stream = bool(body.get("stream", False))
+    upstream["stream"] = wants_stream
+    if wants_stream:
+        # the request opens before the response starts (a failure must still
+        # be a status code), then the upstream frames are relayed as they come
+        req = state.kilo_http.build_request("POST", kilo.base + "/chat/completions",
+                                            json=upstream, headers=kilo.headers())
+        try:
+            upstream_resp = await state.kilo_http.send(req, stream=True)
+        except Exception as exc:
+            return _error_response(502, "kilo_unavailable", f"Kilo unreachable: {type(exc).__name__}")
+        if upstream_resp.status_code >= 400:
+            try:
+                raw = await upstream_resp.aread()
+                err_body = json.loads(raw) if raw else {}
+            except ValueError:
+                err_body = {}
+            await upstream_resp.aclose()
+            status, code, message = kilo.translate_error(upstream_resp.status_code, err_body)
+            if status == 429 and code == "free_allowance_reached":
+                kilo.note_limit()
+            return _error_response(status, code, message)
+        kilo.note_success()
+        return StreamingResponse(upstream_resp.aiter_raw(),
+                                 media_type="text/event-stream", headers=SSE_HEADERS,
+                                 background=BackgroundTask(upstream_resp.aclose))
+    try:
+        r = await state.kilo_http.post(kilo.base + "/chat/completions",
+                                       json=upstream, headers=kilo.headers())
+    except Exception as exc:
+        return _error_response(502, "kilo_unavailable", f"Kilo unreachable: {type(exc).__name__}")
+    if r.status_code >= 400:
+        try:
+            err_body = r.json()
+        except ValueError:
+            err_body = {}
+        status, code, message = kilo.translate_error(r.status_code, err_body)
+        if status == 429 and code == "free_allowance_reached":
+            kilo.note_limit()
+        extra = {"retry_after": kilo.limited()} if kilo.limited() else None
+        return _error_response(status, code, message, extra)
+    kilo.note_success()
+    return JSONResponse(r.json(), status_code=r.status_code)
 
 
 @router.get("/models")
@@ -79,6 +153,10 @@ async def chat_completions(
         return _error_response(400, "invalid_request_error",
                                "'messages' is required and must be a non-empty "
                                "list of message objects")
+
+    kilo = getattr(state, "kilo", None)
+    if kilo is not None and kilo.is_kilo(body.get("model")):
+        return await _kilo_chat(state, body)
 
     requested = body.get("model")
     upstream_model = state.registry.route(requested, "openai")

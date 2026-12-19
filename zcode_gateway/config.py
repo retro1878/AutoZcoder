@@ -309,6 +309,18 @@ class AccountsConfig(BaseModel):
     purge_suspended: bool = False
 
 
+class KiloConfig(BaseModel):
+    """Kilo Free: anonymous OpenAI-compatible upstream (see kilo.py).
+
+    Free models only; the allowance is per network address. Off by default
+    so nothing changes for an install that never asks for a `kilo/` model."""
+    enabled: bool = False
+    base_url: str = "https://api.kilo.ai/api/gateway/v1"
+    api_key: str = ""                    # optional: unlocks the paid models
+    catalog_ttl_s: int = Field(default=3600, ge=60)
+    timeout_s: int = Field(default=300, ge=1)
+
+
 class AutoFreeFallbackConfig(BaseModel):
     enabled: bool = False
     chain: list[str] = Field(default_factory=lambda: [DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL])
@@ -514,6 +526,7 @@ class ReputationConfig(BaseModel):
 class Config(BaseModel):
     server: ServerConfig = Field(default_factory=ServerConfig)
     upstream: UpstreamConfig = Field(default_factory=UpstreamConfig)
+    kilo: KiloConfig = Field(default_factory=KiloConfig)
     pool: PoolConfig = Field(default_factory=PoolConfig)
     accounts: AccountsConfig = Field(default_factory=AccountsConfig)
     models: ModelsConfig = Field(default_factory=ModelsConfig)

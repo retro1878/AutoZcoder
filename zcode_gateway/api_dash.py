@@ -356,6 +356,7 @@ async def dash_settings(request: Request, key: str = Depends(admin_key)) -> dict
             "logging": cfg.logging.model_dump(),
             "models": cfg.models.model_dump(),
             "update": cfg.update.model_dump(),
+            "notify": cfg.notify.model_dump(exclude={"webhook_url"}),
             "desktop": cfg.desktop.model_dump(),
         },
         "admin_key": cfg.server.admin_key,

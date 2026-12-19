@@ -20,6 +20,7 @@ from .api_anthropic import router as anthropic_router
 from .api_dash import router as dash_router
 from .api_health import router as health_router
 from .api_openai import router as openai_router
+from .api_responses import router as responses_router
 from .config import Config, load_config
 from .logbuffer import LogBuffer
 from .model_catalog import ModelCatalog
@@ -134,6 +135,11 @@ async def lifespan(app: FastAPI):
     # pool + relay events (drained, DEAD, expiring, cooled) feed the bell
     pool.attach_notifications(app.state.app_state.notifications)
     relay_manager._notify = app.state.app_state.notifications
+    if cfg.kilo.enabled:
+        import httpx as _httpx
+        from .kilo import Kilo
+        app.state.app_state.kilo = Kilo(cfg.kilo)
+        app.state.app_state.kilo_http = _httpx.AsyncClient(timeout=cfg.kilo.timeout_s)
     if cfg.notify.webhook_url:
         app.state.app_state.notifications.configure_webhook(
             cfg.notify.webhook_url, cfg.notify.min_level)
@@ -213,6 +219,8 @@ async def lifespan(app: FastAPI):
             except Exception:
                 log.exception("generator shutdown failed")
         relay_manager._health_stop.set()
+        if app.state.app_state.kilo_http is not None:
+            await app.state.app_state.kilo_http.aclose()
         login = getattr(app.state.app_state, "device_login", None)
         if login is not None and getattr(login, "_task", None) is not None:
             login.cancel()
@@ -346,6 +354,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     # dual-dialect surfaces
     app.include_router(openai_router)        # /v1/chat/completions, /v1/completions, /v1/models
+    app.include_router(responses_router)     # /v1/responses
     app.include_router(anthropic_router)     # /v1/messages, /v1/messages/count_tokens
     app.include_router(admin_router)         # /admin/*
     app.include_router(dash_router)          # /dash + /admin/dash/*
