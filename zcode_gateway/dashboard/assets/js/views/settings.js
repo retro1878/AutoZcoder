@@ -17,6 +17,14 @@ const SECTIONS = [
      "“This computer only” is safest. Choose “Everyone on my network” only if other devices should use the gateway; they still need a client key."],
     ["server.port", "int", "Port",
      "The port the gateway and this dashboard listen on.", { min: 1, max: 65535 }],
+    ["server.allow_direct", "bool", "Allow the server's own IP for the generator",
+      "On: a claim with no working proxy leaves from this server's address, and signups may pick “My network”. Off: both refuse instead — a claim fails with “direct is switched off”, and “My network” is not offered. Chat requests are not affected. Applies immediately."],
+  ]},
+  { id: "notify", title: "Notifications", desc: "Have the gateway reach you, not only its own bell.", rows: [
+    ["notify.webhook_url", "text", "Webhook URL",
+      "Each warning or error is POSTed here as JSON ({title, message, level}). Telegram, Discord and Slack incoming-webhook style URLs all work. Saved on the server only; the saved value is never shown again — leave blank to keep it, or paste a new one to replace it.", { secret: true }],
+    ["notify.min_level", "enum", "Send from this level",
+      "The bell always shows everything; this decides what leaves the box."],
   ]},
   { id: "accounts", title: "Accounts", desc: "Where the gateway finds the Zcode accounts it uses.", rows: [
     ["accounts.source", "enum", "Where accounts come from",
@@ -200,9 +208,11 @@ export async function mount({ root, signal }) {
     const numeric = kind === "int" || kind === "float";
     const input = el("input", {
       class: "input" + (numeric ? "" : " input--mono"),
-      type: numeric ? "number" : "text",
-      value: cur ?? "",
+      type: numeric ? "number" : (o.secret ? "password" : "text"),
+      value: o.secret ? "" : (cur ?? ""),
       spellcheck: false,
+      autocomplete: o.secret ? "off" : null,
+      placeholder: o.secret && data?.notify_hint ? "saved " + data.notify_hint : null,
       "aria-label": o.label,
       min: o.min, max: o.max,
       step: kind === "float" ? "any" : (numeric ? "1" : null),
@@ -227,7 +237,14 @@ export async function mount({ root, signal }) {
         ]),
         help ? el("p", { class: "field__help", text: help }) : null,
       ]),
-      el("div", { class: "setting__control" }, control(path, kind, o)),
+      el("div", { class: "setting__control" }, [control(path, kind, o),
+        // a blank save keeps the stored URL (the field starts empty), so the
+        // test can be fired without touching the value
+        path === "notify.webhook_url" ? button({
+          label: "Send test", size: "sm", onClick: async () => {
+            try { await api.post("/admin/dash/notifications/test"); toast("Test sent", "ok"); }
+            catch (e) { toast(e.message, "err"); }
+          } }) : null]),
     ]);
   }
 

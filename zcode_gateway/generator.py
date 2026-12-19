@@ -2154,6 +2154,9 @@ class GeneratorManager:
         self.local_subs = Subscriptions(self.data_dir)
         # per run: check every exit on AbuseIPDB right before a signup uses it
         self.reputation_check = False
+        # server.allow_direct (gateway config): False = no claim may fall back
+        # to this machine's IP and no signup may pick "My network"
+        self.allow_direct = True
         # Prefetched claim tickets (0 = off): the minter thread lives as long
         # as this manager, so it is stopped with the gateway.
         self._captcha_tickets = CaptchaTicketPool(
@@ -4980,12 +4983,37 @@ class GeneratorManager:
             return {"total": 0, "active": 0, "ready": False}
 
     def _cleanup_layout(self) -> None:
-        """Create output folders; legacy paths remain readable by their consumers."""
+        """Create output folders; legacy paths remain readable by their consumers.
+        Prunes the two folders that grow per attempt so the disk cannot fill."""
         try:
             for relative in ("results", "screenshots", "profiles", "logs/workers"):
                 (self.data_dir / relative).mkdir(parents=True, exist_ok=True)
+            for relative in ("screenshots", "logs/workers"):
+                self._prune_dir(self.data_dir / relative, self.ARTIFACT_KEEP)
         except OSError:
             log.debug("could not create generator output folders", exc_info=True)
+
+    ARTIFACT_KEEP = 200
+
+    @classmethod
+    def _prune_dir(cls, folder: Path, keep: int) -> int:
+        """Delete the oldest files in `folder` beyond `keep`. Returns the count
+        removed. Only files: a subfolder here is not ours to judge."""
+        try:
+            files = [p for p in folder.iterdir() if p.is_file()]
+        except OSError:
+            return 0
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        removed = 0
+        for path in files[keep:]:
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                log.debug("could not prune %s", path, exc_info=True)
+        if removed:
+            log.info("pruned %d old file(s) from %s", removed, folder)
+        return removed
 
     def start_workers_checked(self, count: int = 1, emit=print) -> dict:
         """start_workers, but with a guaranteed Playwright setup first
@@ -5267,7 +5295,8 @@ class GeneratorManager:
 
     def _source_exits(self, source: str, ignore_country: bool = False) -> list[dict]:
         if source == "direct":
-            return [{"source": "direct", "label": "My network"}]
+            # the gateway's Direct-off switch: offer no direct exit at all
+            return [{"source": "direct", "label": "My network"}] if self.allow_direct else []
         if source == "pin":
             return [{"source": "pin", "label": "Pinned proxy"}] if self.pin_proxy else []
         if source == "pool":
@@ -5737,6 +5766,10 @@ class GeneratorManager:
                     # direct IP even where a claim may not leave from it
                     if not allow_direct_fallback and not job.dry_run:
                         job.fail("no usable proxy in the pool (run a proxy scan first)")
+                        return
+                    if not self.allow_direct and not job.dry_run:
+                        job.fail("direct is switched off on this gateway "
+                                 "(server.allow_direct: false)")
                         return
                     job.lines.append("no verified proxy available — falling back to the DIRECT IP")
                     mode = "direct"

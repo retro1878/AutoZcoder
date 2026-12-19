@@ -134,6 +134,9 @@ async def lifespan(app: FastAPI):
     # pool + relay events (drained, DEAD, expiring, cooled) feed the bell
     pool.attach_notifications(app.state.app_state.notifications)
     relay_manager._notify = app.state.app_state.notifications
+    if cfg.notify.webhook_url:
+        app.state.app_state.notifications.configure_webhook(
+            cfg.notify.webhook_url, cfg.notify.min_level)
 
     # release feed: one GitHub call on startup, then every interval; the
     # dashboard polls this cache, never GitHub directly
@@ -180,6 +183,9 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(tokens.refresh_loop(), name="token-refresh"),
         asyncio.create_task(update_loop(), name="update-check"),
     ]
+    if cfg.notify.webhook_url:
+        tasks.append(asyncio.create_task(
+            _notify_status_loop(app.state.app_state), name="notify-status"))
     if cfg.update.zcode_watch:
         tasks.append(asyncio.create_task(zcode_watch_loop(), name="zcode-release-watch"))
     if cfg.pool.balance_poll_seconds > 0:
@@ -237,6 +243,30 @@ def _norm_netloc(netloc: str, scheme: str) -> str:
         if (scheme or "").lower() == sch and netloc.endswith(port):
             return netloc[: -len(port)]
     return netloc
+
+
+async def _notify_status_loop(state) -> None:
+    """One line out of band when the pool flips between serving and not.
+    Polls every 30 s; says nothing while the state holds, so a quiet box
+    stays quiet."""
+    center = state.notifications
+    up: bool | None = None
+    await asyncio.sleep(30.0)
+    while True:
+        try:
+            snap = await state.pool.snapshot()
+            now_up = int(snap.get("ready") or 0) > 0
+            if up is not None and now_up != up:
+                center.deliver("Pool recovered" if now_up else "No account ready",
+                               f"{snap.get('ready', 0)} of {snap.get('accounts', 0)} "
+                               "accounts ready to serve"
+                               if now_up else "Every account is drained, cooling or dead; "
+                               "requests will fail until one recovers",
+                               "success" if now_up else "error")
+            up = now_up
+        except Exception:
+            log.exception("notify status tick failed")
+        await asyncio.sleep(30.0)
 
 
 def create_app(cfg: Config | None = None) -> FastAPI:

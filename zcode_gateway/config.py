@@ -113,6 +113,11 @@ class ServerConfig(BaseModel):
     #     a proxy with no auth on a public interface is an open relay.
     allow_remote_admin: bool = False
     expose_ops: bool = False
+    # Off = nothing this gateway starts may leave from this machine's own IP:
+    # a claim with no proxy fails instead of going direct, and a signup never
+    # picks "My network". Chat requests still use the server's address — this
+    # is about the generator, the only part with somewhere else to go.
+    allow_direct: bool = True
     # Built-in HTTPS: when both are set the gateway terminates TLS itself, so a
     # VPS needs no reverse proxy (nginx/Caddy) in front of it.
     tls_cert: str = ""
@@ -479,6 +484,15 @@ class ClaimsConfig(BaseModel):
     allow_direct_fallback: bool = True
 
 
+class NotifyConfig(BaseModel):
+    """Send bell events to a webhook so the box can reach you.
+
+    The URL is a secret: it is edited in Settings but never echoed back whole."""
+    webhook_url: str = ""
+    # lowest level that leaves the box; the bell itself always shows every level
+    min_level: str = "warning"
+
+
 class ReputationConfig(BaseModel):
     """AbuseIPDB check over the proxy pool (Proxy pool page).
 
@@ -509,6 +523,7 @@ class Config(BaseModel):
     store: StoreConfig = Field(default_factory=StoreConfig)
     update: UpdateConfig = Field(default_factory=UpdateConfig)
     reputation: ReputationConfig = Field(default_factory=ReputationConfig)
+    notify: NotifyConfig = Field(default_factory=NotifyConfig)
     desktop: DesktopConfig = Field(default_factory=DesktopConfig)
 
     # resolved absolute paths (filled by load())

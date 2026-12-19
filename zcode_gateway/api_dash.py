@@ -47,6 +47,7 @@ DASH_DIR = _dash_dir()
 # is read-only from the UI — keeps credentials and upstream URLs out of it.
 _EDITABLE = {
     "server.host": str, "server.port": int,
+    "server.allow_direct": bool,
     "pool.strategy": str, "pool.min_balance_micro": int,
     "pool.refresh_lead_seconds": int, "pool.cooldown_seconds": int,
     "pool.allow_token_refresh": bool,
@@ -72,6 +73,7 @@ _EDITABLE = {
     "models.pacing.min_gap_ms": int,
     "models.pacing.max_gap_ms": int,
     "update.enabled": bool, "update.interval_hours": float,
+    "notify.webhook_url": str, "notify.min_level": str,
     "desktop.close_to_tray": bool, "desktop.minimize_to_tray": bool,
 }
 
@@ -109,6 +111,11 @@ _CHOICES: dict[str, list[tuple[str, str, str]]] = {
         ("round_robin", "Take turns", "Rotate through the accounts in order"),
         ("least_recently_used", "Longest idle first", "Pick the account that has rested the longest"),
         ("quota_aware", "Most quota left", "Prefer the account with the most remaining quota for that model"),
+    ],
+    "notify.min_level": [
+        ("info", "Everything", "Every bell event, including routine ones"),
+        ("warning", "Warnings and errors", "Blocks, drained accounts, pool empty, generator failures"),
+        ("error", "Errors only", "Only what stopped working"),
     ],
     "models.default_effort": [
         ("low", "Low", "Fastest answers, least reasoning"),
@@ -332,9 +339,15 @@ async def dash_settings(request: Request, key: str = Depends(admin_key)) -> dict
             cur = cur.get(part)
         return default if cur is None else cur
 
+    values = {k: _flat(k) for k in sorted(_EDITABLE)}
+    # the webhook URL carries the secret in its path: never send it whole.
+    # The UI keeps an empty field for it and only sends when edited.
+    webhook = values.get("notify.webhook_url") or ""
+    values["notify.webhook_url"] = ""
     return {
         "config_path": str(cfg_path) if cfg_path else "",
-        "values": {k: _flat(k) for k in sorted(_EDITABLE)},
+        "values": values,
+        "notify_hint": ("…" + webhook[-12:]) if webhook else "",
         "effective": {
             "server": cfg.server.model_dump(exclude={"client_keys", "admin_key"}),
             "pool": cfg.pool.model_dump(),
@@ -440,6 +453,9 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
         if dotted == "server.port" and val == 0:
             raise HTTPException(status_code=400,
                                 detail="server.port 0 (random) is not supported by the dashboard")
+        if dotted == "notify.webhook_url" and val.strip() and not val.lower().startswith(("http://", "https://")):
+            raise HTTPException(status_code=400,
+                                detail="notify.webhook_url must start with http:// or https://")
         cur = raw
         parts = dotted.split(".")
         for part in parts[:-1]:
@@ -488,14 +504,26 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
     if "accounts.purge_suspended" in values:
         # Read when Purge drained runs, so no restart.
         state.cfg.accounts.purge_suspended = validated.accounts.purge_suspended
+    if any(k.startswith("notify.") for k in values):
+        # Delivery is configured on the live bell, so no restart.
+        state.cfg.notify = validated.notify
+        state.notifications.configure_webhook(validated.notify.webhook_url,
+                                              validated.notify.min_level)
+    if "server.allow_direct" in values:
+        # Read on every claim and signup, so no restart.
+        state.cfg.server.allow_direct = validated.server.allow_direct
+        generator = getattr(state, "generator", None)
+        if generator is not None:
+            generator.allow_direct = validated.server.allow_direct
     # The Windows shell holds this instance, so update it in place.
     for name in ("close_to_tray", "minimize_to_tray"):
         if f"desktop.{name}" in values:
             setattr(state.cfg.desktop, name, getattr(validated.desktop, name))
     return {"changed": changed, "restart_required": any(
         k not in ("pool.strategy", "models.default_effort", "models.force_default",
-                  "pool.allow_token_refresh", "accounts.purge_suspended")
-        and not k.startswith(("desktop.", "models.glm54_reasoning.")) for k in changed)}
+                  "pool.allow_token_refresh", "accounts.purge_suspended",
+                  "server.allow_direct")
+        and not k.startswith(("desktop.", "models.glm54_reasoning.", "notify.")) for k in changed)}
 
 
 @router.post("/admin/dash/import")
@@ -962,6 +990,21 @@ async def dash_notifications_clear(request: Request,
     return {"ok": True}
 
 
+@router.post("/admin/dash/notifications/test")
+async def dash_notifications_test(request: Request,
+                                  key: str = Depends(admin_key)) -> dict:
+    """Send one message through the configured webhook and say whether it
+    left the box. Forced past min_level so a test is never suppressed."""
+    state = get_state(request)
+    if not state.cfg.notify.webhook_url:
+        raise HTTPException(status_code=400, detail="no webhook configured")
+    ok = state.notifications.deliver("Test notification",
+                                     "Webhook delivery from zcode gateway works.", "info")
+    if not ok:
+        raise HTTPException(status_code=503, detail="webhook outbox is full; retry shortly")
+    return {"ok": True}
+
+
 @router.get("/admin/dash/server")
 async def dash_server(request: Request, key: str = Depends(admin_key)) -> dict:
     """Server + config info the dashboard header and Settings tab need."""
@@ -984,6 +1027,9 @@ async def dash_server(request: Request, key: str = Depends(admin_key)) -> dict:
         },
         "admin_key": cfg.server.admin_key,
         "client_keys": [k.model_dump() for k in cfg.server.client_keys],
+        # the webhook URL is a secret: only whether one is set and its tail
+        "notify": {"configured": bool(cfg.notify.webhook_url),
+                   "hint": ("…" + cfg.notify.webhook_url[-12:]) if cfg.notify.webhook_url else ""},
         "cwd": os.getcwd(),
         "started_hint": "the gateway process; restart applies settings edits",
     }
@@ -1531,6 +1577,7 @@ def _generator_for_state(state):
             state_path=data_dir / "claim_schedule.json")
         mgr.claim_scheduler = scheduler
         mgr.checker.extra_env = _reputation_env(state.cfg.reputation)
+        mgr.allow_direct = bool(getattr(state.cfg.server, "allow_direct", True))
         from .local_exits import LocalExitPool
         mgr.local_exits = LocalExitPool(getattr(gc, "local_exits_manifest", "") or None, data_dir,
                                         refresh_unit=getattr(gc, "local_exits_refresh_unit", ""))
