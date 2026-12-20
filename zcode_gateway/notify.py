@@ -144,7 +144,7 @@ class NotificationCenter:
                                "message": event["message"], "level": event["level"],
                                "category": event["category"], "count": event["count"],
                                "source": "zcode-gateway"})
-                return eid
+            return eid
         except Exception:
             return 0
 
