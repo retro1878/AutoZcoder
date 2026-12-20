@@ -8,6 +8,7 @@ import { locateCard } from "./generator/setup.js";
 import { can, isHeadless, platform } from "../core/caps.js";
 import { createClaimBatch } from "./claim-batch.js";
 import { createCountryPicker } from "./generator/country-picker.js";
+import { createClaimHistoryCard } from "./generator/history.js";
 
 const WORKER_TONE = {
   running: "ok", starting: "warn", exited: "ok", failed: "err", killed: "err",
@@ -114,6 +115,7 @@ export async function mount({ root, signal }) {
 
   const optionsBox = el("div", { class: "grid", style: { gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))" } });
   const boardBox = el("div", { class: "stack--tight" });
+  const history = createClaimHistoryCard();
   const summaryBox = el("div", { class: "grid grid--metrics" });
   const savedNote = el("span", { class: "text-ok text-xs", hidden: true, text: "Saved" });
   savedNote.setAttribute("role", "status");
@@ -521,6 +523,7 @@ export async function mount({ root, signal }) {
         else if (c.result?.unavailable) toast(kind + " giveaway unavailable — nothing claimed for " + c.email, "warn");
         else if (c.state === "exited") toast(kind + " claim finished: " + c.email, "ok");
         else toast(kind + " claim finished (not issued): " + c.email, "err");
+        history.refresh();
       }
       claimStates.set(c.name, c.state);
     }
@@ -595,6 +598,7 @@ export async function mount({ root, signal }) {
       batch.node,
       card({ title: "Workers", body: boardBox, flush: true,
         actions: button({ label: "Clear finished", variant: "quiet", onClick: clearFinished }) }),
+      history.node,
       card({
         title: "Pipeline",
         body: el("p", { class: "field__help", text:

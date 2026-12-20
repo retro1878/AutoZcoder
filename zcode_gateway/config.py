@@ -497,6 +497,9 @@ class ClaimsConfig(BaseModel):
     # test the claim used to leave from this machine's own IP without saying
     # so. Off = the claim fails visibly instead ("run a proxy scan first").
     allow_direct_fallback: bool = True
+    # Claim all also re-runs accounts that already hold a plan: the campaign
+    # cards (Weekend/Global Build) are a separate bucket a holder can still get.
+    recheck_holders: bool = False
 
 
 class NotifyConfig(BaseModel):

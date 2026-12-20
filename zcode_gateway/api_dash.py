@@ -1036,6 +1036,16 @@ async def kilo_status(request: Request, key: str = Depends(admin_key)) -> dict:
     return kilo.status()
 
 
+@router.get("/admin/dash/claims/history")
+async def claims_history(request: Request, limit: int = 200,
+                         key: str = Depends(admin_key)) -> dict:
+    """Finished claims, newest first: email, route, the provider's answer."""
+    mgr = _generator(request)
+    if mgr is None:
+        return {"rows": []}
+    return {"rows": await asyncio.to_thread(mgr.claim_history, min(limit, 500))}\
+
+
 @router.post("/admin/dash/kilo/test")
 async def kilo_test(request: Request, key: str = Depends(admin_key)) -> dict:
     """One real request through Kilo, via the normal path, so it exercises
@@ -1623,6 +1633,7 @@ def _generator_for_state(state):
         mgr.claim_scheduler = scheduler
         mgr.checker.extra_env = _reputation_env(state.cfg.reputation)
         mgr.allow_direct = bool(getattr(state.cfg.server, "allow_direct", True))
+        mgr.recheck_holders = bool(getattr(state.cfg.claims, "recheck_holders", False))
         from .local_exits import LocalExitPool
         mgr.local_exits = LocalExitPool(getattr(gc, "local_exits_manifest", "") or None, data_dir,
                                         refresh_unit=getattr(gc, "local_exits_refresh_unit", ""))

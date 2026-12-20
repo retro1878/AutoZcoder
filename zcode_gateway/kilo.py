@@ -72,10 +72,17 @@ class ExitPool:
     """Reads the zc-xray manifest; picks the least-recently-used live exit.
 
     Never writes the signup ledger. State survives restarts through
-    ``kilo_exits.json`` (spent/down per IP only; counters are in memory)."""
+    ``kilo_exits.json`` (spent/down per IP only; counters are in memory).
+
+    Reads ``selected_kilo.json`` when zc-xray publishes one — every tested
+    exit, including the ones burned for signups, since a chat request burns
+    nothing — and the signup manifest otherwise."""
 
     def __init__(self, manifest: str | Path | None, data_dir: Path):
         self.manifest = Path(manifest) if manifest else None
+        # the Kilo-only manifest sits beside the signup one
+        self.kilo_manifest = (self.manifest.parent / "selected_kilo.json"
+                              if self.manifest is not None else None)
         self.path = Path(data_dir) / "kilo_exits.json"
         self._lock = __import__("threading").Lock()
         self._exits: dict[str, Exit] = {}
@@ -85,14 +92,18 @@ class ExitPool:
     # ---- manifest ---------------------------------------------------------- #
     @property
     def configured(self) -> bool:
-        return bool(self.manifest) and self.manifest.is_file()
+        return bool(self.manifest) and (self.manifest.is_file() or self._kilo_manifest_ready())
+
+    def _kilo_manifest_ready(self) -> bool:
+        return bool(self.kilo_manifest) and self.kilo_manifest.is_file()
 
     def _load_manifest(self) -> None:
         if not self.configured:
             self._exits = {}
             return
         try:
-            rows = json.loads(self.manifest.read_text(encoding="utf-8"))
+            source = self.kilo_manifest if self._kilo_manifest_ready() else self.manifest
+            rows = json.loads(source.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return                               # keep the last good view
         seen: set[str] = set()

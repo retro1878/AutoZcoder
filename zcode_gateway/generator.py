@@ -1338,16 +1338,39 @@ class ProxyChecker:
                 "interval_min": self.auto_interval_min}
 
     def _auto_loop(self) -> None:
+        # recheck only re-probes what is already in the pool: nothing ever
+        # pulls NEW proxies in, which is how the pool went stale. Every
+        # `fetch_every` ticks the loop fetches instead (a full scrape + verify).
+        tick = 0
         while not self._auto_stop.wait(self.auto_interval_min * 60):
             try:
                 if not self.auto_verify:
                     continue
-                # recheck = re-probe the existing usable pool (fast, no fetch)
-                res = self.run("recheck")
+                tick += 1
+                res = self.run(self._auto_action(tick))
                 if "error" not in res:
                     self.last_verified_at = time.time()
             except Exception:
                 log.exception("proxy auto-verify failed")
+
+    auto_fetch_every: int = 32     # ticks between fetches: 32 x 45 min ≈ daily
+
+    def _auto_action(self, tick: int) -> str:
+        """`recheck` re-probes what is in the pool; `all` also scrapes new
+        proxies in — only on every `auto_fetch_every`-th tick, and never
+        while a signup or claim is running."""
+        if tick % self.auto_fetch_every == 0 and not self._busy():
+            return "all"
+        return "recheck"
+
+    def _busy(self) -> bool:
+        """A signup or claim is running: a fetch would contend for the
+        checker and the CPU, so the refill waits for the next tick."""
+        on_busy = getattr(self, "on_busy", None)
+        try:
+            return bool(on_busy()) if on_busy else False
+        except Exception:
+            return True
 
     def alive(self) -> bool:
         return bool(self.proc and self.proc.poll() is None)
@@ -2146,6 +2169,11 @@ class GeneratorManager:
         self.claims: dict[str, ClaimJob] = {}
         self.checker = ProxyChecker(self.gen_dir, self.python_exe,
                                     data_dir=self.data_dir)
+        # the auto-refill must not start a scrape under a running signup/claim
+        self.checker.on_busy = lambda: bool(
+            [w for w in self.workers.values() if w.alive()]
+            or [j for j in self.claims.values() if j.alive()]
+            or self._claim_all_running)
         # zc-xray exits (IP source "local"): read from zc-xray's manifest, never
         # from the proxy pool. The dashboard sets the manifest path from config.
         from .local_exits import LocalExitPool
@@ -2157,6 +2185,8 @@ class GeneratorManager:
         # server.allow_direct (gateway config): False = no claim may fall back
         # to this machine's IP and no signup may pick "My network"
         self.allow_direct = True
+        # claims.recheck_holders: Claim all also covers accounts with a plan
+        self.recheck_holders = False
         # Prefetched claim tickets (0 = off): the minter thread lives as long
         # as this manager, so it is stopped with the gateway.
         self._captcha_tickets = CaptchaTicketPool(
@@ -2742,10 +2772,19 @@ class GeneratorManager:
 
     def unclaimed_accounts(self) -> list[dict]:
         """Successful signup credentials minus explicit grants, not pool registration."""
-        import base64
+        granted = self._granted_emails()
+        accounts = {info["email"]: info for info in self._saved_signups()}
+        dead = self._dead_mail_domains()
+        dismissed = self.dismissed_claims()
+        return [info for email, info in accounts.items()
+                if email not in granted and email not in dismissed
+                and email.rsplit("@", 1)[-1] not in dead]
+
+    def _granted_emails(self) -> set[str]:
+        """Emails with a recorded plan grant: finished claim jobs plus the
+        grant ledgers (startplan/starter/500m rows and plans*.jsonl)."""
         granted = {j.email for j in list(self.claims.values())
                    if claim_result_landed(j.result)}
-        accounts = {}
         for base in (self.data_dir / "results", self.data_dir):
             for pattern in ("startplan*.txt", "starter*.txt", "accounts500m*.txt"):
                 for path in base.glob(pattern):
@@ -2760,6 +2799,14 @@ class GeneratorManager:
                             granted.add(str(record.get("email") or "").strip().lower())
                     except (ValueError, AttributeError):
                         continue
+        return granted
+
+    def _saved_signups(self) -> list[dict]:
+        """Every valid saved signup row (email, password, refresh cookie, chat
+        token), newest file first, deduped by email."""
+        import base64
+        accounts = {}
+        for base in (self.data_dir / "results", self.data_dir):
             for path in sorted(base.glob("accounts*.txt")):
                 for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
                     try:
@@ -2780,11 +2827,7 @@ class GeneratorManager:
                             "chat_token": token})
                     except (ValueError, IndexError, AttributeError):
                         continue
-        dead = self._dead_mail_domains()
-        dismissed = self.dismissed_claims()
-        return [info for email, info in accounts.items()
-                if email not in granted and email not in dismissed
-                and email.rsplit("@", 1)[-1] not in dead]
+        return list(accounts.values())
 
     @property
     def _dismissed_claims_path(self) -> Path:
@@ -2827,6 +2870,7 @@ class GeneratorManager:
         return dead
 
     def _claim_done(self, job: ClaimJob) -> None:
+        self._log_claim(job)          # every outcome, before the landed-only work below
         if job.kind == "start" and claim_result_landed(job.result):
             # Reuse the grant ledger so recovery stays idempotent after restart.
             for base in (self.data_dir / "results", self.data_dir):
@@ -2847,6 +2891,53 @@ class GeneratorManager:
         settle = getattr(self, "_claim_settle", None)
         if settle:
             settle(job)
+
+    # ---- claim history ------------------------------------------------------ #
+    # Every finished claim lands in one append-only JSONL: which account, which
+    # route, what the provider answered. The panel keeps no other record, so a
+    # row claim that failed yesterday was undiagnosable.
+
+    def _claim_history_path(self) -> Path:
+        return self.data_dir / "claim_history.jsonl"
+
+    def _log_claim(self, job: "ClaimJob") -> None:
+        try:
+            res = job.result if isinstance(job.result, dict) else {}
+            row = {
+                "ts": round(job.finished or time.time(), 3),
+                "email": job.email,
+                "kind": job.kind,
+                "mode": job.mode,
+                "dry_run": bool(getattr(job, "dry_run", False)),
+                "state": job.state,
+                "landed": claim_result_landed(job.result),
+                "error": (res.get("error") or job.lines[-1] if (res.get("error") or job.lines) else "")[:200],
+                "plans": res.get("plans") or [],
+                "granted": res.get("granted") or [],
+                "candidates": res.get("candidates") or [],
+                "code": res.get("code"),
+                "route_problem": bool(res.get("route_problem")),
+            }
+            with self._claim_history_path().open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except Exception:
+            log.debug("could not append the claim history", exc_info=True)
+
+    def claim_history(self, limit: int = 200) -> list[dict]:
+        """Newest first, bounded."""
+        try:
+            lines = self._claim_history_path().read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+        out = []
+        for line in reversed(lines):
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+            if len(out) >= limit:
+                break
+        return out
 
     # ---- 100M referral finisher --------------------------------------------- #
     # The invite chain needs: bind + login_device + ONE client message. The
@@ -5882,9 +5973,16 @@ class GeneratorManager:
         return self.claim_all_status()
 
     def claim_all_pending(self, mode: str = "direct") -> dict:
-        """Recover successful signups without an observed plan grant."""
+        """Recover successful signups without an observed plan grant.
+
+        With `holders`, also re-run the accounts that already hold a plan:
+        the Start Plan and the campaign cards are independent buckets, so a
+        holder can still pick up a Weekend Build card (claim_start.py)."""
         started, skipped, errors = [], [], []
         pending = self.unclaimed_accounts()
+        if self.recheck_holders:
+            have = {p["email"] for p in pending}
+            pending += [info for info in self.plan_holders() if info["email"] not in have]
         with self._lock:
             self._claim_all_status["total"] = len(pending)
         for info in pending:
@@ -5926,6 +6024,14 @@ class GeneratorManager:
                     self._claim_all_status["completed"] += 1
                     self._claim_all_status["failed"] += 1
         return {"started": started, "skipped": skipped, "errors": errors}
+
+    def plan_holders(self) -> list[dict]:
+        """Saved signups that hold a plan (the grant ledgers name them) and
+        therefore never appear in `unclaimed_accounts`. Same row shape."""
+        granted = self._granted_emails()
+        if not granted:
+            return []
+        return [info for info in self._saved_signups() if info["email"] in granted]
 
     def _proxy_for_claim(self, kind: str = "100m", progress=None) -> str:
         """A live proxy for a claim: the pinned one, else one picked from the
