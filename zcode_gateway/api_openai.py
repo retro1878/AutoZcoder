@@ -134,7 +134,8 @@ async def _opencode_chat(state, body: dict[str, Any]):
         oc._record(upstream_model, exit_.ip if exit_ else None, 200, ms, "http")
         oc.note_success(exit_.ip if exit_ else None)
         if wants_stream:
-            return StreamingResponse(iter([text.encode()]), media_type="text/event-stream",
+            from .opencode import sse_frames
+            return StreamingResponse(sse_frames(text), media_type="text/event-stream",
                                      headers=SSE_HEADERS)
         stream_err = extract_stream_error(text)
         if stream_err and not stream_had_content(text):
