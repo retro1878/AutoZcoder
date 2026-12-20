@@ -52,13 +52,14 @@ def _err(status: int, code: str, message: str) -> JSONResponse:
 
 def _content_to_chat(content: Any) -> list[dict]:
     """Responses content (string or [{type,input_text|input_image|output_text}])
-    -> Chat content parts."""
+    -> Chat content parts. Raises ValueError on a part this gateway cannot
+    carry: a dropped attachment is answered as if it never existed."""
     if isinstance(content, str):
         return [{"type": "text", "text": content}]
     out = []
-    for part in content or []:
+    for n, part in enumerate(content or []):
         if not isinstance(part, dict):
-            continue
+            raise ValueError(f"content part {n} must be an object")
         kind = part.get("type")
         if kind in ("input_text", "output_text", "text", "summary_text"):
             out.append({"type": "text", "text": str(part.get("text", ""))})
@@ -66,10 +67,13 @@ def _content_to_chat(content: Any) -> list[dict]:
             url = part.get("image_url")
             if isinstance(url, dict):
                 url = url.get("url")
-            if url:
-                out.append({"type": "image_url", "image_url": {"url": url}})
+            if not isinstance(url, str) or not url:
+                raise ValueError(f"content part {n}: input_image needs a usable image_url.url")
+            out.append({"type": "image_url", "image_url": {"url": url}})
         elif kind == "refusal":
             out.append({"type": "refusal", "refusal": str(part.get("refusal", ""))})
+        else:
+            raise ValueError(f"content part {n}: unsupported content type {kind!r}")
     return out
 
 
@@ -84,7 +88,7 @@ def request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
         raw_input = [{"type": "message", "role": "user", "content": raw_input}]
     if not isinstance(raw_input, list) or not raw_input:
         raise ValueError("'input' must be a string or a non-empty list of items")
-    for item in raw_input:
+    for index, item in enumerate(raw_input):
         if not isinstance(item, dict):
             raise ValueError("each input item must be an object")
         kind = item.get("type", "message")
@@ -96,9 +100,14 @@ def request_to_chat(body: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError(f"unsupported role: {role}")
             if role == "developer":
                 role = "system"
-            content = _content_to_chat(item.get("content"))
-            if content:
-                messages.append({"role": role, "content": content})
+            try:
+                content = _content_to_chat(item.get("content"))
+            except ValueError as exc:
+                raise ValueError(f"input item {index}: {exc}") from None
+            if not content:
+                # instructions alone would make this look like a valid request
+                raise ValueError(f"input item {index}: the message carries no content this gateway can send")
+            messages.append({"role": role, "content": content})
         elif kind == "function_call":
             messages.append({"role": "assistant", "content": None,
                              "tool_calls": [{"id": item.get("call_id") or item.get("id") or "",
@@ -208,6 +217,8 @@ def chat_to_response(completion: dict, model: str, resp_id: str | None = None) -
     out["status"] = _STOP_MAP.get(finish, "completed") if finish != "tool_calls" else "completed"
     if finish == "length":
         out["incomplete_details"] = {"reason": "max_output_tokens"}
+        # an item must not read "completed" inside an incomplete response
+        out["output"] = [dict(item, status="incomplete") for item in items]
     usage = completion.get("usage") or {}
     if usage:
         out["usage"] = {"input_tokens": usage.get("prompt_tokens", 0),
@@ -220,14 +231,17 @@ def _sse(event: str, data: dict) -> bytes:
     return (f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n").encode("utf-8")
 
 
-def stream_chat_to_responses(text: str, model: str, resp_id: str) -> Any:
-    """Relay an aggregated Chat SSE body as Responses events. The Chat stream
-    is consumed to completion first (it is already buffered by the service
-    layer for aggregation), then re-emitted in the Responses event order."""
-    completion = aggregate_openai_stream(text, model, "chatcmpl-" + uuid.uuid4().hex[:24])
+def completion_to_responses(completion: dict, model: str, resp_id: str,
+                            stream_err: dict | None = None) -> Any:
+    """Relay one aggregated Chat completion as Responses events, in the
+    Responses event order. The terminal event follows the response status:
+    `response.incomplete` when the output hit its limit, `response.failed`
+    when the upstream failed after producing something — never a completion
+    the body contradicts."""
     final = chat_to_response(completion, model, resp_id)
     msg_item = next((i for i in final["output"] if i["type"] == "message"), None)
     text_out = (msg_item["content"][0]["text"] if msg_item else "")
+    item_status = "completed" if final["status"] == "completed" and not stream_err else "incomplete"
 
     def frames():
         # one counter for the whole stream: every event carries its number
@@ -243,7 +257,8 @@ def stream_chat_to_responses(text: str, model: str, resp_id: str) -> Any:
         yield ev("response.created", response=created)
         yield ev("response.in_progress", response=created)
         if msg_item:
-            item = dict(msg_item, content=[])
+            # an item never reads "completed" inside a response that is not
+            item = dict(msg_item, content=[], status=item_status)
             yield ev("response.output_item.added", output_index=0, item=item)
             yield ev("response.content_part.added", item_id=item["id"], output_index=0, content_index=0,
                      part={"type": "output_text", "text": "", "annotations": []})
@@ -254,18 +269,34 @@ def stream_chat_to_responses(text: str, model: str, resp_id: str) -> Any:
                      content_index=0, text=text_out)
             yield ev("response.content_part.done", item_id=item["id"], output_index=0, content_index=0,
                      part={"type": "output_text", "text": text_out, "annotations": []})
-            yield ev("response.output_item.done", output_index=0, item=msg_item)
-        for n, item in enumerate(final["output"]):
-            if item["type"] != "function_call":
-                continue
-            yield ev("response.output_item.added", output_index=n, item=item)
-            yield ev("response.function_call_arguments.delta", item_id=item["id"], output_index=n,
-                     delta=item["arguments"])
-            yield ev("response.function_call_arguments.done", item_id=item["id"], output_index=n,
-                     arguments=item["arguments"])
-            yield ev("response.output_item.done", output_index=n, item=item)
-        yield ev("response.completed", response=final)
+            yield ev("response.output_item.done", output_index=0, item=dict(msg_item, status=item_status))
+        if not stream_err:
+            for n, item in enumerate(final["output"]):
+                if item["type"] != "function_call":
+                    continue
+                yield ev("response.output_item.added", output_index=n, item=item)
+                yield ev("response.function_call_arguments.delta", item_id=item["id"], output_index=n,
+                         delta=item["arguments"])
+                yield ev("response.function_call_arguments.done", item_id=item["id"], output_index=n,
+                         arguments=item["arguments"])
+                yield ev("response.output_item.done", output_index=n, item=item)
+        if stream_err:
+            failed = dict(final, status="failed", incomplete_details=None,
+                          output=[dict(i, status="incomplete") for i in final["output"]], error={
+                "type": stream_err.get("type") or "server_error", "code": stream_err["code"],
+                "message": stream_err["message"]})
+            yield ev("response.failed", response=failed)
+        else:
+            yield ev("response.completed" if final["status"] == "completed" else "response.incomplete",
+                     response=final)
     return frames()
+
+
+def stream_chat_to_responses(text: str, model: str, resp_id: str) -> Any:
+    """Relay an aggregated Chat SSE body as Responses events. The Chat stream
+    is consumed to completion first, then re-emitted in the Responses event order."""
+    completion = aggregate_openai_stream(text, model, "chatcmpl-" + uuid.uuid4().hex[:24])
+    return completion_to_responses(completion, model, resp_id)
 
 
 # --------------------------------------------------------------------------- #
@@ -278,6 +309,13 @@ async def create_response(
     body: dict[str, Any] = Body(...),
     key: str = Depends(client_key),
 ):
+    """POST /v1/responses.
+
+    Streaming is buffered, not live: the whole Chat answer is aggregated
+    before the first Responses event is emitted, because the exact event
+    order (and a terminal event consistent with the body, see F02) is simpler
+    to guarantee over a complete answer than over live deltas. A long answer
+    therefore shows nothing until it has fully arrived."""
     state = get_state(request)
     if body.get("previous_response_id"):
         return _err(400, "previous_response_id_unsupported",
@@ -300,21 +338,23 @@ async def create_response(
                                             client_key=key, anthropic=False)
 
             async def relay():
-                # the Chat stream is aggregated, then re-emitted as Responses
-                # events: the event order must be exact, which is simpler to
-                # guarantee over a complete answer than over live deltas
                 chunks = []
                 async for chunk in agg:
                     chunks.append(chunk)
                 text = b"".join(c if isinstance(c, bytes) else str(c).encode() for c in chunks).decode("utf-8", "replace")
                 stream_err = extract_stream_error(text)
-                if stream_err and not stream_had_content(text):
-                    err = openai_error(502, stream_err["code"], stream_err["message"])
-                    yield _sse("error", {"type": "error", "code": stream_err["code"],
-                                         "message": stream_err["message"], "param": None,
-                                         "sequence_number": 0})
-                    return
-                for frame in stream_chat_to_responses(text, upstream_model, resp_id):
+                completion = aggregate_openai_stream(text, upstream_model, "chatcmpl-" + uuid.uuid4().hex[:24])
+                if stream_err:
+                    if not stream_had_content(text):
+                        # nothing was produced: an error event, as before
+                        yield _sse("error", {"type": "error", "code": stream_err["code"],
+                                             "message": stream_err["message"], "param": None,
+                                             "sequence_number": 0})
+                        return
+                    # partial text, then the upstream failed: deliver what was
+                    # produced and end in response.failed, never a completion
+                for frame in completion_to_responses(completion, upstream_model, resp_id,
+                                                     stream_err=stream_err):
                     yield frame
             return StreamingResponse(relay(), media_type="text/event-stream", headers=SSE_HEADERS,
                                      background=BackgroundTask(state.service._close, handle))
@@ -328,6 +368,10 @@ async def create_response(
             return JSONResponse(status_code=502, content=openai_error(
                 502, stream_err["code"], stream_err["message"]))
         completion = aggregate_openai_stream(text, upstream_model, "chatcmpl-" + uuid.uuid4().hex[:24])
+        if stream_err:
+            # partial text, then an upstream error: an error, not a completed answer
+            return JSONResponse(status_code=502, content=openai_error(
+                502, stream_err["code"], stream_err["message"]))
         return JSONResponse(chat_to_response(completion, upstream_model, resp_id))
 
     except NoAccountsAvailable:
@@ -346,8 +390,13 @@ async def create_response(
 
 def _as_response(fell, resp_id: str, wants_stream: bool):
     """A Kilo fallback answers in Chat shape; a Responses client needs the
-    Responses shape (or an error, passed through unchanged)."""
-    if fell.status_code != 200 or wants_stream:
+    Responses shape (or an error, passed through unchanged). A streaming
+    caller gets the fallback re-emitted as Responses events, the same
+    formatter as the primary path."""
+    if fell.status_code != 200:
         return fell
     model = (fell.body and json.loads(fell.body).get("model")) or "kilo"
+    if wants_stream:
+        return StreamingResponse(completion_to_responses(json.loads(fell.body), model, resp_id),
+                                 media_type="text/event-stream", headers=SSE_HEADERS)
     return JSONResponse(chat_to_response(json.loads(fell.body), model, resp_id))

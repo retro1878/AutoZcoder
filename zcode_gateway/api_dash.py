@@ -564,10 +564,13 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
     live = ("pool.strategy", "models.default_effort", "models.force_default",
             "pool.allow_token_refresh", "accounts.purge_suspended", "server.allow_direct")
     live_prefixes = ("desktop.", "models.glm54_reasoning.", "notify.", "kilo.", "opencode.")
-    # the exit source is bound when OpenCode is built: swapping it means a new
-    # adapter, so unlike the other opencode.* rows this one needs a restart
+    # Kilo and OpenCode are built once at startup (app.lifespan): switching
+    # either on or off, or swapping OpenCode's exit source (a new adapter),
+    # changes nothing until the gateway restarts — say so, or an operator
+    # believes a component stopped while it is still serving
+    restart_keys = ("kilo.enabled", "opencode.enabled", "opencode.exit_source")
     restart_required = any(
-        k == "opencode.exit_source"
+        k in restart_keys
         or (k not in live and not k.startswith(live_prefixes)) for k in changed)
     return {"changed": changed, "restart_required": restart_required}
 

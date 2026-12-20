@@ -35,6 +35,15 @@ CREATE INDEX IF NOT EXISTS idx_usage_model ON usage(model);
 """
 
 
+def _latency_percentiles(values: list, fractions=(("p50", .50), ("p95", .95), ("p99", .99))) -> dict:
+    """Nearest-rank percentiles of sorted durations — one convention for
+    every latency report, so two screens never disagree on one ledger."""
+    out = {"samples": len(values)}
+    for key, fraction in fractions:
+        out[key] = round(values[max(0, math.ceil(len(values) * fraction) - 1)], 1) if values else None
+    return out
+
+
 class Store:
     def __init__(self, path: str) -> None:
         self.path = path
@@ -208,9 +217,7 @@ class Store:
             values = [row[0] for row in self._conn.execute(
                 f"SELECT duration_ms FROM usage {where} AND status=200 AND duration_ms >= 0 "
                 "ORDER BY duration_ms", bounds).fetchall()]
-            latency = {"samples": len(values)}
-            for key, fraction in (("p50", .50), ("p95", .95), ("p99", .99)):
-                latency[key] = round(values[max(0, math.ceil(len(values) * fraction) - 1)], 1) if values else None
+            latency = _latency_percentiles(values)
             errors = query(f"""SELECT status, COALESCE(error_code,'') AS code,
                 COUNT(*) AS count, MAX(ts) AS last_ts FROM usage {where}
                 AND (status IS NULL OR status != 200)
@@ -256,20 +263,22 @@ class Store:
         return out
 
     def latency_percentiles(self, since_seconds: int = 86400) -> dict:
-        """p50/p90/p99 duration of successful requests."""
-        since = time.time() - since_seconds
+        """p50/p90/p99 duration of successful requests. Same window (half-open
+        `[since, now)`), same valid-sample rule and same nearest-rank formula
+        as analytics_overview, so both reports agree on the same rows."""
+        until = time.time()
+        since = until - since_seconds
         with self._lock:
             rows = self._conn.execute(
                 """SELECT duration_ms FROM usage
-                   WHERE status = 200 AND duration_ms IS NOT NULL AND ts >= ?
-                   ORDER BY duration_ms""", (since,)).fetchall()
-        vals = [r[0] for r in rows if r[0] is not None]
+                   WHERE status = 200 AND duration_ms >= 0 AND ts >= ? AND ts < ?
+                   ORDER BY duration_ms""", (since, until)).fetchall()
+        vals = [r[0] for r in rows]
         if not vals:
             return {"p50": 0, "p90": 0, "p99": 0, "samples": 0}
-        def pct(p):
-            return round(vals[min(int(len(vals) * p), len(vals) - 1)], 1)
-        return {"p50": pct(0.50), "p90": pct(0.90), "p99": pct(0.99),
-                "samples": len(vals)}
+        out = _latency_percentiles(vals, (("p50", .50), ("p90", .90), ("p99", .99)))
+        return {"p50": out["p50"], "p90": out["p90"], "p99": out["p99"],
+                "samples": out["samples"]}
 
     def error_breakdown(self, since_seconds: int = 86400) -> list[dict]:
         """Top error codes with counts + last seen."""

@@ -319,10 +319,6 @@ class Kilo:
                 c = m.get("content")
                 ctx += len(c) if isinstance(c, str) else sum(len(str(p)) for p in (c or []) if isinstance(p, dict))
         needs_tools = bool(body.get("tools"))
-        needs_vision = any(
-            isinstance(m, dict) and isinstance(m.get("content"), list)
-            and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
-            for m in body.get("messages") or [])
         now = _now()
 
         def fit(m: dict) -> bool:

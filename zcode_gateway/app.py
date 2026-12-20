@@ -39,7 +39,7 @@ log = logging.getLogger("zcode_gateway")
 class InferenceRequests:
     """Count requests through the last response frame and stream cleanup."""
 
-    paths = {"/v1/chat/completions", "/v1/completions", "/v1/messages"}
+    paths = {"/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"}
 
     def __init__(self, app):
         self.app = app
