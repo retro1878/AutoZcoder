@@ -333,7 +333,9 @@ class OpenCodeConfig(BaseModel):
 
     No key is needed: the tier takes `Bearer public`."""
     enabled: bool = False
-    base_url: str = "https://opencode.ai/inference/v1"
+    # catalog reads live at /inference/v1, but a chat request must go where the
+    # CLI actually sends it; this is that place (see opencode.py)
+    base_url: str = "https://opencode.ai/inference/openai/v1"
     api_key: str = ""                    # optional; empty -> Bearer public
     catalog_ttl_s: int = Field(default=3600, ge=60)
     timeout_s: int = Field(default=300, ge=1)

@@ -97,12 +97,10 @@ async def _opencode_chat(state, body: dict[str, Any]):
                     else "no OpenCode exit is ready")
             break
         started = time.monotonic()
-        client = await oc.client_for(exit_ .ip if exit_ else None, exit_.port if exit_ else None)
-        sender = client or state.opencode_http
         try:
-            req = sender.build_request("POST", oc.base + "/chat/completions",
-                                       json=upstream, headers=oc.headers())
-            resp = await sender.send(req, stream=True)
+            status, text = await oc.post(oc.base + "/chat/completions",
+                                         oc.headers(), json.dumps(upstream),
+                                         exit_.port if exit_ else None)
         except Exception as exc:
             ms = int((time.monotonic() - started) * 1000)
             oc._record(upstream_model, exit_.ip if exit_ else None, 0, ms, "connect")
@@ -113,35 +111,31 @@ async def _opencode_chat(state, body: dict[str, Any]):
             return _error_response(502, "opencode_unavailable",
                                    f"OpenCode unreachable: {type(exc).__name__}")
         ms = int((time.monotonic() - started) * 1000)
-        if resp.status_code >= 400:
+        if status >= 400:
             try:
-                raw = await resp.aread()
-                err_body = json.loads(raw) if raw else {}
+                err_body = json.loads(text) if text else {}
             except ValueError:
                 err_body = {}
-            await resp.aclose()
-            status, code, message = oc.translate_error(resp.status_code, err_body)
-            oc._record(upstream_model, exit_.ip if exit_ else None, resp.status_code, ms, "http")
-            last = (status, code, message)
-            if status == 429 and code == "free_allowance_reached":
+            code, message = "", ""
+            mapped, code, message = oc.translate_error(status, err_body)
+            oc._record(upstream_model, exit_.ip if exit_ else None, status, ms, "http")
+            last = (mapped, code, message)
+            if mapped == 429 and code == "free_allowance_reached":
                 oc.note_limit(exit_.ip if exit_ else None)
                 if oc.rotate:
                     continue                  # the next exit has its own allowance
-            if exit_ and status in (403, 451, 502, 503, 504) and oc.rotate:
+            if exit_ and mapped in (403, 451, 502, 503, 504) and oc.rotate:
                 # 403 is the identity being refused, not the exit: the exit
                 # stays usable, so only down it on a transport-ish status
-                if status != 403:
+                if mapped != 403:
                     oc.exits.note_down(exit_.ip)
                 continue
             break
         oc._record(upstream_model, exit_.ip if exit_ else None, 200, ms, "http")
         oc.note_success(exit_.ip if exit_ else None)
         if wants_stream:
-            return StreamingResponse(resp.aiter_raw(), media_type="text/event-stream",
-                                     headers=SSE_HEADERS, background=BackgroundTask(resp.aclose))
-        raw = await resp.aread()
-        await resp.aclose()
-        text = raw.decode("utf-8", "replace")
+            return StreamingResponse(iter([text.encode()]), media_type="text/event-stream",
+                                     headers=SSE_HEADERS)
         stream_err = extract_stream_error(text)
         if stream_err and not stream_had_content(text):
             return _error_response(502, stream_err["code"], stream_err["message"])

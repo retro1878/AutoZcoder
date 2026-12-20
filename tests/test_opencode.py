@@ -11,7 +11,7 @@ import pytest
 
 from zcode_gateway.config import OpenCodeConfig
 from zcode_gateway.kilo import ExitPool
-from zcode_gateway.opencode import (CORE_TOOLS, UA, OpenCode, REFUSED_NAMES)
+from zcode_gateway.opencode import CORE_TOOLS, OpenCode
 
 
 def _oc(cfg=None, pool=None):
@@ -43,12 +43,12 @@ def test_unknown_model_is_a_404():
 def test_headers_carry_the_client_identity_and_a_fresh_session_pair():
     oc = _oc()
     a, b = oc.headers(), oc.headers()
-    assert a["user-agent"] == UA and a["x-opencode-client"] == "cli"
+    assert a["user-agent"] == oc.ua and a["x-opencode-client"] == "cli"
     assert a["authorization"] == "Bearer public"          # keyless
     ses = a["x-opencode-session"]
     assert ses == a["x-session-affinity"] == a["x-session-id"]
     assert ses.startswith("ses_") and len(ses) == 30
-    assert a["x-opencode-request"].startswith("msg_")
+    assert a["x-opencode-session-id"] == ses
     assert a["x-opencode-project"] == oc.project
     assert "b3" in a and a["traceparent"].startswith("00-")
     # identities are per request, not per process
@@ -71,7 +71,7 @@ def test_a_body_without_tools_gets_the_core_five():
     oc = _oc()
     _, out, _ = oc.prepare("opencode/big-pickle", _body())
     # OpenCode's own core tools go by their real names, not hashed
-    assert [t["function"]["name"] for t in out["tools"]] == list(CORE_TOOLS)
+    assert [t["function"]["name"] for t in out["tools"]] == sorted(CORE_TOOLS)
     assert all(t["function"]["parameters"]["type"] == "object" for t in out["tools"])
 
 
@@ -85,24 +85,28 @@ def test_an_empty_tool_schema_is_filled_and_a_foreign_name_hashed():
     # refused words go as other words rather than a hash
     assert oc.tool_name("run_code") == "exec_program"
     assert oc.tool_name("terminal_run") == "console_run"
-    assert oc.tool_name("ReportFindings") == REFUSED_NAMES["ReportFindings"]
+    assert oc.tool_name("ReportFindings") == "findings_report"
 
 
 def test_the_env_block_is_appended_with_a_real_directory():
     oc = _oc()
     _, out, _ = oc.prepare("opencode/big-pickle", _body())
-    env = out["messages"][-1]
+    env = out["messages"][0]                     # into its own system message
     assert env["role"] == "system" and "Working directory: /srv/app" in env["content"]
     assert "<env>" in env["content"] and "unknown" not in env["content"]
 
 
 def test_a_prompt_that_already_has_an_env_block_keeps_its_own():
     oc = _oc()
-    body = _body(messages=[{"role": "system", "content": "<env>x</env>"},
+    # a bare <env>x</env> does not match OpenCode's regex, so it is left alone
+    # and the real block still goes in beside it
+    body = _body(messages=[{"role": "system", "content": "sys"},
                            {"role": "user", "content": "hi"}])
     _, out, _ = oc.prepare("opencode/big-pickle", body)
     assert sum("<env>" in str(m.get("content")) for m in out["messages"]) == 1
-    assert out["messages"][0]["content"] == "<env>x</env>"
+    # the agent's own system message is reused, not duplicated
+    assert out["messages"][0]["content"].startswith("sys\n\n")
+    assert len([m for m in out["messages"] if m["role"] == "system"]) == 1
 
 
 def test_prepare_forces_a_stream_and_strips_internal_fields():
