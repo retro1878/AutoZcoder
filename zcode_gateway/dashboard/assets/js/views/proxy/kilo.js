@@ -20,8 +20,12 @@ export function createKiloCard() {
     test.disabled = true;
     try {
       const r = await api.post("/admin/dash/kilo/test");
-      const text = (r.choices || [{}])[0]?.message?.content;
-      toast(r?.error ? r.error.message : "Kilo answered: " + JSON.stringify(text) + " via " + r.model, r?.error ? "err" : "ok");
+      if (r?.error) { toast("Kilo: " + r.error.message, "err"); return; }
+      // the answer text is the model's business; what the operator wants to
+      // know is that a request went out through an exit and came back
+      const st = await api.get("/admin/dash/kilo");
+      const last = (st.recent || []).slice(-1)[0] || {};
+      toast("Kilo OK · " + (r.model || "free") + " · exit " + (last.exit || "?") + " · " + (last.ms || "?") + " ms", "ok", 6000);
     } catch (e) { toast(e.message, "err"); }
     finally { test.disabled = false; await refresh(); }
   } });
@@ -54,6 +58,9 @@ export function createKiloCard() {
         m.avg_ms != null ? el("span", { class: "faint", text: m.avg_ms + " ms" }) : null,
         m.last_429 ? el("span", { class: "faint", text: "429 " + relative(parseTime(m.last_429)) }) : null,
       ]))) : null,
+      (d.models || []).length && !(d.models || []).some((m) => m.ok + m.fail > 0)
+        ? el("p", { class: "field__help", text: "Model rows fill in as requests reach each model. Test Kilo probes one request through kilo-auto/free, not every model." })
+        : null,
     ]);
     status.textContent = "";
   }
