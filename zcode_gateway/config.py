@@ -324,6 +324,24 @@ class KiloConfig(BaseModel):
     exit_spent_s: int = Field(default=1800, ge=60)
 
 
+class OpenCodeConfig(BaseModel):
+    """OpenCode Zen free tier (see opencode.py).
+
+    The free models answer only a request shaped like the OpenCode CLI's, so
+    this module mints that identity per request. Off by default so nothing
+    changes for an install that never asks for an `opencode/` model.
+
+    No key is needed: the tier takes `Bearer public`."""
+    enabled: bool = False
+    base_url: str = "https://opencode.ai/inference/v1"
+    api_key: str = ""                    # optional; empty -> Bearer public
+    catalog_ttl_s: int = Field(default=3600, ge=60)
+    timeout_s: int = Field(default=300, ge=1)
+    # the allowance is per address; a short pause once it is spent
+    rotate_exits: bool = True
+    exit_spent_s: int = Field(default=1800, ge=60)
+
+
 class AutoFreeFallbackConfig(BaseModel):
     enabled: bool = False
     chain: list[str] = Field(default_factory=lambda: [DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL])
@@ -533,6 +551,7 @@ class Config(BaseModel):
     server: ServerConfig = Field(default_factory=ServerConfig)
     upstream: UpstreamConfig = Field(default_factory=UpstreamConfig)
     kilo: KiloConfig = Field(default_factory=KiloConfig)
+    opencode: OpenCodeConfig = Field(default_factory=OpenCodeConfig)
     pool: PoolConfig = Field(default_factory=PoolConfig)
     accounts: AccountsConfig = Field(default_factory=AccountsConfig)
     models: ModelsConfig = Field(default_factory=ModelsConfig)

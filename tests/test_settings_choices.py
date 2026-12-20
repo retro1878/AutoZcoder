@@ -126,6 +126,8 @@ def test_every_editable_setting_round_trips(tmp_path, monkeypatch):
         "notify.webhook_url": "https://hook.example/t", "notify.min_level": "error",
         "kilo.enabled": True, "kilo.rotate_exits": False, "kilo.exit_spent_s": 900,
         "kilo.api_key": "kil-test-key", "kilo.base_url": "https://api.kilo.example/v1",
+        "opencode.enabled": True, "opencode.rotate_exits": False, "opencode.exit_spent_s": 900,
+        "opencode.api_key": "opn-test-key", "opencode.base_url": "https://opencode.example/v1",
         "pool.strategy": "round_robin", "pool.min_balance_micro": 2,
         "pool.refresh_lead_seconds": 90, "pool.cooldown_seconds": 12,
         "pool.allow_token_refresh": False,
@@ -158,14 +160,17 @@ def test_every_editable_setting_round_trips(tmp_path, monkeypatch):
         assert result.json()["restart_required"]
         shown = client.get("/admin/dash/settings", headers=headers).json()["values"]
         # the webhook URL is a secret: the GET never carries it, the file does
-        assert shown == {**values, "notify.webhook_url": "", "kilo.api_key": ""}
+        assert shown == {**values, "notify.webhook_url": "", "kilo.api_key": "",
+                         "opencode.api_key": ""}
         assert client.get("/admin/dash/settings", headers=headers).json()["notify_hint"] == "…ok.example/t"
         assert client.get("/admin/dash/settings", headers=headers).json()["kilo_key_set"] is True
+        assert client.get("/admin/dash/settings", headers=headers).json()["opencode_key_set"] is True
         for invalid in ({"server.port": 1.5}, {"logging.capture": []}, {"accounts.dir": " "},
                         {"upstream.timeout_read": -1}, {"upstream.max_attempts": 0},
                         {"models.pacing.min_gap_ms": 200}, {"desktop.close_to_tray": "maybe"},
                         {"notify.webhook_url": "ftp://hook.example"}, {"kilo.base_url": "ftp://x"},
-                        {"kilo.exit_spent_s": 30}):
+                        {"kilo.exit_spent_s": 30}, {"opencode.base_url": "ftp://x"},
+                        {"opencode.exit_spent_s": 30}):
             assert client.put("/admin/dash/settings", headers=headers,
                               json={"values": invalid}).status_code == 400
     effective = load_config(conf).model_dump()

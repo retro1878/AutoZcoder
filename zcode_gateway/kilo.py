@@ -78,12 +78,13 @@ class ExitPool:
     exit, including the ones burned for signups, since a chat request burns
     nothing — and the signup manifest otherwise."""
 
-    def __init__(self, manifest: str | Path | None, data_dir: Path):
+    def __init__(self, manifest: str | Path | None, data_dir: Path,
+                 ledger: str = "kilo_exits.json"):
         self.manifest = Path(manifest) if manifest else None
         # the Kilo-only manifest sits beside the signup one
         self.kilo_manifest = (self.manifest.parent / "selected_kilo.json"
                               if self.manifest is not None else None)
-        self.path = Path(data_dir) / "kilo_exits.json"
+        self.path = Path(data_dir) / ledger
         self._lock = __import__("threading").Lock()
         self._exits: dict[str, Exit] = {}
         self._fetched_at = 0.0
@@ -500,6 +501,20 @@ class Kilo:
         err = err if isinstance(err, dict) else {}
         code = str(err.get("code") or err.get("error_type") or "")
         message = str(err.get("message") or "")
+        # Kilo wraps the upstream provider's own answer in metadata.raw; its
+        # generic "Provider returned error" says nothing about what broke
+        # (a degraded Nvidia function, a refused parameter…). Name the provider.
+        meta = err.get("metadata") if isinstance(err.get("metadata"), dict) else {}
+        detail = ""
+        try:
+            raw = json.loads(meta.get("raw") or "{}") if isinstance(meta.get("raw"), str) else {}
+            detail = str(raw.get("detail") or raw.get("title") or "")[:200]
+        except ValueError:
+            detail = str(meta.get("raw") or "")[:200]
+        if meta.get("provider_name") or detail:
+            message = (f"[{meta.get('provider_name') or 'provider'}] " + (detail or message))
+            if "DEGRADED" in detail.upper():
+                code = "provider_degraded"
         if status == 401 and "PAID_MODEL" in code.upper():
             # "not available to you", not a blocked exit: read as not found
             return 404, "model_not_available", message or "this Kilo model needs a paid key"

@@ -145,6 +145,19 @@ async def lifespan(app: FastAPI):
         app.state.app_state.kilo = Kilo(cfg.kilo, exits=exits,
                                         notifications=app.state.app_state.notifications)
         app.state.app_state.kilo_http = _httpx.AsyncClient(timeout=cfg.kilo.timeout_s)
+    if cfg.opencode.enabled:
+        import httpx as _httpx
+        from .opencode import OpenCode
+        from .paths import base_dir
+        from .kilo import ExitPool
+        # its own ledger: a chat request must never burn a signup exit for good
+        data_dir = base_dir() / "generator-data"
+        exits = ExitPool(getattr(cfg.generator, "local_exits_manifest", "") or None,
+                         data_dir, ledger="opencode_exits.json")
+        app.state.app_state.opencode = OpenCode(
+            cfg.opencode, exits=exits, notifications=app.state.app_state.notifications,
+            directory=str(base_dir()))
+        app.state.app_state.opencode_http = _httpx.AsyncClient(timeout=cfg.opencode.timeout_s)
     if cfg.notify.webhook_url:
         app.state.app_state.notifications.configure_webhook(
             cfg.notify.webhook_url, cfg.notify.min_level)
@@ -228,6 +241,10 @@ async def lifespan(app: FastAPI):
             await app.state.app_state.kilo_http.aclose()
             if app.state.app_state.kilo is not None:
                 await app.state.app_state.kilo.aclose()
+        if app.state.app_state.opencode_http is not None:
+            await app.state.app_state.opencode_http.aclose()
+            if app.state.app_state.opencode is not None:
+                await app.state.app_state.opencode.aclose()
         login = getattr(app.state.app_state, "device_login", None)
         if login is not None and getattr(login, "_task", None) is not None:
             login.cancel()

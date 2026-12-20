@@ -37,6 +37,8 @@ class AppState:
     notifications: NotificationCenter = field(default_factory=NotificationCenter)
     kilo: Any = None            # kilo.Kilo, wired in lifespan
     kilo_http: Any = None       # httpx.AsyncClient for the Kilo pass-through
+    opencode: Any = None        # opencode.OpenCode, wired in lifespan
+    opencode_http: Any = None   # httpx.AsyncClient for the OpenCode pass-through
     # newest ZCode desktop release seen on z.ai's page (None until checked)
     zcode_latest: str | None = None
     # Per-run internal token for loopback service-to-service calls (generator

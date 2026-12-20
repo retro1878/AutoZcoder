@@ -76,6 +76,8 @@ _EDITABLE = {
     "notify.webhook_url": str, "notify.min_level": str,
     "kilo.enabled": bool, "kilo.rotate_exits": bool, "kilo.exit_spent_s": int,
     "kilo.api_key": str, "kilo.base_url": str,
+    "opencode.enabled": bool, "opencode.rotate_exits": bool, "opencode.exit_spent_s": int,
+    "opencode.api_key": str, "opencode.base_url": str,
     "desktop.close_to_tray": bool, "desktop.minimize_to_tray": bool,
 }
 
@@ -347,11 +349,13 @@ async def dash_settings(request: Request, key: str = Depends(admin_key)) -> dict
     webhook = values.get("notify.webhook_url") or ""
     values["notify.webhook_url"] = ""
     values["kilo.api_key"] = ""
+    values["opencode.api_key"] = ""
     return {
         "config_path": str(cfg_path) if cfg_path else "",
         "values": values,
         "notify_hint": ("…" + webhook[-12:]) if webhook else "",
         "kilo_key_set": bool(cfg.kilo.api_key),
+        "opencode_key_set": bool(cfg.opencode.api_key),
         "effective": {
             "server": cfg.server.model_dump(exclude={"client_keys", "admin_key"}),
             "pool": cfg.pool.model_dump(),
@@ -466,6 +470,11 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
                                 detail="kilo.base_url must start with http:// or https://")
         if dotted == "kilo.exit_spent_s" and val < 60:
             raise HTTPException(status_code=400, detail="kilo.exit_spent_s must be >= 60")
+        if dotted == "opencode.base_url" and val.strip() and not val.lower().startswith(("http://", "https://")):
+            raise HTTPException(status_code=400,
+                                detail="opencode.base_url must start with http:// or https://")
+        if dotted == "opencode.exit_spent_s" and val < 60:
+            raise HTTPException(status_code=400, detail="opencode.exit_spent_s must be >= 60")
         cur = raw
         parts = dotted.split(".")
         for part in parts[:-1]:
@@ -534,6 +543,13 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
         state.cfg.kilo.base_url = validated.kilo.base_url
     if any(k.startswith("kilo.") for k in values) and getattr(state, "kilo", None) is not None:
         state.kilo.cfg = state.cfg.kilo
+    if any(k.startswith("opencode.") for k in values):
+        state.cfg.opencode.rotate_exits = validated.opencode.rotate_exits
+        state.cfg.opencode.exit_spent_s = validated.opencode.exit_spent_s
+        state.cfg.opencode.api_key = validated.opencode.api_key
+        state.cfg.opencode.base_url = validated.opencode.base_url
+    if any(k.startswith("opencode.") for k in values) and getattr(state, "opencode", None) is not None:
+        state.opencode.cfg = state.cfg.opencode
     # The Windows shell holds this instance, so update it in place.
     for name in ("close_to_tray", "minimize_to_tray"):
         if f"desktop.{name}" in values:
@@ -542,7 +558,8 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
         k not in ("pool.strategy", "models.default_effort", "models.force_default",
                   "pool.allow_token_refresh", "accounts.purge_suspended",
                   "server.allow_direct")
-        and not k.startswith(("desktop.", "models.glm54_reasoning.", "notify.", "kilo.")) for k in changed)}
+        and not k.startswith(("desktop.", "models.glm54_reasoning.", "notify.", "kilo.",
+                              "opencode.")) for k in changed)}
 
 
 @router.post("/admin/dash/import")

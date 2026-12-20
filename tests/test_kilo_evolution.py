@@ -133,6 +133,20 @@ def test_status_and_reasoning_note():
     assert "x_kilo_note" not in plain
 
 
+def test_provider_errors_name_the_provider_and_the_cause():
+    # the exact shape Kilo returned on 2026-12-20 for nemotron-3-ultra
+    status, code, message = Kilo.translate_error(400, {"error": {
+        "message": "Provider returned error", "code": 400,
+        "metadata": {"raw": "{\"status\":400,\"title\":\"Bad Request\",\"detail\":"
+                           "\"Function id '948fe171': DEGRADED function cannot be invoked\"}",
+                     "provider_name": "Nvidia"}}})
+    assert status == 400 and code == "provider_degraded"
+    assert message.startswith("[Nvidia]") and "DEGRADED" in message
+    # a plain error without metadata keeps Kilo's own message
+    assert Kilo.translate_error(500, {"error": {"message": "boom", "code": "server_error"}}) == (
+        500, "server_error", "boom")
+
+
 def test_all_exits_spent_fires_the_bell_once(tmp_path):
     class Center:
         def __init__(self): self.events = []

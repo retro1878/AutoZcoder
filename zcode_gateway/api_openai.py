@@ -51,7 +51,105 @@ async def list_models(request: Request, key: str = Depends(client_key)) -> dict:
         except Exception:
             pass                      # the ZCode list must still answer
         data = data + state.kilo.catalogue()
+    if getattr(state, "opencode", None) is not None:
+        try:
+            await state.opencode.refresh_catalog(state.opencode_http)
+        except Exception:
+            pass
+        data = data + state.opencode.catalogue()
     return {"object": "list", "data": data}
+
+
+async def _opencode_chat(state, body: dict[str, Any]):
+    """Serve an `opencode/` model from the anonymous free tier. Returns None
+    when the model is not OpenCode's (the caller then takes the ZCode path).
+
+    Same retry shape as Kilo: a 429 spends only the exit that answered it and
+    the request moves on before it is reported; the client sees a 429 only
+    once every exit is spent. The tier is always answered as a stream and
+    folded back to JSON for a caller that did not ask to stream."""
+    oc = state.opencode
+    if oc is None or not oc.is_opencode(body.get("model")):
+        return None
+    model = body["model"]
+    if not oc.knows(model):
+        try:
+            await oc.refresh_catalog(state.opencode_http)
+        except Exception as exc:
+            return _error_response(502, "opencode_unavailable",
+                                   f"OpenCode catalog unreachable: {exc}")
+        if not oc.knows(model):
+            return _error_response(404, "model_not_found", f"unknown OpenCode model: {model}")
+    wants_stream = bool(body.get("stream", False))
+    wait = oc.limited()
+    if wait and not oc.rotate:
+        return _error_response(429, "free_allowance_reached",
+                               "OpenCode's free allowance for this address is spent",
+                               {"retry_after": wait})
+    tries = 4 if oc.rotate else 1
+    last: tuple[int, str, str] | None = None
+    for _ in range(tries):
+        upstream_model, upstream, exit_ = oc.prepare(model, body)
+        if oc.rotate and exit_ is None:
+            wait = oc.limited()
+            last = (429, "free_allowance_reached",
+                    "OpenCode's free allowance is spent on every exit" if wait
+                    else "no OpenCode exit is ready")
+            break
+        started = time.monotonic()
+        client = await oc.client_for(exit_ .ip if exit_ else None, exit_.port if exit_ else None)
+        sender = client or state.opencode_http
+        try:
+            req = sender.build_request("POST", oc.base + "/chat/completions",
+                                       json=upstream, headers=oc.headers())
+            resp = await sender.send(req, stream=True)
+        except Exception as exc:
+            ms = int((time.monotonic() - started) * 1000)
+            oc._record(upstream_model, exit_.ip if exit_ else None, 0, ms, "connect")
+            if exit_:
+                oc.exits.note_down(exit_.ip)
+                last = (502, "opencode_unavailable", f"OpenCode unreachable: {type(exc).__name__}")
+                continue
+            return _error_response(502, "opencode_unavailable",
+                                   f"OpenCode unreachable: {type(exc).__name__}")
+        ms = int((time.monotonic() - started) * 1000)
+        if resp.status_code >= 400:
+            try:
+                raw = await resp.aread()
+                err_body = json.loads(raw) if raw else {}
+            except ValueError:
+                err_body = {}
+            await resp.aclose()
+            status, code, message = oc.translate_error(resp.status_code, err_body)
+            oc._record(upstream_model, exit_.ip if exit_ else None, resp.status_code, ms, "http")
+            last = (status, code, message)
+            if status == 429 and code == "free_allowance_reached":
+                oc.note_limit(exit_.ip if exit_ else None)
+                if oc.rotate:
+                    continue                  # the next exit has its own allowance
+            if exit_ and status in (403, 451, 502, 503, 504) and oc.rotate:
+                # 403 is the identity being refused, not the exit: the exit
+                # stays usable, so only down it on a transport-ish status
+                if status != 403:
+                    oc.exits.note_down(exit_.ip)
+                continue
+            break
+        oc._record(upstream_model, exit_.ip if exit_ else None, 200, ms, "http")
+        oc.note_success(exit_.ip if exit_ else None)
+        if wants_stream:
+            return StreamingResponse(resp.aiter_raw(), media_type="text/event-stream",
+                                     headers=SSE_HEADERS, background=BackgroundTask(resp.aclose))
+        raw = await resp.aread()
+        await resp.aclose()
+        text = raw.decode("utf-8", "replace")
+        stream_err = extract_stream_error(text)
+        if stream_err and not stream_had_content(text):
+            return _error_response(502, stream_err["code"], stream_err["message"])
+        return JSONResponse(aggregate_openai_stream(
+            text, upstream_model, f"chatcmpl-{uuid.uuid4().hex[:24]}"))
+    status, code, message = last or (502, "opencode_unavailable", "OpenCode unavailable")
+    extra = {"retry_after": oc.limited()} if oc.limited() else None
+    return _error_response(status, code, message, extra)
 
 
 async def _kilo_chat(state, body: dict[str, Any]):
@@ -201,6 +299,10 @@ async def chat_completions(
     kilo = getattr(state, "kilo", None)
     if kilo is not None and kilo.is_kilo(body.get("model")):
         return await _kilo_chat(state, body)
+
+    opencode = getattr(state, "opencode", None)
+    if opencode is not None and opencode.is_opencode(body.get("model")):
+        return await _opencode_chat(state, body)
 
     requested = body.get("model")
     upstream_model = state.registry.route(requested, "openai")
