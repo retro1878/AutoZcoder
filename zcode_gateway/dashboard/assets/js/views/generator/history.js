@@ -1,10 +1,10 @@
 // Claim history: what every finished claim did, newest first. The Workers
 // board forgets on restart; this is the record that stays.
 
-import { el, fill } from "../core/dom.js";
-import { api } from "../core/api.js";
-import { card, badge } from "../core/ui.js";
-import { relative, parseTime } from "../core/format.js";
+import { el, fill } from "../../core/dom.js";
+import { api } from "../../core/api.js";
+import { card, badge } from "../../core/ui.js";
+import { relative, parseTime } from "../../core/format.js";
 
 export function createClaimHistoryCard() {
   const body = el("div", { class: "stack--tight" });
