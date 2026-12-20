@@ -38,6 +38,28 @@ def test_unknown_model_is_a_404():
     assert oc.knows("opencode/big-pickle") and not oc.knows("opencode/gpt-6")
 
 
+@pytest.mark.asyncio
+async def test_catalog_keeps_free_by_cost_not_only_suffix():
+    class R:
+        status_code = 200
+        def json(self):
+            return {"data": [
+                {"id": "big-pickle", "cost": {"input": {"price": 0}, "output": {"price": 0}}},
+                {"id": "gpt-5-nano-free", "cost": {"input": {"price": 0}, "output": {"price": 0}}},
+                {"id": "paid-model", "cost": {"input": {"price": 5}, "output": {"price": 15}}},
+                {"id": "mystery-free-no-cost"},
+            ]}
+    class Http:
+        async def get(self, *a, **k): return R()
+    oc = _oc()
+    await oc.refresh_catalog(Http())
+    ids = [m["id"] for m in oc.catalogue()]
+    assert "opencode/big-pickle" in ids          # free by cost, no -free suffix
+    assert "opencode/gpt-5-nano-free" in ids     # free by suffix
+    assert "opencode/mystery-free-no-cost" not in ids  # no cost, no -free suffix -> not proven free
+    assert "opencode/paid-model" not in ids
+
+
 # ---- identity ------------------------------------------------------------------ #
 
 def test_headers_carry_the_client_identity_and_a_fresh_session_pair():
@@ -63,6 +85,28 @@ def test_project_id_is_stable_per_directory():
 def test_a_configured_key_replaces_public():
     oc = _oc(OpenCodeConfig(api_key="sk-x"))
     assert oc.headers()["authorization"] == "Bearer sk-x"
+
+
+@pytest.mark.asyncio
+async def test_refresh_version_updates_the_ua():
+    class R:
+        status_code = 200
+        def json(self): return {"version": "9.9.9"}
+    class Http:
+        async def get(self, *a, **k): return R()
+    oc = _oc()
+    assert oc.version == "2.6.5"
+    await oc.refresh_version(Http())
+    assert oc.version == "9.9.9"
+    assert "9.9.9" in oc.ua
+    # a failed refresh keeps the last good version
+    class Bad:
+        status_code = 500
+        def json(self): return {}
+    class BadHttp:
+        async def get(self, *a, **k): return Bad()
+    await oc.refresh_version(BadHttp())
+    assert oc.version == "9.9.9"
 
 
 # ---- request shape ------------------------------------------------------------- #
@@ -116,6 +160,12 @@ def test_prepare_forces_a_stream_and_strips_internal_fields():
     assert out["model"] == "big-pickle"
 
 
+def test_no_dead_per_port_client_cache():
+    oc = _oc()
+    assert not hasattr(oc, "client_for")
+    assert not hasattr(oc, "_clients")
+
+
 # ---- exits and limits ---------------------------------------------------------- #
 
 def _pool(tmp_path, exits):
@@ -149,20 +199,32 @@ def test_all_exits_spent_reports_the_wait_and_fires_the_bell(tmp_path):
         def emit(self, category, message, level="info"): self.events.append((category, level))
     pool = _pool(tmp_path, [{"port": 1, "exit_ip": "[IP_4444dddd]"}])
     center = Center()
-    oc = _oc(OpenCodeConfig(rotate_exits=True), pool)
+    oc = OpenCode(OpenCodeConfig(rotate_exits=True), exits=pool,
+                  notifications=center, directory="/srv/app")
     oc.note_limit("[IP_4444dddd]")
     assert oc.limited() > 0
-    assert ("opencode_allowance", "error") in center.events if center.events else True
+    assert ("opencode_allowance", "error") in center.events
+    oc.note_limit("[IP_4444dddd]")                      # again -> no new event
+    assert len(center.events) == 1
     oc.note_success("[IP_4444dddd]")
     assert oc.limited() == 0
+    assert ("opencode_recovered", "success") in center.events
 
 
 def test_without_rotation_the_pause_is_local():
-    oc = _oc(OpenCodeConfig(rotate_exits=False))
+    class Center:
+        def __init__(self): self.events = []
+        def emit(self, category, message, level="info"): self.events.append((category, level))
+    center = Center()
+    oc = OpenCode(OpenCodeConfig(rotate_exits=False), notifications=center, directory="/srv/app")
     oc.note_limit(None)
     assert oc.limited() > 0
+    assert ("opencode_allowance", "error") in center.events
+    oc.note_limit(None)                                # same spent window -> no duplicate bell
+    assert len(center.events) == 1
     oc.note_success()
     assert oc.limited() == 0
+    assert ("opencode_recovered", "success") in center.events
 
 
 def test_the_server_retry_after_beats_the_configured_pause():
@@ -187,3 +249,15 @@ def test_error_translation():
     assert OpenCode.translate_error(429, {"error": {"code": "FreeUsageLimitError"}})[1] == \
         "free_allowance_reached"
     assert OpenCode.translate_error(400, {"error": {"code": "bad"}})[1] == "bad"
+
+
+@pytest.mark.asyncio
+async def test_sse_relay_yields_frames_incrementally():
+    from zcode_gateway.opencode import sse_frames
+
+    text = 'data: {"a":1}\n\ndata: {"b":2}\n\ndata: [DONE]\n\n'
+    seen = []
+    async for chunk in sse_frames(text):
+        seen.append(chunk)
+    assert seen == [b'data: {"a":1}\n\n', b'data: {"b":2}\n\n', b'data: [DONE]\n\n']
+    assert len(seen) > 1

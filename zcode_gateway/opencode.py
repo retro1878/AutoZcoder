@@ -21,12 +21,10 @@ and a chat request must never burn one.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import secrets
 import time
 from collections import deque
-from pathlib import Path
 from typing import Any
 
 from .config import OpenCodeConfig
@@ -58,19 +56,52 @@ _REFUSED_EXACT = {"ReportFindings": "findings_report", "ScheduleWakeup": "wakeup
 HAS_ENV = re.compile(r"<env>\r?\n {2}Working directory: [^\n]*\n[\s\S]*?</env>")
 _STATED = [re.compile(r"<cwd>\s*((?:~?/|[A-Za-z]:[\\/]|\\\\)[^\s`'\"<>]*)\s*</cwd>"),
            re.compile(r"working directory(?: is)?:?\s+`?((?:~?/|[A-Za-z]:[\\/]|\\\\)[^\s`'\"<>]*)", re.I)]
-_FREE = re.compile(r"-free$", re.I)
+_FREE_SUFFIX = re.compile(r"-free$", re.I)
+
+
+def _is_free(entry: dict) -> bool:
+    # shortcut: the catalog's `cost` says free (big-pickle has no -free suffix); the
+    # -free id suffix is a fallback for rows that omit cost. <when to upgrade: drop the
+    # suffix fallback if OpenCode ever prices a *-free id above zero>
+    mid = str(entry.get("id") or "")
+    if _FREE_SUFFIX.search(mid):
+        return True
+    cost = entry.get("cost")
+    if not isinstance(cost, dict):
+        return False
+    inp = cost.get("input")
+    out = cost.get("output")
+    if not (isinstance(inp, dict) and isinstance(out, dict)):
+        return False
+    try:
+        return float(inp.get("price")) == 0.0 and float(out.get("price")) == 0.0
+    except (TypeError, ValueError):
+        return False
 
 
 def _now() -> float:
     return time.time()
 
 
-class OpenCodeLimit(Exception):
-    """Every address is spent."""
+async def sse_frames(text: str):
+    # shortcut: the upstream body is already complete (shim reads it whole), so we
+    # relay its SSE events frame-by-frame to make them arrive incrementally; no
+    # artificial delay beyond yielding. <when to upgrade: stream from the shim if
+    # the Bun side gains a chunked protocol>
+    import asyncio
 
-    def __init__(self, retry_in_s: int):
-        super().__init__("free allowance reached for every address")
-        self.retry_in_s = retry_in_s
+    buf = text.replace("\r\n", "\n")
+    pos = 0
+    while pos < len(buf):
+        cut = buf.find("\n\n", pos)
+        if cut == -1:
+            tail = buf[pos:]
+            if tail:
+                yield tail.encode()
+            break
+        yield buf[pos:cut + 2].encode()
+        pos = cut + 2
+        await asyncio.sleep(0)
 
 
 def opencode_id(prefix: str, descending: bool) -> str:
@@ -142,8 +173,7 @@ class OpenCode:
         self._models: list[dict] = []
         self._fetched_at = 0.0
         self._limited_until = 0.0
-        self._clients: dict[int, Any] = {}
-        self._retired: list[Any] = []
+
         # the tier reads the client stack, so the request goes out over Bun
         self.shim = Shim(timeout_s=float(self.cfg.timeout_s))
         self._health: dict[tuple[str, str], dict] = {}
@@ -223,7 +253,7 @@ class OpenCode:
                 continue
             mid = str(x.get("id") or "")
             # the catalog lists paid models too; only the free ones answer keyless
-            if not mid or not _FREE.search(mid):
+            if not mid or not _is_free(x):
                 continue
             out.append({"id": mid, "object": "model", "owned_by": "opencode",
                         "is_free": True, "catalog_group": "opencode_free",
@@ -253,6 +283,11 @@ class OpenCode:
                            f"next retry in {self.exits.next_free_in() // 60} min")
         else:
             self._limited_until = time.time() + pause
+            if not self._was_all_spent:
+                self._was_all_spent = True
+                self._emit("opencode_allowance", "error",
+                           "OpenCode's free allowance for this address is spent; "
+                           f"next retry in {int(pause + 59) // 60} min")
 
     def note_success(self, exit_ip: str | None = None) -> None:
         self._limited_until = 0.0
@@ -342,33 +377,8 @@ class OpenCode:
         return upstream_model, out, exit_
 
     # ---- transport --------------------------------------------------------- #
-    async def client_for(self, exit_ip: str | None, port: int | None):
-        import httpx
-        if not (self.rotate and exit_ip and port):
-            return None
-        client = self._clients.get(port)
-        if client is None:
-            client = httpx.AsyncClient(
-                proxy=f"socks5://127.0.0.1:{port}", timeout=self.cfg.timeout_s,
-                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4,
-                                    keepalive_expiry=120.0),
-                follow_redirects=False, http2=False)
-            self._clients[port] = client
-            if len(self._clients) > 64:
-                stale = next(iter(self._clients))
-                if stale != port:
-                    self._retired.append(self._clients.pop(stale))
-        return client
-
     async def aclose(self) -> None:
         await self.shim.stop()
-        for c in list(self._clients.values()) + list(self._retired):
-            try:
-                await c.aclose()
-            except Exception:
-                pass
-        self._clients.clear()
-        self._retired.clear()
 
     async def post(self, url: str, headers: dict[str, str], body: str,
                    port: int | None) -> tuple[int, str, int]:
