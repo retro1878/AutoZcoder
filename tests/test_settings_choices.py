@@ -126,7 +126,8 @@ def test_every_editable_setting_round_trips(tmp_path, monkeypatch):
         "notify.webhook_url": "https://hook.example/t", "notify.min_level": "error",
         "kilo.enabled": True, "kilo.rotate_exits": False, "kilo.exit_spent_s": 900,
         "kilo.api_key": "kil-test-key", "kilo.base_url": "https://api.kilo.example/v1",
-        "opencode.enabled": True, "opencode.rotate_exits": False, "opencode.exit_spent_s": 900,
+        "opencode.enabled": True, "opencode.rotate_exits": False, "opencode.exit_source": "psiphon",
+        "opencode.exit_spent_s": 900,
         "opencode.api_key": "opn-test-key", "opencode.base_url": "https://opencode.example/v1",
         "pool.strategy": "round_robin", "pool.min_balance_micro": 2,
         "pool.refresh_lead_seconds": 90, "pool.cooldown_seconds": 12,
@@ -192,6 +193,22 @@ def test_every_editable_setting_round_trips(tmp_path, monkeypatch):
         assert app.state.app_state.cfg.desktop is live_desktop
         assert live_desktop.close_to_tray is False
         assert load_config(conf).desktop.close_to_tray is False
+
+
+def test_opencode_exit_source_needs_a_restart_but_its_other_rows_do_not(tmp_path, monkeypatch):
+    cfg, conf, app = _client(tmp_path, monkeypatch)
+    h = {"Authorization": f"Bearer {cfg.server.admin_key}"}
+    with TestClient(app) as client:
+        a = client.put("/admin/dash/settings", headers=h,
+                       json={"values": {"opencode.rotate_exits": True}}).json()
+        assert a["restart_required"] is False
+        # the adapter is bound when OpenCode is built: a new source is a new adapter
+        b = client.put("/admin/dash/settings", headers=h,
+                       json={"values": {"opencode.exit_source": "psiphon"}}).json()
+        assert b["restart_required"] is True
+        assert client.put("/admin/dash/settings", headers=h,
+                          json={"values": {"opencode.exit_source": "nope"}}).status_code == 400
+        assert load_config(conf).opencode.exit_source == "psiphon"
 
 
 def test_force_default_routes_every_request_to_the_default_live(tmp_path, monkeypatch):

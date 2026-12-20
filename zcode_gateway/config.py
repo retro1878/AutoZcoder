@@ -342,10 +342,15 @@ class OpenCodeConfig(BaseModel):
     api_key: str = ""                    # optional; empty -> Bearer public
     catalog_ttl_s: int = Field(default=3600, ge=60)
     timeout_s: int = Field(default=300, ge=1)
-    # Off: the allowance is per address and public exits are refused (0 of 32+
-    # across two clients, every reputation class and transport). Turn on only
-    # with exits whose addresses OpenCode actually serves.
+    # Off: the allowance is per address and the scraped pool is refused (0 of
+    # 32+ across two clients, every reputation class and transport). Turn on
+    # with `exit_source` naming exits whose addresses OpenCode serves.
     rotate_exits: bool = False
+    # Which exits to rotate through when rotate_exits is on:
+    #   zc_xray   the scraped manifest (refused by OpenCode on 2026-12-20)
+    #   psiphon   the generator's Psiphon regions (egress re-assigned per connection)
+    #   surfshark the generator's Surfshark locations (addresses private to the account)
+    exit_source: str = "zc_xray"
     exit_spent_s: int = Field(default=1800, ge=60)
 
 

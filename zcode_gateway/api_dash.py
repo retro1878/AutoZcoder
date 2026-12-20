@@ -76,7 +76,8 @@ _EDITABLE = {
     "notify.webhook_url": str, "notify.min_level": str,
     "kilo.enabled": bool, "kilo.rotate_exits": bool, "kilo.exit_spent_s": int,
     "kilo.api_key": str, "kilo.base_url": str,
-    "opencode.enabled": bool, "opencode.rotate_exits": bool, "opencode.exit_spent_s": int,
+    "opencode.enabled": bool, "opencode.rotate_exits": bool, "opencode.exit_source": str,
+    "opencode.exit_spent_s": int,
     "opencode.api_key": str, "opencode.base_url": str,
     "desktop.close_to_tray": bool, "desktop.minimize_to_tray": bool,
 }
@@ -98,6 +99,11 @@ def _config_transaction(endpoint):
 # The dashboard renders these as dropdowns, and PUT rejects anything else (a
 # typo in config.yaml used to surface only at the next boot).
 _CHOICES: dict[str, list[tuple[str, str, str]]] = {
+    "opencode.exit_source": [
+        ("zc_xray", "Scraped pool", "The zc-xray manifest. Refused by OpenCode on 2026-12-20: 0 of 32+ served"),
+        ("psiphon", "Psiphon regions", "The generator's Psiphon tunnels; egress is re-assigned per connection"),
+        ("surfshark", "Surfshark locations", "The generator's Surfshark tunnels; addresses private to the account"),
+    ],
     "server.host": [
         ("127.0.0.1", "This computer only", "Safest: only programs on this PC can reach the gateway"),
         ("localhost", "This computer only (by name)", "Same as above, using the name localhost"),
@@ -545,6 +551,7 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
         state.kilo.cfg = state.cfg.kilo
     if any(k.startswith("opencode.") for k in values):
         state.cfg.opencode.rotate_exits = validated.opencode.rotate_exits
+        state.cfg.opencode.exit_source = validated.opencode.exit_source
         state.cfg.opencode.exit_spent_s = validated.opencode.exit_spent_s
         state.cfg.opencode.api_key = validated.opencode.api_key
         state.cfg.opencode.base_url = validated.opencode.base_url
@@ -554,12 +561,15 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
     for name in ("close_to_tray", "minimize_to_tray"):
         if f"desktop.{name}" in values:
             setattr(state.cfg.desktop, name, getattr(validated.desktop, name))
-    return {"changed": changed, "restart_required": any(
-        k not in ("pool.strategy", "models.default_effort", "models.force_default",
-                  "pool.allow_token_refresh", "accounts.purge_suspended",
-                  "server.allow_direct")
-        and not k.startswith(("desktop.", "models.glm54_reasoning.", "notify.", "kilo.",
-                              "opencode.")) for k in changed)}
+    live = ("pool.strategy", "models.default_effort", "models.force_default",
+            "pool.allow_token_refresh", "accounts.purge_suspended", "server.allow_direct")
+    live_prefixes = ("desktop.", "models.glm54_reasoning.", "notify.", "kilo.", "opencode.")
+    # the exit source is bound when OpenCode is built: swapping it means a new
+    # adapter, so unlike the other opencode.* rows this one needs a restart
+    restart_required = any(
+        k == "opencode.exit_source"
+        or (k not in live and not k.startswith(live_prefixes)) for k in changed)
+    return {"changed": changed, "restart_required": restart_required}
 
 
 @router.post("/admin/dash/import")
