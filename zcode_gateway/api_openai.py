@@ -98,9 +98,9 @@ async def _opencode_chat(state, body: dict[str, Any]):
             break
         started = time.monotonic()
         try:
-            status, text = await oc.post(oc.base + "/chat/completions",
-                                         oc.headers(), json.dumps(upstream),
-                                         exit_.port if exit_ else None)
+            status, text, retry_after = await oc.post(
+                oc.base + "/chat/completions", oc.headers(), json.dumps(upstream),
+                exit_.port if exit_ else None)
         except Exception as exc:
             ms = int((time.monotonic() - started) * 1000)
             oc._record(upstream_model, exit_.ip if exit_ else None, 0, ms, "connect")
@@ -121,7 +121,7 @@ async def _opencode_chat(state, body: dict[str, Any]):
             oc._record(upstream_model, exit_.ip if exit_ else None, status, ms, "http")
             last = (mapped, code, message)
             if mapped == 429 and code == "free_allowance_reached":
-                oc.note_limit(exit_.ip if exit_ else None)
+                oc.note_limit(exit_.ip if exit_ else None, retry_after)
                 if oc.rotate:
                     continue                  # the next exit has its own allowance
             if exit_ and mapped in (403, 451, 502, 503, 504) and oc.rotate:

@@ -71,8 +71,8 @@ class Shim:
                 pass
 
     async def post(self, url: str, headers: dict[str, str], body: str,
-                   port: int | None) -> tuple[int, str]:
-        """(status, text). Raises ShimUnavailable on a transport failure."""
+                   port: int | None) -> tuple[int, str, int]:
+        """(status, text, retry_after_s). Raises ShimUnavailable on a failure."""
         async with self._lock:
             if not self.running:
                 await self.start()
@@ -96,4 +96,5 @@ class Shim:
                 raise ShimUnavailable("shim sent a bad line") from exc
             if out.get("error"):
                 raise ShimUnavailable(str(out["error"]))
-            return int(out.get("status") or 0), str(out.get("body") or "")
+            return (int(out.get("status") or 0), str(out.get("body") or ""),
+                    int(out.get("retryAfter") or 0))

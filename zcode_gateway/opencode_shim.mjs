@@ -30,7 +30,8 @@ async function send(msg) {
   try {
     const res = await fetch(msg.url, init)
     const text = await res.text()
-    return { id: msg.id, status: res.status, body: text }
+    return { id: msg.id, status: res.status, body: text,
+             retryAfter: Number(res.headers.get("retry-after")) || 0 }
   } catch (err) {
     return { id: msg.id, error: String(err?.message ?? err) }
   }

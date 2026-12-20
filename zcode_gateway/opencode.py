@@ -239,16 +239,20 @@ class OpenCode:
             return self.exits.next_free_in() if self.exits.counts()["ready"] == 0 else 0
         return max(0, int(self._limited_until - time.time() + .999))
 
-    def note_limit(self, exit_ip: str | None = None) -> None:
+    def note_limit(self, exit_ip: str | None = None, retry_after_s: int | None = None) -> None:
+        """Spend the exit. The tier sends `retry-after` (~3600-4300 s, a rolling
+        window), so the server's number wins over the configured pause: using
+        the configured 1800 s came back to a still-blocked address."""
+        pause = retry_after_s or self.cfg.exit_spent_s
         if self.rotate and exit_ip:
-            self.exits.note_spent(exit_ip, self.cfg.exit_spent_s)
+            self.exits.note_spent(exit_ip, pause)
             if self.exits.counts()["ready"] == 0 and not self._was_all_spent:
                 self._was_all_spent = True
                 self._emit("opencode_allowance", "error",
                            "OpenCode's free allowance is spent on every exit; "
                            f"next retry in {self.exits.next_free_in() // 60} min")
         else:
-            self._limited_until = time.time() + self.cfg.exit_spent_s
+            self._limited_until = time.time() + pause
 
     def note_success(self, exit_ip: str | None = None) -> None:
         self._limited_until = 0.0
@@ -367,8 +371,8 @@ class OpenCode:
         self._retired.clear()
 
     async def post(self, url: str, headers: dict[str, str], body: str,
-                   port: int | None) -> tuple[int, str]:
-        """Send one request over Bun. (status, text)."""
+                   port: int | None) -> tuple[int, str, int]:
+        """Send one request over Bun. (status, text, retry_after_s)."""
         return await self.shim.post(url, headers, body, port)
 
     # ---- observability ----------------------------------------------------- #
@@ -406,6 +410,6 @@ class OpenCode:
                 message or "the tier did not accept the OpenCode client identity")
         if "FREEUSAGE" in flat or "FREEUSAGELIMIT" in flat:
             return 429, "free_allowance_reached", (
-                "OpenCode's free allowance for this address is spent; "
-                "retry later or route through another exit")
+                "OpenCode's free allowance for this address is spent "
+                "(a rolling window; the address clears on its own)")
         return status, code.lower() or f"http_{status}", message or f"OpenCode HTTP {status}"

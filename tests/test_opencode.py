@@ -165,6 +165,20 @@ def test_without_rotation_the_pause_is_local():
     assert oc.limited() == 0
 
 
+def test_the_server_retry_after_beats_the_configured_pause():
+    # the tier's window is ~3600-4300 s; the configured 1800 s came back early
+    oc = _oc(OpenCodeConfig(rotate_exits=False, exit_spent_s=1800))
+    oc.note_limit(None, 3600)
+    assert oc.limited() > 3400
+
+
+def test_a_retry_after_spends_the_exit_for_that_long(tmp_path):
+    pool = _pool(tmp_path, [{"port": 1, "exit_ip": "[IP_5555eeee]"}])
+    oc = _oc(OpenCodeConfig(rotate_exits=True), pool)
+    oc.note_limit("[IP_5555eeee]", 3600)
+    assert pool.next_free_in() > 3400 and pool.pick() is None
+
+
 # ---- refusals ------------------------------------------------------------------ #
 
 def test_error_translation():
