@@ -74,6 +74,8 @@ _EDITABLE = {
     "models.pacing.max_gap_ms": int,
     "update.enabled": bool, "update.interval_hours": float,
     "notify.webhook_url": str, "notify.min_level": str,
+    "kilo.enabled": bool, "kilo.rotate_exits": bool, "kilo.exit_spent_s": int,
+    "kilo.api_key": str, "kilo.base_url": str,
     "desktop.close_to_tray": bool, "desktop.minimize_to_tray": bool,
 }
 
@@ -344,10 +346,12 @@ async def dash_settings(request: Request, key: str = Depends(admin_key)) -> dict
     # The UI keeps an empty field for it and only sends when edited.
     webhook = values.get("notify.webhook_url") or ""
     values["notify.webhook_url"] = ""
+    values["kilo.api_key"] = ""
     return {
         "config_path": str(cfg_path) if cfg_path else "",
         "values": values,
         "notify_hint": ("…" + webhook[-12:]) if webhook else "",
+        "kilo_key_set": bool(cfg.kilo.api_key),
         "effective": {
             "server": cfg.server.model_dump(exclude={"client_keys", "admin_key"}),
             "pool": cfg.pool.model_dump(),
@@ -457,6 +461,11 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
         if dotted == "notify.webhook_url" and val.strip() and not val.lower().startswith(("http://", "https://")):
             raise HTTPException(status_code=400,
                                 detail="notify.webhook_url must start with http:// or https://")
+        if dotted == "kilo.base_url" and val.strip() and not val.lower().startswith(("http://", "https://")):
+            raise HTTPException(status_code=400,
+                                detail="kilo.base_url must start with http:// or https://")
+        if dotted == "kilo.exit_spent_s" and val < 60:
+            raise HTTPException(status_code=400, detail="kilo.exit_spent_s must be >= 60")
         cur = raw
         parts = dotted.split(".")
         for part in parts[:-1]:
@@ -516,6 +525,15 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
         generator = getattr(state, "generator", None)
         if generator is not None:
             generator.allow_direct = validated.server.allow_direct
+    if any(k.startswith("kilo.") for k in values):
+        # keep the live config current (the GET reads it); the live Kilo
+        # object, when one exists, reads these per request — no restart
+        state.cfg.kilo.rotate_exits = validated.kilo.rotate_exits
+        state.cfg.kilo.exit_spent_s = validated.kilo.exit_spent_s
+        state.cfg.kilo.api_key = validated.kilo.api_key
+        state.cfg.kilo.base_url = validated.kilo.base_url
+    if any(k.startswith("kilo.") for k in values) and getattr(state, "kilo", None) is not None:
+        state.kilo.cfg = state.cfg.kilo
     # The Windows shell holds this instance, so update it in place.
     for name in ("close_to_tray", "minimize_to_tray"):
         if f"desktop.{name}" in values:
@@ -524,7 +542,7 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
         k not in ("pool.strategy", "models.default_effort", "models.force_default",
                   "pool.allow_token_refresh", "accounts.purge_suspended",
                   "server.allow_direct")
-        and not k.startswith(("desktop.", "models.glm54_reasoning.", "notify.")) for k in changed)}
+        and not k.startswith(("desktop.", "models.glm54_reasoning.", "notify.", "kilo.")) for k in changed)}
 
 
 @router.post("/admin/dash/import")
@@ -1004,6 +1022,32 @@ async def dash_notifications_test(request: Request,
     if not ok:
         raise HTTPException(status_code=503, detail="webhook outbox is full; retry shortly")
     return {"ok": True}
+
+
+@router.get("/admin/dash/kilo")
+async def kilo_status(request: Request, key: str = Depends(admin_key)) -> dict:
+    """Kilo Free health: models, exits, recent requests. 404-shaped empty
+    when Kilo is disabled so the card knows to hide."""
+    kilo = getattr(get_state(request), "kilo", None)
+    if kilo is None:
+        return {"enabled": False, "rotate": False, "limited_for_s": 0,
+                "exits": {"total": 0, "ready": 0, "spent": 0, "down": 0},
+                "models": [], "recent": []}
+    return kilo.status()
+
+
+@router.post("/admin/dash/kilo/test")
+async def kilo_test(request: Request, key: str = Depends(admin_key)) -> dict:
+    """One real request through Kilo, via the normal path, so it exercises
+    the same exits and mapping a client request would."""
+    kilo = getattr(get_state(request), "kilo", None)
+    if kilo is None:
+        raise HTTPException(status_code=400, detail="Kilo is not enabled")
+    body = {"model": "kilo/kilo-auto/free", "stream": False,
+            "messages": [{"role": "user", "content": "Reply with exactly: OK"}],
+            "max_tokens": 400}
+    from .api_openai import _kilo_chat
+    return await _kilo_chat(get_state(request), body)
 
 
 @router.get("/admin/dash/server")

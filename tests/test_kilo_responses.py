@@ -38,8 +38,10 @@ def test_kilo_catalog_keeps_free_chat_models_and_prefixes_them():
     asyncio.run(k.refresh_catalog(Http()))
     assert seen == ["https://api.kilo.ai/api/gateway/v1/models"]
     ids = [m["id"] for m in k.catalogue()]
-    assert ids == ["kilo/kilo-auto/free"]                       # paid and non-chat dropped
+    assert ids == ["kilo/free", "kilo/kilo-auto/free"]         # our router alias, then paid/non-chat dropped
     m = k.catalogue()[0]
+    assert m["router"] is True                                 # the alias, not a real model
+    m = k.catalogue()[1]
     assert m["max_output_tokens"] == 32768 and m["reasoning"] is True
     assert k.upstream_id("kilo/kilo-auto/free") == "kilo-auto/free"
     assert k.knows("kilo/kilo-auto/free") and not k.knows("kilo/nope")
@@ -229,7 +231,7 @@ def test_kilo_models_short_circuit_before_the_zcode_pool(tmp_path, monkeypatch):
         assert sent[1] == "https://api.kilo.ai/api/gateway/v1/chat/completions"
         assert sent[2]["model"] == "kilo-auto/free"             # prefix stripped
         ids = [m["id"] for m in client.get("/v1/models").json()["data"]]
-        assert "GLM-5.4" in ids and "kilo/kilo-auto/free" in ids
+        assert "GLM-5.4" in ids and "kilo/kilo-auto/free" in ids and "kilo/free" in ids
         assert client.post("/v1/chat/completions", json={"model": "kilo/nope", "messages": [{"role": "user", "content": "x"}]}).status_code == 404
 
 

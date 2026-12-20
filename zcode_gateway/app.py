@@ -137,8 +137,13 @@ async def lifespan(app: FastAPI):
     relay_manager._notify = app.state.app_state.notifications
     if cfg.kilo.enabled:
         import httpx as _httpx
-        from .kilo import Kilo
-        app.state.app_state.kilo = Kilo(cfg.kilo)
+        from .kilo import ExitPool, Kilo
+        from .paths import base_dir
+        # same manifest the signup exits use; its own ledger beside it
+        data_dir = base_dir() / "generator-data"
+        exits = ExitPool(getattr(cfg.generator, "local_exits_manifest", "") or None, data_dir)
+        app.state.app_state.kilo = Kilo(cfg.kilo, exits=exits,
+                                        notifications=app.state.app_state.notifications)
         app.state.app_state.kilo_http = _httpx.AsyncClient(timeout=cfg.kilo.timeout_s)
     if cfg.notify.webhook_url:
         app.state.app_state.notifications.configure_webhook(
@@ -221,6 +226,8 @@ async def lifespan(app: FastAPI):
         relay_manager._health_stop.set()
         if app.state.app_state.kilo_http is not None:
             await app.state.app_state.kilo_http.aclose()
+            if app.state.app_state.kilo is not None:
+                await app.state.app_state.kilo.aclose()
         login = getattr(app.state.app_state, "device_login", None)
         if login is not None and getattr(login, "_task", None) is not None:
             login.cancel()

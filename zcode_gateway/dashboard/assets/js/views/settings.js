@@ -24,7 +24,19 @@ const SECTIONS = [
     ["notify.webhook_url", "text", "Webhook URL",
       "Each warning or error is POSTed here as JSON ({title, message, level}). Telegram, Discord and Slack incoming-webhook style URLs all work. Saved on the server only; the saved value is never shown again — leave blank to keep it, or paste a new one to replace it.", { secret: true }],
     ["notify.min_level", "enum", "Send from this level",
-      "The bell always shows everything; this decides what leaves the box."],
+     "The bell always shows everything; this decides what leaves the box."],
+  ]},
+  { id: "kilo", title: "Kilo Free", desc: "The anonymous second provider. Turning it on or off needs a restart; everything here else applies at once.", rows: [
+    ["kilo.enabled", "bool", "Enable Kilo Free",
+      "Models named kilo/… are served by Kilo's free gateway instead of the Z.ai pool. Needs a restart."],
+    ["kilo.rotate_exits", "bool", "Rotate through the zc-xray exits",
+      "Kilo's free allowance is per network address. On, each request leaves from a different exit and a spent exit only pauses itself. Off, every request uses this server's address."],
+    ["kilo.exit_spent_s", "int", "An exit rests after Kilo's limit",
+      "How long an exit that answered 429 is left alone before it is tried again.", { unit: "s", min: 60 }],
+    ["kilo.api_key", "text", "Kilo API key",
+      "Optional. Unlocks the paid models. Leave blank for free models only; the saved key is never shown again.", { secret: true }],
+    ["kilo.base_url", "text", "Kilo gateway URL",
+      "Only change if Kilo moves its endpoint.", { adv: true }],
   ]},
   { id: "accounts", title: "Accounts", desc: "Where the gateway finds the Zcode accounts it uses.", rows: [
     ["accounts.source", "enum", "Where accounts come from",
@@ -212,7 +224,9 @@ export async function mount({ root, signal }) {
       value: o.secret ? "" : (cur ?? ""),
       spellcheck: false,
       autocomplete: o.secret ? "off" : null,
-      placeholder: o.secret && data?.notify_hint ? "saved " + data.notify_hint : null,
+      placeholder: o.secret && path === "notify.webhook_url" && data?.notify_hint ? "saved " + data.notify_hint
+        : o.secret && path === "kilo.api_key" && data?.kilo_key_set ? "key saved (leave blank to keep)"
+        : null,
       "aria-label": o.label,
       min: o.min, max: o.max,
       step: kind === "float" ? "any" : (numeric ? "1" : null),

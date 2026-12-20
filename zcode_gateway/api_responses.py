@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
 from .deps import client_key, get_state
+from .api_openai import _kilo_fallback
 from .service import NoAccountsAvailable, UpstreamFailure, aggregate_openai_stream
 from .translate_anthropic import extract_stream_error, stream_had_content
 from .upstream import openai_error
@@ -330,8 +331,23 @@ async def create_response(
         return JSONResponse(chat_to_response(completion, upstream_model, resp_id))
 
     except NoAccountsAvailable:
+        fell = await _kilo_fallback(state, {**chat, "stream": False}, body.get("model"))
+        if fell is not None:
+            return _as_response(fell, resp_id, wants_stream)
         return _err(503, "no_accounts_available", "no usable Zcode account in the pool")
     except UpstreamFailure as exc:
+        fell = await _kilo_fallback(state, {**chat, "stream": False}, body.get("model"))
+        if fell is not None:
+            return _as_response(fell, resp_id, wants_stream)
         return JSONResponse(status_code=exc.status, content=openai_error(exc.status, exc.code, exc.message, exc.extra()))
     except ValueError:
         return _err(502, "bad_upstream_stream", "the upstream stream could not be read")
+
+
+def _as_response(fell, resp_id: str, wants_stream: bool):
+    """A Kilo fallback answers in Chat shape; a Responses client needs the
+    Responses shape (or an error, passed through unchanged)."""
+    if fell.status_code != 200 or wants_stream:
+        return fell
+    model = (fell.body and json.loads(fell.body).get("model")) or "kilo"
+    return JSONResponse(chat_to_response(json.loads(fell.body), model, resp_id))

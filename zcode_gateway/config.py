@@ -319,6 +319,9 @@ class KiloConfig(BaseModel):
     api_key: str = ""                    # optional: unlocks the paid models
     catalog_ttl_s: int = Field(default=3600, ge=60)
     timeout_s: int = Field(default=300, ge=1)
+    # rotate through the local zc-xray exits (Kilo's allowance is per address)
+    rotate_exits: bool = True
+    exit_spent_s: int = Field(default=1800, ge=60)
 
 
 class AutoFreeFallbackConfig(BaseModel):

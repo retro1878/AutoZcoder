@@ -8,7 +8,7 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
 from .deps import client_key, get_state
@@ -55,8 +55,13 @@ async def list_models(request: Request, key: str = Depends(client_key)) -> dict:
 
 
 async def _kilo_chat(state, body: dict[str, Any]):
-    """Pass a `kilo/` model straight through. Returns a Response, or None when
-    the model is not Kilo's (the caller then takes the ZCode path)."""
+    """Serve a `kilo/` model. Returns a Response, or None when the model is
+    not Kilo's (the caller then takes the ZCode path).
+
+    With exit rotation, a 429 spends only the exit that answered it and the
+    request moves to the next exit before it is reported as a failure; a
+    connect error sits that exit out for a while. The client sees a 429 only
+    once every exit is spent."""
     kilo = state.kilo
     if kilo is None or not kilo.is_kilo(body.get("model")):
         return None
@@ -68,57 +73,96 @@ async def _kilo_chat(state, body: dict[str, Any]):
             return _error_response(502, "kilo_unavailable", f"Kilo catalog unreachable: {exc}")
         if not kilo.knows(model):
             return _error_response(404, "model_not_found", f"unknown Kilo model: {model}")
+    wants_stream = bool(body.get("stream", False))
     wait = kilo.limited()
-    if wait:
+    if wait and not kilo.rotate:
         return _error_response(429, "free_allowance_reached",
                                "Kilo's free allowance for this address is spent",
                                {"retry_after": wait})
-    upstream = {k: v for k, v in body.items() if not k.startswith("_")}
-    upstream["model"] = kilo.upstream_id(model)
-    upstream.pop("stream_options", None)      # Kilo rejects unknown fields on some models
-    wants_stream = bool(body.get("stream", False))
-    upstream["stream"] = wants_stream
-    if wants_stream:
-        # the request opens before the response starts (a failure must still
-        # be a status code), then the upstream frames are relayed as they come
-        req = state.kilo_http.build_request("POST", kilo.base + "/chat/completions",
-                                            json=upstream, headers=kilo.headers())
+    # one try per distinct outcome: a spent or down exit must not end the
+    # request while another exit could serve it
+    tries = 4 if kilo.rotate else 1
+    last: tuple[int, str, str] | None = None
+    for _ in range(tries):
+        upstream_model, upstream, exit_ = kilo.prepare(model, body)
+        upstream["stream"] = wants_stream
+        if kilo.rotate and exit_ is None:
+            wait = kilo.limited()
+            last = (429, "free_allowance_reached",
+                    "Kilo's free allowance is spent on every exit" if wait
+                    else "no Kilo exit is ready")
+            break
+        started = time.monotonic()
+        client = await kilo.client_for(exit_.ip if exit_ else None, exit_.port if exit_ else None)
         try:
-            upstream_resp = await state.kilo_http.send(req, stream=True)
+            if wants_stream:
+                # open before responding (a failure must still be a status
+                # code), then relay the upstream frames as they come
+                req = (client or state.kilo_http).build_request(
+                    "POST", kilo.base + "/chat/completions", json=upstream, headers=kilo.headers())
+                resp = await (client or state.kilo_http).send(req, stream=True)
+            else:
+                resp = await (client or state.kilo_http).post(
+                    kilo.base + "/chat/completions", json=upstream, headers=kilo.headers())
         except Exception as exc:
+            ms = int((time.monotonic() - started) * 1000)
+            kilo._record(upstream_model, exit_.ip if exit_ else None, 0, ms, "connect")
+            if exit_:
+                kilo.exits.note_down(exit_.ip)
+                last = (502, "kilo_unavailable", f"Kilo unreachable: {type(exc).__name__}")
+                continue
             return _error_response(502, "kilo_unavailable", f"Kilo unreachable: {type(exc).__name__}")
-        if upstream_resp.status_code >= 400:
+        ms = int((time.monotonic() - started) * 1000)
+        if resp.status_code >= 400:
             try:
-                raw = await upstream_resp.aread()
-                err_body = json.loads(raw) if raw else {}
+                if wants_stream:
+                    raw = await resp.aread()
+                    err_body = json.loads(raw) if raw else {}
+                    await resp.aclose()
+                else:
+                    err_body = resp.json()
             except ValueError:
                 err_body = {}
-            await upstream_resp.aclose()
-            status, code, message = kilo.translate_error(upstream_resp.status_code, err_body)
+            status, code, message = kilo.translate_error(resp.status_code, err_body)
+            kilo._record(upstream_model, exit_.ip if exit_ else None, resp.status_code, ms, "http")
+            last = (status, code, message)
             if status == 429 and code == "free_allowance_reached":
-                kilo.note_limit()
-            return _error_response(status, code, message)
-        kilo.note_success()
-        return StreamingResponse(upstream_resp.aiter_raw(),
-                                 media_type="text/event-stream", headers=SSE_HEADERS,
-                                 background=BackgroundTask(upstream_resp.aclose))
-    try:
-        r = await state.kilo_http.post(kilo.base + "/chat/completions",
-                                       json=upstream, headers=kilo.headers())
-    except Exception as exc:
-        return _error_response(502, "kilo_unavailable", f"Kilo unreachable: {type(exc).__name__}")
-    if r.status_code >= 400:
-        try:
-            err_body = r.json()
-        except ValueError:
-            err_body = {}
-        status, code, message = kilo.translate_error(r.status_code, err_body)
-        if status == 429 and code == "free_allowance_reached":
-            kilo.note_limit()
-        extra = {"retry_after": kilo.limited()} if kilo.limited() else None
-        return _error_response(status, code, message, extra)
-    kilo.note_success()
-    return JSONResponse(r.json(), status_code=r.status_code)
+                kilo.note_limit(exit_.ip if exit_ else None)
+                if kilo.rotate:
+                    continue                      # the next exit has its own allowance
+            if exit_ and status in (403, 451, 502, 503, 504):
+                kilo.exits.note_down(exit_.ip)
+                continue
+            break                                   # a definitive answer (404, 400) stands
+        kilo._record(upstream_model, exit_.ip if exit_ else None, 200, ms, "http")
+        kilo.note_success(exit_.ip if exit_ else None)
+        if wants_stream:
+            # frames are relayed untouched: Kilo's `reasoning` deltas reach the
+            # client as they are (OpenAI-compatible clients ignore unknown keys)
+            return StreamingResponse(resp.aiter_raw(), media_type="text/event-stream",
+                                     headers=SSE_HEADERS, background=BackgroundTask(resp.aclose))
+        return JSONResponse(kilo.decorate(resp.json()), status_code=resp.status_code)
+    status, code, message = last or (502, "kilo_unavailable", "Kilo unavailable")
+    extra = {"retry_after": kilo.limited()} if kilo.limited() else None
+    return _error_response(status, code, message, extra)
+
+
+async def _kilo_fallback(state, body: dict[str, Any], requested) -> Response | None:
+    """The ZCode pool could not serve this request. When the fallback chain
+    ends in a Kilo model and Kilo is enabled, serve it from Kilo instead.
+    The answer names the model that actually responded."""
+    kilo = getattr(state, "kilo", None)
+    chain = state.cfg.models.auto_free_fallback
+    if kilo is None or not chain.enabled or not chain.chain:
+        return None
+    tail = [m for m in chain.chain if kilo.is_kilo(m)]
+    if not tail:
+        return None
+    if kilo.is_kilo(requested):
+        return None                      # it already was a Kilo request
+    retry = dict(body)
+    retry["model"] = tail[-1]
+    return await _kilo_chat(state, retry)
 
 
 @router.get("/models")
@@ -209,9 +253,15 @@ async def chat_completions(
         return JSONResponse(completion)
 
     except NoAccountsAvailable:
+        fell = await _kilo_fallback(state, body, requested)
+        if fell is not None:
+            return fell
         return _error_response(503, "no_accounts_available",
                                "no usable Zcode account in the pool")
     except UpstreamFailure as exc:
+        fell = await _kilo_fallback(state, body, requested)
+        if fell is not None:
+            return fell
         return _error_response(exc.status, exc.code, exc.message, exc.extra())
 
 
