@@ -1,0 +1,738 @@
+======================================================================
+#1  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: 5d20a2c4d42a83b7d69642b7d777b090-5a0fbf4b8a304320-1-91f280bd556d78ff
+  traceparent: 00-5d20a2c4d42a83b7d69642b7d777b090-5a0fbf4b8a304320-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c3ffa21ffds29DlRWDUGCjIF
+  x-opencode-session-id: ses_d6c3ffa21ffds29DlRWDUGCjIF
+  x-session-affinity: ses_d6c3ffa21ffds29DlRWDUGCjIF
+  x-session-id: ses_d6c3ffa21ffds29DlRWDUGCjIF
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 11203
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 4378
+  Server: cloudflare
+  CF-RAY: a6cf33f74d7bdf99-AMS
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (33373 chars):
+  keys: ['model', 'messages', 'tools', 'stream', 'stream_options', 'max_completion_tokens']
+  model: big-pickle | stream: True
+  tools: 12 ['edit', 'glob', 'grep', 'question', 'read', 'shell', 'skill', 'subagent', 'webfetch', 'websearch', 'write', 'execute']
+  messages: [('system', 19163), ('user', 2)]
+  <env>: '<env>\n  Working directory: C:\\Users\\softlight1878\\Documents\\Default Project\n  Workspace root folder: C:\\Users\\softlight1878\\Documents\\Default Project\n  Is directory a git repo: no\n  Platform: win32\n</env>\n\nPrefer C:\\Users\\softlight1878\\AppData\\Local\\Temp\\opencode over generic system temporary directories such as /tmp; it is pre-'
+======================================================================
+#2  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: 3a4a3a75f6723abe78439b0e2432feb8-34217dbca9c67150-1-51b047a58f46eb47
+  traceparent: 00-3a4a3a75f6723abe78439b0e2432feb8-34217dbca9c67150-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c396cfdffdDDSlgTwLIqHzRH
+  x-opencode-session-id: ses_d6c396cfdffdDDSlgTwLIqHzRH
+  x-session-affinity: ses_d6c396cfdffdDDSlgTwLIqHzRH
+  x-session-id: ses_d6c396cfdffdDDSlgTwLIqHzRH
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 1067
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 4304
+  Server: cloudflare
+  CF-RAY: a6cf3581bbe73366-AMS
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (2109 chars):
+  keys: ['model', 'messages', 'stream', 'stream_options']
+  model: big-pickle | stream: True
+  tools: 0 []
+  messages: [('system', 1806), ('user', 99)]
+  <env>: <none>
+======================================================================
+#3  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: 3a4a3a75f6723abe78439b0e2432feb8-385b031f92545f89-1-cd4d339573c63c50
+  traceparent: 00-3a4a3a75f6723abe78439b0e2432feb8-385b031f92545f89-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c396cfdffdDDSlgTwLIqHzRH
+  x-opencode-session-id: ses_d6c396cfdffdDDSlgTwLIqHzRH
+  x-session-affinity: ses_d6c396cfdffdDDSlgTwLIqHzRH
+  x-session-id: ses_d6c396cfdffdDDSlgTwLIqHzRH
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 11203
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 3959
+  Server: cloudflare
+  CF-RAY: a6cf35b04c03fa7b-AMS
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (33373 chars):
+  keys: ['model', 'messages', 'tools', 'stream', 'stream_options', 'max_completion_tokens']
+  model: big-pickle | stream: True
+  tools: 12 ['edit', 'glob', 'grep', 'question', 'read', 'shell', 'skill', 'subagent', 'webfetch', 'websearch', 'write', 'execute']
+  messages: [('system', 19163), ('user', 2)]
+  <env>: '<env>\n  Working directory: C:\\Users\\softlight1878\\Documents\\Default Project\n  Workspace root folder: C:\\Users\\softlight1878\\Documents\\Default Project\n  Is directory a git repo: no\n  Platform: win32\n</env>\n\nPrefer C:\\Users\\softlight1878\\AppData\\Local\\Temp\\opencode over generic system temporary directories such as /tmp; it is pre-'
+======================================================================
+#4  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: 660e1d003a77f0ce53dc2593fbbc2d5e-e149d75a777ab9cc-1-036d301da8a955cc
+  traceparent: 00-660e1d003a77f0ce53dc2593fbbc2d5e-e149d75a777ab9cc-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c376015ffdXkbOfgcboiarHy
+  x-opencode-session-id: ses_d6c376015ffdXkbOfgcboiarHy
+  x-session-affinity: ses_d6c376015ffdXkbOfgcboiarHy
+  x-session-id: ses_d6c376015ffdXkbOfgcboiarHy
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 1069
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 4319
+  Server: cloudflare
+  CF-RAY: a6cf3895ce1ec771-NRT
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (2112 chars):
+  keys: ['model', 'messages', 'stream', 'stream_options']
+  model: big-pickle | stream: True
+  tools: 0 []
+  messages: [('system', 1806), ('user', 102)]
+  <env>: <none>
+======================================================================
+#5  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: 660e1d003a77f0ce53dc2593fbbc2d5e-3752c73797171ac1-1-04852fe20f69cbe7
+  traceparent: 00-660e1d003a77f0ce53dc2593fbbc2d5e-3752c73797171ac1-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c376015ffdXkbOfgcboiarHy
+  x-opencode-session-id: ses_d6c376015ffdXkbOfgcboiarHy
+  x-session-affinity: ses_d6c376015ffdXkbOfgcboiarHy
+  x-session-id: ses_d6c376015ffdXkbOfgcboiarHy
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 11204
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 4157
+  Server: cloudflare
+  CF-RAY: a6cf389a0d78592c-NRT
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (33376 chars):
+  keys: ['model', 'messages', 'tools', 'stream', 'stream_options', 'max_completion_tokens']
+  model: big-pickle | stream: True
+  tools: 12 ['edit', 'glob', 'grep', 'question', 'read', 'shell', 'skill', 'subagent', 'webfetch', 'websearch', 'write', 'execute']
+  messages: [('system', 19163), ('user', 5)]
+  <env>: '<env>\n  Working directory: C:\\Users\\softlight1878\\Documents\\Default Project\n  Workspace root folder: C:\\Users\\softlight1878\\Documents\\Default Project\n  Is directory a git repo: no\n  Platform: win32\n</env>\n\nPrefer C:\\Users\\softlight1878\\AppData\\Local\\Temp\\opencode over generic system temporary directories such as /tmp; it is pre-'
+======================================================================
+#6  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: 435656291d8115706f92fc5b9a259c24-3c0cb4118706642b-1-4fdd97c2d59dc1a7
+  traceparent: 00-435656291d8115706f92fc5b9a259c24-3c0cb4118706642b-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c3728bcffdVOnGKMFbMH9Q4f
+  x-opencode-session-id: ses_d6c3728bcffdVOnGKMFbMH9Q4f
+  x-session-affinity: ses_d6c3728bcffdVOnGKMFbMH9Q4f
+  x-session-id: ses_d6c3728bcffdVOnGKMFbMH9Q4f
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 1076
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 3640
+  Server: cloudflare
+  CF-RAY: a6cf38d85a61c771-NRT
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (2119 chars):
+  keys: ['model', 'messages', 'stream', 'stream_options']
+  model: mimo-v2.6-flash-free | stream: True
+  tools: 0 []
+  messages: [('system', 1806), ('user', 99)]
+  <env>: <none>
+======================================================================
+#7  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: 435656291d8115706f92fc5b9a259c24-691895e74de6f5ac-1-f9b0a27409463c4c
+  traceparent: 00-435656291d8115706f92fc5b9a259c24-691895e74de6f5ac-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c3728bcffdVOnGKMFbMH9Q4f
+  x-opencode-session-id: ses_d6c3728bcffdVOnGKMFbMH9Q4f
+  x-session-affinity: ses_d6c3728bcffdVOnGKMFbMH9Q4f
+  x-session-id: ses_d6c3728bcffdVOnGKMFbMH9Q4f
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 11219
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 3771
+  Server: cloudflare
+  CF-RAY: a6cf38d85abd592c-NRT
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (33403 chars):
+  keys: ['model', 'messages', 'tools', 'stream', 'stream_options', 'max_completion_tokens']
+  model: mimo-v2.6-flash-free | stream: True
+  tools: 12 ['edit', 'glob', 'grep', 'question', 'read', 'shell', 'skill', 'subagent', 'webfetch', 'websearch', 'write', 'execute']
+  messages: [('system', 19183), ('user', 2)]
+  <env>: '<env>\n  Working directory: C:\\Users\\softlight1878\\Documents\\Default Project\n  Workspace root folder: C:\\Users\\softlight1878\\Documents\\Default Project\n  Is directory a git repo: no\n  Platform: win32\n</env>\n\nPrefer C:\\Users\\softlight1878\\AppData\\Local\\Temp\\opencode over generic system temporary directories such as /tmp; it is pre-'
+======================================================================
+#8  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: 177301280a376c4e8b67c9b1aa272fd7-b7fe781d9ec607d0-1-d4d4e0f41fe44e79
+  traceparent: 00-177301280a376c4e8b67c9b1aa272fd7-b7fe781d9ec607d0-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c35309cffdqMbk133yM1Il9s
+  x-opencode-session-id: ses_d6c35309cffdqMbk133yM1Il9s
+  x-session-affinity: ses_d6c35309cffdqMbk133yM1Il9s
+  x-session-id: ses_d6c35309cffdqMbk133yM1Il9s
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 1067
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 3910
+  Server: cloudflare
+  CF-RAY: a6cf3c0c8ebac4ec-FRA
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (2109 chars):
+  keys: ['model', 'messages', 'stream', 'stream_options']
+  model: big-pickle | stream: True
+  tools: 0 []
+  messages: [('system', 1806), ('user', 99)]
+  <env>: <none>
+======================================================================
+#9  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: 177301280a376c4e8b67c9b1aa272fd7-cd63bd06e78dd38d-1-9b659e84f9657a32
+  traceparent: 00-177301280a376c4e8b67c9b1aa272fd7-cd63bd06e78dd38d-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c35309cffdqMbk133yM1Il9s
+  x-opencode-session-id: ses_d6c35309cffdqMbk133yM1Il9s
+  x-session-affinity: ses_d6c35309cffdqMbk133yM1Il9s
+  x-session-id: ses_d6c35309cffdqMbk133yM1Il9s
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 11203
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 3942
+  Server: cloudflare
+  CF-RAY: a6cf3c0fed3e3a92-FRA
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (33373 chars):
+  keys: ['model', 'messages', 'tools', 'stream', 'stream_options', 'max_completion_tokens']
+  model: big-pickle | stream: True
+  tools: 12 ['edit', 'glob', 'grep', 'question', 'read', 'shell', 'skill', 'subagent', 'webfetch', 'websearch', 'write', 'execute']
+  messages: [('system', 19163), ('user', 2)]
+  <env>: '<env>\n  Working directory: C:\\Users\\softlight1878\\Documents\\Default Project\n  Workspace root folder: C:\\Users\\softlight1878\\Documents\\Default Project\n  Is directory a git repo: no\n  Platform: win32\n</env>\n\nPrefer C:\\Users\\softlight1878\\AppData\\Local\\Temp\\opencode over generic system temporary directories such as /tmp; it is pre-'
+======================================================================
+#10  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: 0155da156a86ce3363e0b39c11e2d126-fa27d5f67ef94e5d-1-88200de5b5bf1835
+  traceparent: 00-0155da156a86ce3363e0b39c11e2d126-fa27d5f67ef94e5d-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c33012dffdzadS6W64cGZuQY
+  x-opencode-session-id: ses_d6c33012dffdzadS6W64cGZuQY
+  x-session-affinity: ses_d6c33012dffdzadS6W64cGZuQY
+  x-session-id: ses_d6c33012dffdzadS6W64cGZuQY
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 1067
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 4445
+  Server: cloudflare
+  CF-RAY: a6cf3f90cf6880f7-SIN
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (2110 chars):
+  keys: ['model', 'messages', 'stream', 'stream_options']
+  model: iceman-free | stream: True
+  tools: 0 []
+  messages: [('system', 1806), ('user', 99)]
+  <env>: <none>
+======================================================================
+#11  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: 0155da156a86ce3363e0b39c11e2d126-400f1fd97286d808-1-44c75230d8c1d6e0
+  traceparent: 00-0155da156a86ce3363e0b39c11e2d126-400f1fd97286d808-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c33012dffdzadS6W64cGZuQY
+  x-opencode-session-id: ses_d6c33012dffdzadS6W64cGZuQY
+  x-session-affinity: ses_d6c33012dffdzadS6W64cGZuQY
+  x-session-id: ses_d6c33012dffdzadS6W64cGZuQY
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 11208
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 4001
+  Server: cloudflare
+  CF-RAY: a6cf3f90dd2d5f6e-SIN
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (33377 chars):
+  keys: ['model', 'messages', 'tools', 'stream', 'stream_options', 'max_completion_tokens']
+  model: iceman-free | stream: True
+  tools: 12 ['edit', 'glob', 'grep', 'question', 'read', 'shell', 'skill', 'subagent', 'webfetch', 'websearch', 'write', 'execute']
+  messages: [('system', 19165), ('user', 2)]
+  <env>: '<env>\n  Working directory: C:\\Users\\softlight1878\\Documents\\Default Project\n  Workspace root folder: C:\\Users\\softlight1878\\Documents\\Default Project\n  Is directory a git repo: no\n  Platform: win32\n</env>\n\nPrefer C:\\Users\\softlight1878\\AppData\\Local\\Temp\\opencode over generic system temporary directories such as /tmp; it is pre-'
+======================================================================
+#12  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: c324808527bf699aceb3960dba4728b9-f0152b2ed78f6228-1-8095eb4e96f7187e
+  traceparent: 00-c324808527bf699aceb3960dba4728b9-f0152b2ed78f6228-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c33012dffdzadS6W64cGZuQY
+  x-opencode-session-id: ses_d6c33012dffdzadS6W64cGZuQY
+  x-session-affinity: ses_d6c33012dffdzadS6W64cGZuQY
+  x-session-id: ses_d6c33012dffdzadS6W64cGZuQY
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 1067
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 4132
+  Server: cloudflare
+  CF-RAY: a6cf400d58d980f7-SIN
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (2110 chars):
+  keys: ['model', 'messages', 'stream', 'stream_options']
+  model: iceman-free | stream: True
+  tools: 0 []
+  messages: [('system', 1806), ('user', 99)]
+  <env>: <none>
+======================================================================
+#13  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: c324808527bf699aceb3960dba4728b9-3b73aa91e554abdc-1-540f6cfb579d6ad9
+  traceparent: 00-c324808527bf699aceb3960dba4728b9-3b73aa91e554abdc-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c33012dffdzadS6W64cGZuQY
+  x-opencode-session-id: ses_d6c33012dffdzadS6W64cGZuQY
+  x-session-affinity: ses_d6c33012dffdzadS6W64cGZuQY
+  x-session-id: ses_d6c33012dffdzadS6W64cGZuQY
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 11208
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 4119
+  Server: cloudflare
+  CF-RAY: a6cf400d59985f6e-SIN
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (33408 chars):
+  keys: ['model', 'messages', 'tools', 'stream', 'stream_options', 'max_completion_tokens']
+  model: iceman-free | stream: True
+  tools: 12 ['edit', 'glob', 'grep', 'question', 'read', 'shell', 'skill', 'subagent', 'webfetch', 'websearch', 'write', 'execute']
+  messages: [('system', 19165), ('user', 2), ('user', 2)]
+  <env>: '<env>\n  Working directory: C:\\Users\\softlight1878\\Documents\\Default Project\n  Workspace root folder: C:\\Users\\softlight1878\\Documents\\Default Project\n  Is directory a git repo: no\n  Platform: win32\n</env>\n\nPrefer C:\\Users\\softlight1878\\AppData\\Local\\Temp\\opencode over generic system temporary directories such as /tmp; it is pre-'
+======================================================================
+#14  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: c46d62cee6fe6bc186ef20b8bfa1c4f1-df1884e174afb024-1-45ab9842302b9005
+  traceparent: 00-c46d62cee6fe6bc186ef20b8bfa1c4f1-df1884e174afb024-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c33012dffdzadS6W64cGZuQY
+  x-opencode-session-id: ses_d6c33012dffdzadS6W64cGZuQY
+  x-session-affinity: ses_d6c33012dffdzadS6W64cGZuQY
+  x-session-id: ses_d6c33012dffdzadS6W64cGZuQY
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 1067
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 3949
+  Server: cloudflare
+  CF-RAY: a6cf41547e2ec8e6-IST
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (2110 chars):
+  keys: ['model', 'messages', 'stream', 'stream_options']
+  model: iceman-free | stream: True
+  tools: 0 []
+  messages: [('system', 1806), ('user', 99)]
+  <env>: <none>
+======================================================================
+#15  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: c46d62cee6fe6bc186ef20b8bfa1c4f1-a6663841a94878de-1-24cb63c24cdc1aba
+  traceparent: 00-c46d62cee6fe6bc186ef20b8bfa1c4f1-a6663841a94878de-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c33012dffdzadS6W64cGZuQY
+  x-opencode-session-id: ses_d6c33012dffdzadS6W64cGZuQY
+  x-session-affinity: ses_d6c33012dffdzadS6W64cGZuQY
+  x-session-id: ses_d6c33012dffdzadS6W64cGZuQY
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 11209
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 4421
+  Server: cloudflare
+  CF-RAY: a6cf41548d033b72-IST
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (33439 chars):
+  keys: ['model', 'messages', 'tools', 'stream', 'stream_options', 'max_completion_tokens']
+  model: iceman-free | stream: True
+  tools: 12 ['edit', 'glob', 'grep', 'question', 'read', 'shell', 'skill', 'subagent', 'webfetch', 'websearch', 'write', 'execute']
+  messages: [('system', 19165), ('user', 2), ('user', 2), ('user', 2)]
+  <env>: '<env>\n  Working directory: C:\\Users\\softlight1878\\Documents\\Default Project\n  Workspace root folder: C:\\Users\\softlight1878\\Documents\\Default Project\n  Is directory a git repo: no\n  Platform: win32\n</env>\n\nPrefer C:\\Users\\softlight1878\\AppData\\Local\\Temp\\opencode over generic system temporary directories such as /tmp; it is pre-'
+======================================================================
+#16  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: 6537fa635895a0ee26bd14da53955286-df11df2c40a54292-1-cb4ec8ca42028f24
+  traceparent: 00-6537fa635895a0ee26bd14da53955286-df11df2c40a54292-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c31a376ffdNTE3GOiy4kpJNY
+  x-opencode-session-id: ses_d6c31a376ffdNTE3GOiy4kpJNY
+  x-session-affinity: ses_d6c31a376ffdNTE3GOiy4kpJNY
+  x-session-id: ses_d6c31a376ffdNTE3GOiy4kpJNY
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 11204
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 4041
+  Server: cloudflare
+  CF-RAY: a6cf426139f3c2b9-VIE
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (33376 chars):
+  keys: ['model', 'messages', 'tools', 'stream', 'stream_options', 'max_completion_tokens']
+  model: big-pickle | stream: True
+  tools: 12 ['edit', 'glob', 'grep', 'question', 'read', 'shell', 'skill', 'subagent', 'webfetch', 'websearch', 'write', 'execute']
+  messages: [('system', 19163), ('user', 5)]
+  <env>: '<env>\n  Working directory: C:\\Users\\softlight1878\\Documents\\Default Project\n  Workspace root folder: C:\\Users\\softlight1878\\Documents\\Default Project\n  Is directory a git repo: no\n  Platform: win32\n</env>\n\nPrefer C:\\Users\\softlight1878\\AppData\\Local\\Temp\\opencode over generic system temporary directories such as /tmp; it is pre-'
+======================================================================
+#17  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: 2f2462d40beda3a7570ad78915245609-faa9d5e8e95bf5f7-1-db450f60e5e9a9ad
+  traceparent: 00-2f2462d40beda3a7570ad78915245609-faa9d5e8e95bf5f7-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c2f6e7cffdIE9loiaY27Ne0v
+  x-opencode-session-id: ses_d6c2f6e7cffdIE9loiaY27Ne0v
+  x-session-affinity: ses_d6c2f6e7cffdIE9loiaY27Ne0v
+  x-session-id: ses_d6c2f6e7cffdIE9loiaY27Ne0v
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 1067
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 3618
+  Server: cloudflare
+  CF-RAY: a6cf4536c83ddc8d-FRA
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (2109 chars):
+  keys: ['model', 'messages', 'stream', 'stream_options']
+  model: big-pickle | stream: True
+  tools: 0 []
+  messages: [('system', 1806), ('user', 99)]
+  <env>: <none>
+======================================================================
+#18  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: 2f2462d40beda3a7570ad78915245609-7dd292cfbfea7582-1-d8b9f90bd99f12a4
+  traceparent: 00-2f2462d40beda3a7570ad78915245609-7dd292cfbfea7582-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c2f6e7cffdIE9loiaY27Ne0v
+  x-opencode-session-id: ses_d6c2f6e7cffdIE9loiaY27Ne0v
+  x-session-affinity: ses_d6c2f6e7cffdIE9loiaY27Ne0v
+  x-session-id: ses_d6c2f6e7cffdIE9loiaY27Ne0v
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 11203
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 4066
+  Server: cloudflare
+  CF-RAY: a6cf4536bcadd349-FRA
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (33373 chars):
+  keys: ['model', 'messages', 'tools', 'stream', 'stream_options', 'max_completion_tokens']
+  model: big-pickle | stream: True
+  tools: 12 ['edit', 'glob', 'grep', 'question', 'read', 'shell', 'skill', 'subagent', 'webfetch', 'websearch', 'write', 'execute']
+  messages: [('system', 19163), ('user', 2)]
+  <env>: '<env>\n  Working directory: C:\\Users\\softlight1878\\Documents\\Default Project\n  Workspace root folder: C:\\Users\\softlight1878\\Documents\\Default Project\n  Is directory a git repo: no\n  Platform: win32\n</env>\n\nPrefer C:\\Users\\softlight1878\\AppData\\Local\\Temp\\opencode over generic system temporary directories such as /tmp; it is pre-'
+======================================================================
+#19  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: cfb55a8117c848ef89b3b7c4e9555d87-7e60a24ed7668b39-1-b4b3b1e77a4ddac4
+  traceparent: 00-cfb55a8117c848ef89b3b7c4e9555d87-7e60a24ed7668b39-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c2f6e7cffdIE9loiaY27Ne0v
+  x-opencode-session-id: ses_d6c2f6e7cffdIE9loiaY27Ne0v
+  x-session-affinity: ses_d6c2f6e7cffdIE9loiaY27Ne0v
+  x-session-id: ses_d6c2f6e7cffdIE9loiaY27Ne0v
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 1067
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 4293
+  Server: cloudflare
+  CF-RAY: a6cf4575bb894c4d-AMS
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (2109 chars):
+  keys: ['model', 'messages', 'stream', 'stream_options']
+  model: big-pickle | stream: True
+  tools: 0 []
+  messages: [('system', 1806), ('user', 99)]
+  <env>: <none>
+======================================================================
+#20  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: cfb55a8117c848ef89b3b7c4e9555d87-b38258c2142ff8e7-1-466e4b86a0fa520c
+  traceparent: 00-cfb55a8117c848ef89b3b7c4e9555d87-b38258c2142ff8e7-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c2f6e7cffdIE9loiaY27Ne0v
+  x-opencode-session-id: ses_d6c2f6e7cffdIE9loiaY27Ne0v
+  x-session-affinity: ses_d6c2f6e7cffdIE9loiaY27Ne0v
+  x-session-id: ses_d6c2f6e7cffdIE9loiaY27Ne0v
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 11204
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 3701
+  Server: cloudflare
+  CF-RAY: a6cf4575adbf66e4-AMS
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (33404 chars):
+  keys: ['model', 'messages', 'tools', 'stream', 'stream_options', 'max_completion_tokens']
+  model: big-pickle | stream: True
+  tools: 12 ['edit', 'glob', 'grep', 'question', 'read', 'shell', 'skill', 'subagent', 'webfetch', 'websearch', 'write', 'execute']
+  messages: [('system', 19163), ('user', 2), ('user', 2)]
+  <env>: '<env>\n  Working directory: C:\\Users\\softlight1878\\Documents\\Default Project\n  Workspace root folder: C:\\Users\\softlight1878\\Documents\\Default Project\n  Is directory a git repo: no\n  Platform: win32\n</env>\n\nPrefer C:\\Users\\softlight1878\\AppData\\Local\\Temp\\opencode over generic system temporary directories such as /tmp; it is pre-'
+======================================================================
+#21  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: 8899b5e3272f08b970c1436beab45f7c-e0e326f2a34009f4-1-3a38c94ba0036c1c
+  traceparent: 00-8899b5e3272f08b970c1436beab45f7c-e0e326f2a34009f4-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c2ebcbdffdrDCev70uGSr78D
+  x-opencode-session-id: ses_d6c2ebcbdffdrDCev70uGSr78D
+  x-session-affinity: ses_d6c2ebcbdffdrDCev70uGSr78D
+  x-session-id: ses_d6c2ebcbdffdrDCev70uGSr78D
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 11232
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 3889
+  Server: cloudflare
+  CF-RAY: a6cf46512a0c66e4-AMS
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (33422 chars):
+  keys: ['model', 'messages', 'tools', 'stream', 'stream_options', 'max_completion_tokens']
+  model: nemotron-3.5-super-vl-free | stream: True
+  tools: 12 ['edit', 'glob', 'grep', 'question', 'read', 'shell', 'skill', 'subagent', 'webfetch', 'websearch', 'write', 'execute']
+  messages: [('system', 19195), ('user', 2)]
+  <env>: '<env>\n  Working directory: C:\\Users\\softlight1878\\Documents\\Default Project\n  Workspace root folder: C:\\Users\\softlight1878\\Documents\\Default Project\n  Is directory a git repo: no\n  Platform: win32\n</env>\n\nPrefer C:\\Users\\softlight1878\\AppData\\Local\\Temp\\opencode over generic system temporary directories such as /tmp; it is pre-'
+======================================================================
+#22  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: 8899b5e3272f08b970c1436beab45f7c-b186283485d3b514-1-b7ba2946c4d510f0
+  traceparent: 00-8899b5e3272f08b970c1436beab45f7c-b186283485d3b514-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c2ebcbdffdrDCev70uGSr78D
+  x-opencode-session-id: ses_d6c2ebcbdffdrDCev70uGSr78D
+  x-session-affinity: ses_d6c2ebcbdffdrDCev70uGSr78D
+  x-session-id: ses_d6c2ebcbdffdrDCev70uGSr78D
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 1095
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 3970
+  Server: cloudflare
+  CF-RAY: a6cf465129264c4d-AMS
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (2151 chars):
+  keys: ['model', 'messages', 'stream', 'stream_options', 'reasoning_effort']
+  model: nemotron-3.5-super-vl-free | stream: True
+  tools: 0 []
+  messages: [('system', 1806), ('user', 99)]
+  <env>: <none>
+======================================================================
+#23  POST https://opencode.ai/inference/openai/v1/chat/completions  -> 429   http=HTTP/1.1
+HEADERS (in order):
+  Authorization: Bearer public
+  Content-Encoding: gzip
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.6.6/desktop
+  b3: 8899b5e3272f08b970c1436beab45f7c-4da834c14f2264c8-1-a2846c37ecd07a8e
+  traceparent: 00-8899b5e3272f08b970c1436beab45f7c-4da834c14f2264c8-01
+  x-opencode-client: desktop
+  x-opencode-project: 7c4c9266c2c80610d18d114664cc2cf55619a040
+  x-opencode-session: ses_d6c2ebcbdffdrDCev70uGSr78D
+  x-opencode-session-id: ses_d6c2ebcbdffdrDCev70uGSr78D
+  x-session-affinity: ses_d6c2ebcbdffdrDCev70uGSr78D
+  x-session-id: ses_d6c2ebcbdffdrDCev70uGSr78D
+  Connection: keep-alive
+  Accept: */*
+  Host: opencode.ai
+  Accept-Encoding: gzip, deflate, br, zstd
+  Content-Length: 1080
+RESPONSE HEADERS:
+  Content-Type: application/json
+  Retry-After: 3611
+  Server: cloudflare
+  CF-RAY: a6cf4653fd4666e4-AMS
+RESPONSE BODY: '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to Open'
+BODY (2125 chars):
+  keys: ['model', 'messages', 'stream', 'stream_options']
+  model: nemotron-3.5-super-vl-free | stream: True
+  tools: 0 []
+  messages: [('system', 1806), ('user', 99)]
+  <env>: <none>
+======================================================================
+total opencode.ai inference requests: 23

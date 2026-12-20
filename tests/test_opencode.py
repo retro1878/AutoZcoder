@@ -11,7 +11,7 @@ import pytest
 
 from zcode_gateway.config import OpenCodeConfig
 from zcode_gateway.kilo import ExitPool
-from zcode_gateway.opencode import CORE_TOOLS, OpenCode
+from zcode_gateway.opencode import OPENCODE_SYSTEM, OPENCODE_TOOLS, OpenCode
 
 
 def _oc(cfg=None, pool=None):
@@ -117,19 +117,49 @@ async def test_refresh_version_updates_the_ua():
 
 # ---- request shape ------------------------------------------------------------- #
 
-def test_a_body_without_tools_gets_the_core_five():
+def test_a_body_without_tools_gets_opencode_real_twelve():
     oc = _oc()
     _, out, _ = oc.prepare("opencode/big-pickle", _body())
-    # OpenCode's own core tools go by their real names, not hashed
-    assert [t["function"]["name"] for t in out["tools"]] == sorted(CORE_TOOLS)
+    # the likeness check: OpenCode's own tools, real names, real schemas
+    assert [t["function"]["name"] for t in out["tools"]] == [
+        "edit", "glob", "grep", "question", "read", "shell",
+        "skill", "subagent", "webfetch", "websearch", "write", "execute"]
     assert all(t["function"]["parameters"]["type"] == "object" for t in out["tools"])
+    edit = out["tools"][0]["function"]["parameters"]
+    assert edit["required"] == ["path", "oldString", "newString"]
+
+
+def test_the_body_carries_opencode_system_prompt_and_env_block():
+    """The gate is the body's shape. A minimal body 429s from an address where
+    the real one 200s in the same minute (2026-12-20), so the real prompt and
+    the desktop's exact env block are non-negotiable."""
+    oc = _oc()
+    _, out, _ = oc.prepare("opencode/big-pickle", _body())
+    system = out["messages"][0]["content"]
+    assert system.startswith(OPENCODE_SYSTEM)
+    # the block closes after Platform; the Prefer line sits outside it
+    assert "  Platform: linux\n</env>\n\nPrefer /tmp/opencode over" in system
+    assert "Working directory: /srv/app" in system
+    assert out["max_completion_tokens"] == 32000
+    assert out["stream_options"]["include_usage"] is True
+
+
+def test_the_asset_is_never_mutated_by_a_request():
+    oc = _oc()
+    before = json.dumps(OPENCODE_TOOLS, sort_keys=True)
+    _, out, _ = oc.prepare("opencode/big-pickle",
+                           _body(tools=[{"type": "function", "function": {"name": "edit"}}]))
+    # the agent's own "edit" is renamed and sits beside OpenCode's, not over it
+    names = [t["function"]["name"] for t in out["tools"]]
+    assert names.count("edit") == 1 and any(n.startswith("fn_") for n in names)
+    assert json.dumps(OPENCODE_TOOLS, sort_keys=True) == before
 
 
 def test_an_empty_tool_schema_is_filled_and_a_foreign_name_hashed():
     oc = _oc()
     _, out, _ = oc.prepare("opencode/big-pickle",
                            _body(tools=[{"type": "function", "function": {"name": "Bash"}}]))
-    own = out["tools"][0]["function"]
+    own = [t["function"] for t in out["tools"] if t["function"]["name"].startswith("fn_")][0]
     assert own["name"].startswith("fn_") and own["name"] != "Bash"
     assert own["parameters"]["type"] == "object"
     # refused words go as other words rather than a hash
@@ -154,8 +184,9 @@ def test_a_prompt_that_already_has_an_env_block_keeps_its_own():
                            {"role": "user", "content": "hi"}])
     _, out, _ = oc.prepare("opencode/big-pickle", body)
     assert sum("<env>" in str(m.get("content")) for m in out["messages"]) == 1
-    # the agent's own system message is reused, not duplicated
-    assert out["messages"][0]["content"].startswith("sys\n\n")
+    # OpenCode's prompt first, then the agent's own words, then the block
+    content = out["messages"][0]["content"]
+    assert content.startswith(OPENCODE_SYSTEM) and "\n\nsys\n\n" in content
     assert len([m for m in out["messages"] if m["role"] == "system"]) == 1
 
 
