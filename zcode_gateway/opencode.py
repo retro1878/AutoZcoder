@@ -59,24 +59,31 @@ _STATED = [re.compile(r"<cwd>\s*((?:~?/|[A-Za-z]:[\\/]|\\\\)[^\s`'\"<>]*)\s*</cw
 _FREE_SUFFIX = re.compile(r"-free$", re.I)
 
 
+def _price(cost: dict, side: str) -> float | None:
+    """The catalog nests prices under `cost.text.<side>.price` (and the same for
+    cache); older rows put them straight on `cost`."""
+    node = cost.get("text")
+    node = node.get(side) if isinstance(node, dict) else None
+    node = node if isinstance(node, dict) else cost.get(side)
+    if not isinstance(node, dict):
+        return None
+    try:
+        return float(node.get("price"))
+    except (TypeError, ValueError):
+        return None
+
+
 def _is_free(entry: dict) -> bool:
     # shortcut: the catalog's `cost` says free (big-pickle has no -free suffix); the
     # -free id suffix is a fallback for rows that omit cost. <when to upgrade: drop the
     # suffix fallback if OpenCode ever prices a *-free id above zero>
-    mid = str(entry.get("id") or "")
-    if _FREE_SUFFIX.search(mid):
+    if _FREE_SUFFIX.search(str(entry.get("id") or "")):
         return True
     cost = entry.get("cost")
     if not isinstance(cost, dict):
         return False
-    inp = cost.get("input")
-    out = cost.get("output")
-    if not (isinstance(inp, dict) and isinstance(out, dict)):
-        return False
-    try:
-        return float(inp.get("price")) == 0.0 and float(out.get("price")) == 0.0
-    except (TypeError, ValueError):
-        return False
+    inp, out = _price(cost, "input"), _price(cost, "output")
+    return inp == 0.0 and out == 0.0
 
 
 def _now() -> float:

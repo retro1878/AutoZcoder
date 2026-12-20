@@ -40,13 +40,18 @@ def test_unknown_model_is_a_404():
 
 @pytest.mark.asyncio
 async def test_catalog_keeps_free_by_cost_not_only_suffix():
+    def cost(inp, out):
+        # the live catalog nests prices under cost.text.<side>.price
+        return {"text": {"input": {"price": inp}, "output": {"price": out}}}
+
     class R:
         status_code = 200
         def json(self):
             return {"data": [
-                {"id": "big-pickle", "cost": {"input": {"price": 0}, "output": {"price": 0}}},
-                {"id": "gpt-5-nano-free", "cost": {"input": {"price": 0}, "output": {"price": 0}}},
-                {"id": "paid-model", "cost": {"input": {"price": 5}, "output": {"price": 15}}},
+                {"id": "big-pickle", "cost": cost(0, 0)},
+                {"id": "gpt-5-nano-free", "cost": cost(0, 0)},
+                {"id": "paid-model", "cost": cost(5, 15)},
+                {"id": "old-flat-free", "cost": {"input": {"price": 0}, "output": {"price": 0}}},
                 {"id": "mystery-free-no-cost"},
             ]}
     class Http:
@@ -56,6 +61,7 @@ async def test_catalog_keeps_free_by_cost_not_only_suffix():
     ids = [m["id"] for m in oc.catalogue()]
     assert "opencode/big-pickle" in ids          # free by cost, no -free suffix
     assert "opencode/gpt-5-nano-free" in ids     # free by suffix
+    assert "opencode/old-flat-free" in ids       # the older flat cost shape
     assert "opencode/mystery-free-no-cost" not in ids  # no cost, no -free suffix -> not proven free
     assert "opencode/paid-model" not in ids
 
