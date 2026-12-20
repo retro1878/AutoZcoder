@@ -32,10 +32,9 @@ own — fetch's `*/*` is part of the shape.
   session never touched — those IPs are datacenter and read as already spent.
 - `GET /inference/v1/models` stays 200 keyless regardless; a catalog read
   consumes no allowance.
+- 2026-12-20 11:18 UTC (lead re-check, 6.5 h gap since previous probes): direct and fresh exits 20145/20250/20260 all returned 429 with `retry-after` 3648–4491 s, including never-touched exits. The allowance did **not** clear after waiting past the earlier `retry-after`.
 
-Practical consequence: exits help less than expected. Expect maybe a handful of
-completions per fresh exit, and do not probe with repeats. Roughly 50 requests
-exhausted both the direct address and the sampled exits.
+Practical consequence: exits help less than expected. Yield measured 0/exit on 5 fresh exits past the burned range (2026-12-20 acceptance). Do not probe repeatedly; one request to one fresh exit is the only safe revisit test.
 
 ## Transport
 
@@ -56,6 +55,4 @@ stack. Verified: proxied requests exit on distinct IPs.
 - 15 module tests green; full suite run on the box (1954 pass) with 6 failures
   that were missing `playwright` / no `.git` in the copy, both since fixed.
 
-Not done: a clean 20×5×3 acceptance run, because the allowance ran out. Resume
-after `retry-after` (or from a genuinely fresh address) and expect to confirm
-rather than discover.
+Not done / closed: 2026-12-20 acceptance measured **yield 0/exit** (5 fresh exits past burned range, all 429 on first touch). A later re-check (11:18 UTC, 6.5 h gap) still got 429 with retry-after 3648–4491 s on direct and never-touched exits. Do **not** "resume after retry-after" — waiting did not clear it. Revisit only if OpenCode changes its allowance policy; then one request to one fresh exit, nothing more.

@@ -1,9 +1,9 @@
 # OpenCode Free — acceptance (2026-12-20)
 
-Branch: `opencode` @ `51e365c` (local) / `8545776` synced to box before fix commit; notify fix synced to box manually.
+Branch: `opencode` @ `6a835f8` pushed. Box run was **not** a clean git checkout of a named commit: `/opt/autozcoder/oc-test` was synced by tar (zcode_gateway/tests/docs/config/scripts/tools) from the local working tree after 8545776 fixes, then `zcode_gateway/notify.py` was scp'd manually before the acceptance run. Exact box tree = unknown beyond those synced files; acceptance imported from that oc-test tree.
 Box: `167.235.243.103` (`/opt/autozcoder/oc-test`, venv `.venv`, Bun `/root/.bun/bin/bun`).
 Live gateway untouched: `MainPID=614464 NRestarts=0` (checked before and after).
-Window: last 429 was 10:12 UTC retry-after 3696s → clear ~11:14 UTC. Acceptance started 11:14:30 UTC. One pass, no retries.
+Window (observed, not predicted): last 429 was 10:12 UTC retry-after 3696s (would suggest ~11:14 UTC). **That prediction was wrong.** At 11:18 UTC (lead independent re-check, 6.5 h gap since previous probes) direct AND fresh exits 20145/20250/20260 all answered 429 with retry-after 3648–4491 s, including never-touched exits. The allowance is not a simple rolling window that waiting clears; it appears exhausted on the Hetzner IP and across the sampled pool. "Wait for retry-after" is not reliable advice. Acceptance ran at 11:14:30 UTC (one pass, no retries) and measured yield 0/5.
 
 ## Commands (exact)
 
@@ -71,3 +71,9 @@ Yield: **0 200s / exit** (5 exits sampled). All 429 on first touch, `FreeUsageLi
 ## Verdict
 
 **Do not deploy.** Yield is 0/exit on 5 fresh exits past the burned range; rotation is near-useless. The module code/shim works as designed (404, toggle-off, SSE frame relay, version refresh, settings surface), but the free-tier gate leaves no usable allowance per exit in this pool.
+
+## How to revisit
+
+- Only if OpenCode changes its free-tier allowance policy (documented change or observed behavior change).
+- One request to **one** fresh exit, nothing more. Record status + retry-after + exit IP/port. Do not probe a pool.
+- Do not "wait for retry-after" as a plan; the 11:18 UTC re-check showed 429 with 3648–4491s retry-after after a 6.5 h gap on direct and never-touched exits.
