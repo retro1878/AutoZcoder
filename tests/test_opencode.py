@@ -32,6 +32,14 @@ def test_is_opencode_and_prefix_strip():
     assert oc.upstream_id("opencode/big-pickle") == "big-pickle"
 
 
+def test_rotation_is_off_by_default():
+    """The allowance is per address and shared exits are refused: 0 of 32+
+    across two clients on 2026-12-20, every reputation class, socks and http.
+    The server's own address is the one that works, so default to direct."""
+    assert OpenCodeConfig().rotate_exits is False
+    assert OpenCode(OpenCodeConfig()).rotate is False
+
+
 def test_unknown_model_is_a_404():
     oc = _oc()
     oc._models = [{"id": "big-pickle"}]
