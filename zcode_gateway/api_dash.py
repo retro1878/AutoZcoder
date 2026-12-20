@@ -1077,6 +1077,32 @@ async def kilo_test(request: Request, key: str = Depends(admin_key)) -> dict:
     return await _kilo_chat(get_state(request), body)
 
 
+@router.get("/admin/dash/opencode")
+async def opencode_status(request: Request, key: str = Depends(admin_key)) -> dict:
+    """OpenCode Free health: models, exits, recent requests. Empty when
+    OpenCode is disabled so the card knows to hide."""
+    oc = getattr(get_state(request), "opencode", None)
+    if oc is None:
+        return {"enabled": False, "rotate": False, "version": "", "limited_for_s": 0,
+                "exits": {"total": 0, "ready": 0, "spent": 0, "down": 0},
+                "models": [], "recent": []}
+    return oc.status()
+
+
+@router.post("/admin/dash/opencode/test")
+async def opencode_test(request: Request, key: str = Depends(admin_key)) -> dict:
+    """One real request through OpenCode, via the normal path, so it exercises
+    the same exits and mapping a client request would."""
+    oc = getattr(get_state(request), "opencode", None)
+    if oc is None:
+        raise HTTPException(status_code=400, detail="OpenCode is not enabled")
+    body = {"model": "opencode/big-pickle", "stream": False,
+            "messages": [{"role": "user", "content": "Reply with exactly: OK"}],
+            "max_tokens": 400}
+    from .api_openai import _opencode_chat
+    return await _opencode_chat(get_state(request), body)
+
+
 @router.get("/admin/dash/server")
 async def dash_server(request: Request, key: str = Depends(admin_key)) -> dict:
     """Server + config info the dashboard header and Settings tab need."""
