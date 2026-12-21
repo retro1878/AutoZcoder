@@ -235,6 +235,14 @@ class Kilo:
         return bool(self.cfg.enabled)
 
     @property
+    def serving(self) -> bool:
+        """Whether a request should be routed here. The object exists from
+        startup to shutdown, so `is not None` says only that it was enabled
+        at boot; a provider switched off in Settings must stop on the next
+        request, not on the next restart."""
+        return self.enabled
+
+    @property
     def base(self) -> str:
         return (self.cfg.base_url or KiloConfig().base_url).rstrip("/")
 

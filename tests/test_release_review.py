@@ -571,30 +571,32 @@ def test_f09_enabling_a_provider_requires_a_restart(tmp_path, prefix):
         assert getattr(app2.state.app_state, prefix) is not None
 
 
-def test_f09_disabling_a_running_provider_requires_a_restart(tmp_path):
+def test_f09_disabling_a_running_provider_applies_without_a_restart(tmp_path):
+    """The routes gate on the provider's own `serving`, so switching it off
+    stops new requests at once; only switching it on builds anything."""
     cfg, conf, app = _app(tmp_path, "server:\n  host: 127.0.0.1\nkilo:\n  enabled: true\n")
     h = {"Authorization": f"Bearer {cfg.server.admin_key}"}
     with TestClient(app) as client:
         state = app.state.app_state
-        assert state.kilo is not None                                      # built at startup
+        assert state.kilo is not None and state.kilo.serving
         r = client.put("/admin/dash/settings", headers=h, json={"values": {"kilo.enabled": False}})
         assert r.status_code == 200, r.text
-        assert r.json()["restart_required"] is True
-        assert state.kilo is not None                                      # still running until restart
+        assert r.json()["restart_required"] is False          # off is live now
+        assert state.kilo is not None and not state.kilo.serving
         # other kilo.* rows still apply live
         other = client.put("/admin/dash/settings", headers=h, json={"values": {"kilo.exit_spent_s": 900}})
         assert other.json()["restart_required"] is False
         assert state.cfg.kilo.exit_spent_s == 900 and state.kilo.cfg is state.cfg.kilo
-        # still serving until the restart: the status reports the running truth,
-        # and the restart flag above is what tells the operator a restart is owed
-        assert client.get("/admin/dash/kilo", headers=h).json()["enabled"] is True
+        # the status tells the same story: not serving, nothing owed
+        st = client.get("/admin/dash/kilo", headers=h).json()
+        assert st["enabled"] is False and st["restart_pending"] is False
     assert load_config(conf).kilo.enabled is False
     cfg2 = load_config(conf)
     cfg2.update.enabled = False
     cfg2.pool.balance_poll_seconds = 0
     app2 = create_app(cfg2)
     with TestClient(app2):
-        assert app2.state.app_state.kilo is None                           # and gone after restart
+        assert app2.state.app_state.kilo is None               # and not built after restart
 
 
 # ---- F05 / F06: the streaming contract, and the error event's content ------- #

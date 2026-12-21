@@ -26,9 +26,9 @@ const SECTIONS = [
     ["notify.min_level", "enum", "Send from this level",
      "The bell always shows everything; this decides what leaves the box."],
   ]},
-  { id: "kilo", title: "Kilo Free", desc: "The anonymous second provider. Turning it on or off needs a restart; everything here else applies at once.", rows: [
+  { id: "kilo", title: "Kilo Free", desc: "The anonymous second provider. Turning it off applies at once; turning it on needs a restart. Everything here else applies at once.", rows: [
     ["kilo.enabled", "bool", "Enable Kilo Free",
-      "Models named kilo/… are served by Kilo's free gateway instead of the Z.ai pool. Needs a restart."],
+      "Models named kilo/… are served by Kilo's free gateway instead of the Z.ai pool. Turning it off stops new requests at once; turning it on needs a restart."],
     ["kilo.rotate_exits", "bool", "Rotate through the zc-xray exits",
       "Kilo's free allowance is per network address. On, each request leaves from a different exit and a spent exit only pauses itself. Off, every request uses this server's address."],
     ["kilo.exit_spent_s", "int", "An exit rests after Kilo's limit",
@@ -38,9 +38,9 @@ const SECTIONS = [
     ["kilo.base_url", "text", "Kilo gateway URL",
       "Only change if Kilo moves its endpoint.", { adv: true }],
   ]},
-  { id: "opencode", title: "OpenCode Free", desc: "A third provider, served as OpenCode's own desktop client. Turning it on or off, or changing the exit source, needs a restart; everything else applies at once.", rows: [
+  { id: "opencode", title: "OpenCode Free", desc: "A third provider, served as OpenCode's own desktop client. Turning it off applies at once; turning it on or changing the exit source needs a restart. Everything else applies at once.", rows: [
     ["opencode.enabled", "bool", "Enable OpenCode Free",
-      "Models named opencode/… are served by OpenCode's free tier. Needs a restart."],
+      "Models named opencode/… are served by OpenCode's free tier. Turning it off stops new requests at once; turning it on needs a restart."],
     ["opencode.rotate_exits", "bool", "Rotate through exits",
       "OpenCode's free allowance is per network address. Off, every request leaves from this server's address, which is the one it reliably serves. On, each request leaves from an exit chosen below."],
     ["opencode.exit_source", "enum", "Which exits to rotate through",

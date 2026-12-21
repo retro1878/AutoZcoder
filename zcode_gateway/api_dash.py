@@ -542,7 +542,10 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
             generator.allow_direct = validated.server.allow_direct
     if any(k.startswith("kilo.") for k in values):
         # keep the live config current (the GET reads it); the live Kilo
-        # object, when one exists, reads these per request — no restart
+        # object, when one exists, reads these per request — no restart.
+        # `enabled` is among them on purpose: without it the file says off
+        # while the running object still reads the value it was built with
+        state.cfg.kilo.enabled = validated.kilo.enabled
         state.cfg.kilo.rotate_exits = validated.kilo.rotate_exits
         state.cfg.kilo.exit_spent_s = validated.kilo.exit_spent_s
         state.cfg.kilo.api_key = validated.kilo.api_key
@@ -550,6 +553,7 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
     if any(k.startswith("kilo.") for k in values) and getattr(state, "kilo", None) is not None:
         state.kilo.cfg = state.cfg.kilo
     if any(k.startswith("opencode.") for k in values):
+        state.cfg.opencode.enabled = validated.opencode.enabled
         state.cfg.opencode.rotate_exits = validated.opencode.rotate_exits
         state.cfg.opencode.exit_source = validated.opencode.exit_source
         state.cfg.opencode.exit_spent_s = validated.opencode.exit_spent_s
@@ -564,13 +568,16 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
     live = ("pool.strategy", "models.default_effort", "models.force_default",
             "pool.allow_token_refresh", "accounts.purge_suspended", "server.allow_direct")
     live_prefixes = ("desktop.", "models.glm54_reasoning.", "notify.", "kilo.", "opencode.")
-    # Kilo and OpenCode are built once at startup (app.lifespan): switching
-    # either on or off, or swapping OpenCode's exit source (a new adapter),
-    # changes nothing until the gateway restarts — say so, or an operator
-    # believes a component stopped while it is still serving
-    restart_keys = ("kilo.enabled", "opencode.enabled", "opencode.exit_source")
+    # The routes gate on the provider's own `serving`, so switching a provider
+    # OFF applies on the next request — and so does switching it back on while
+    # the object still exists. Only turning on a provider that was off at boot
+    # needs a restart (the object is built in app.lifespan), and so does
+    # swapping OpenCode's exit source (the adapter is built once).
+    enabled_now = {k for k in changed if k in ("kilo.enabled", "opencode.enabled")
+                   and getattr(validated, k.split(".")[0]).enabled
+                   and getattr(state, k.split(".")[0], None) is None}
     restart_required = any(
-        k in restart_keys
+        k in enabled_now or k == "opencode.exit_source"
         or (k not in live and not k.startswith(live_prefixes)) for k in changed)
     return {"changed": changed, "restart_required": restart_required}
 
@@ -1060,18 +1067,16 @@ async def kilo_status(request: Request, key: str = Depends(admin_key)) -> dict:
     when Kilo is disabled so the card knows to hide."""
     state = get_state(request)
     kilo = getattr(state, "kilo", None)
-    # the object exists only if Kilo was enabled at startup; the config holds
-    # the saved value. When they disagree a restart is owed, and until then the
-    # card must say so rather than read the saved state as the running one.
-    restart_pending = (kilo is not None) != bool(state.cfg.kilo.enabled)
+    # `enabled` says what the routes will do right now (the provider's own
+    # `serving`), not what the saved config holds: switching off applies on
+    # the next request. A restart is owed only for turning a provider ON —
+    # the object is built in app.lifespan — and that is the pending case.
+    restart_pending = kilo is None and bool(state.cfg.kilo.enabled)
     if kilo is None:
         return {"enabled": False, "rotate": False, "limited_for_s": 0, "restart_pending": restart_pending,
                 "exits": {"total": 0, "ready": 0, "spent": 0, "down": 0},
                 "models": [], "recent": []}
-    # `enabled` reports whether Kilo is RUNNING. The object reads its config
-    # per request and that config is the saved one, so with a toggle awaiting
-    # its restart the two disagree: the object is the truth.
-    return {**kilo.status(), "enabled": True, "restart_pending": restart_pending}
+    return {**kilo.status(), "restart_pending": restart_pending}
 
 
 @router.get("/admin/dash/claims/history")
@@ -1104,7 +1109,7 @@ async def opencode_status(request: Request, key: str = Depends(admin_key)) -> di
     OpenCode is disabled so the card knows to hide."""
     state = get_state(request)
     oc = getattr(state, "opencode", None)
-    restart_pending = (oc is not None) != bool(state.cfg.opencode.enabled)
+    restart_pending = oc is None and bool(state.cfg.opencode.enabled)
     if oc is not None and getattr(oc, "source", None) not in (None, state.cfg.opencode.exit_source):
         restart_pending = True            # the exit source is bound when the adapter is built
     if oc is None:
@@ -1112,7 +1117,7 @@ async def opencode_status(request: Request, key: str = Depends(admin_key)) -> di
                 "restart_pending": restart_pending,
                 "exits": {"total": 0, "ready": 0, "spent": 0, "down": 0},
                 "models": [], "recent": []}
-    return {**oc.status(), "enabled": True, "restart_pending": restart_pending}
+    return {**oc.status(), "restart_pending": restart_pending}
 
 
 @router.post("/admin/dash/opencode/test")

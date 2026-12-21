@@ -46,13 +46,13 @@ async def list_models(request: Request, key: str = Depends(client_key)) -> dict:
     if state.catalog is not None:
         await state.catalog.refresh_if_due()
     data = state.registry.catalogue()
-    if state.kilo is not None:
+    if getattr(state, "kilo", None) is not None and state.kilo.serving:
         try:
             await state.kilo.refresh_catalog(state.kilo_http)
         except Exception:
             pass                      # the ZCode list must still answer
         data = data + state.kilo.catalogue()
-    if getattr(state, "opencode", None) is not None:
+    if getattr(state, "opencode", None) is not None and state.opencode.serving:
         try:
             await state.opencode.refresh_catalog(state.opencode_http)
         except Exception:
@@ -70,7 +70,7 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
     once every exit is spent. The tier is always answered as a stream and
     folded back to JSON for a caller that did not ask to stream."""
     oc = state.opencode
-    if oc is None or not oc.is_opencode(body.get("model")):
+    if oc is None or not oc.serving or not oc.is_opencode(body.get("model")):
         return None
     model = body["model"]
     if not oc.knows(model):
@@ -168,7 +168,7 @@ async def _kilo_chat(state, body: dict[str, Any]):
     connect error sits that exit out for a while. The client sees a 429 only
     once every exit is spent."""
     kilo = state.kilo
-    if kilo is None or not kilo.is_kilo(body.get("model")):
+    if kilo is None or not kilo.serving or not kilo.is_kilo(body.get("model")):
         return None
     model = body["model"]
     if not kilo.knows(model):
@@ -258,7 +258,7 @@ async def _kilo_fallback(state, body: dict[str, Any], requested) -> Response | N
     The answer names the model that actually responded."""
     kilo = getattr(state, "kilo", None)
     chain = state.cfg.models.auto_free_fallback
-    if kilo is None or not chain.enabled or not chain.chain:
+    if kilo is None or not kilo.serving or not chain.enabled or not chain.chain:
         return None
     tail = [m for m in chain.chain if kilo.is_kilo(m)]
     if not tail:
@@ -304,11 +304,11 @@ async def chat_completions(
                                "list of message objects")
 
     kilo = getattr(state, "kilo", None)
-    if kilo is not None and kilo.is_kilo(body.get("model")):
+    if kilo is not None and kilo.serving and kilo.is_kilo(body.get("model")):
         return await _kilo_chat(state, body)
 
     opencode = getattr(state, "opencode", None)
-    if opencode is not None and opencode.is_opencode(body.get("model")):
+    if opencode is not None and opencode.serving and opencode.is_opencode(body.get("model")):
         return await _opencode_chat(state, body, request.is_disconnected)
 
     requested = body.get("model")

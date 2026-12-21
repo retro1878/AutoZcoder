@@ -54,17 +54,23 @@ def test_enabling_without_a_restart_is_pending_and_the_card_is_not_told_it_runs(
     assert r["enabled"] is False, "the provider is not running; saved is not the same as active"
 
 
-def test_disabling_a_running_provider_is_pending_and_it_still_reads_enabled(tmp_path):
+def test_disabling_a_running_provider_applies_at_once_and_nothing_is_pending(tmp_path):
     cfg, app = _app(tmp_path, "server:\n  host: 127.0.0.1\nkilo:\n  enabled: true\n")
     h = {"Authorization": f"Bearer {cfg.server.admin_key}"}
     with TestClient(app) as client:
         state = app.state.app_state
-        assert state.kilo is not None
-        state.cfg.kilo.enabled = False                      # saved off, still serving
-        r = client.get("/admin/dash/kilo", headers=h).json()
-        assert r["enabled"] is True and r["restart_pending"] is True
-        state.cfg.kilo.enabled = True                       # agrees again
-        assert client.get("/admin/dash/kilo", headers=h).json()["restart_pending"] is False
+        assert state.kilo is not None and state.kilo.serving
+        r = client.put("/admin/dash/settings", headers=h, json={"values": {"kilo.enabled": False}})
+        assert r.json()["restart_required"] is False
+        st = client.get("/admin/dash/kilo", headers=h).json()
+        assert st["enabled"] is False, "the routes will not serve it: say so"
+        assert st["restart_pending"] is False                 # nothing is owed
+        # turning it back on is the direction that owes a restart
+        # turning it back on while the object still exists is live again too:
+        # the restart is only owed when the object was never built
+        back = client.put("/admin/dash/settings", headers=h, json={"values": {"kilo.enabled": True}})
+        assert back.json()["restart_required"] is False
+        assert state.kilo.serving and client.get("/admin/dash/kilo", headers=h).json()["enabled"] is True
 
 
 def test_swapping_the_exit_source_is_pending_until_restart(tmp_path):
@@ -127,3 +133,80 @@ def test_both_cards_show_the_restart_badge_and_stay_visible_while_pending():
         text = (DASH / "views" / "proxy" / name).read_text(encoding="utf-8")
         assert "restart_needed" not in text and "restart needed" in text, name
         assert "!d?.restart_pending" in text, f"{name} hides a card that owes a restart"
+
+
+# ---- the switch must switch: after "disable", nothing reaches the provider ---- #
+
+class _Upstream:
+    """Stands in for the provider's HTTP client and records every call."""
+    def __init__(self):
+        self.calls = []
+    async def aclose(self):
+        pass
+    async def get(self, *a, **kw):
+        self.calls.append(("GET", a[0] if a else None))
+        import httpx
+        return httpx.Response(200, json={"data": []}, request=httpx.Request("GET", "http://x/models"))
+
+
+def _serving_app(tmp_path, provider, enabled):
+    cfg, app = _app(tmp_path, f"server:\n  host: 127.0.0.1\n{provider}:\n  enabled: {str(enabled).lower()}\n")
+    return cfg, app
+
+
+@pytest.mark.parametrize("provider,prefix", [("kilo", "kilo"), ("opencode", "opencode")])
+def test_disabling_stops_routing_the_models_to_the_provider(tmp_path, provider, prefix):
+    cfg, app = _serving_app(tmp_path, provider, True)
+    h = {"Authorization": f"Bearer {cfg.server.admin_key}"}
+    model = f"{prefix}/some-model"
+    with TestClient(app) as client:
+        state = app.state.app_state
+        obj = getattr(state, provider)
+        assert obj is not None and obj.serving
+        reached = []
+        obj._record = lambda *a, **kw: reached.append(a)          # any provider-side activity
+        # the ZCode path has no accounts, so a request that falls through answers 503
+        client.put("/admin/dash/settings", headers=h, json={"values": {f"{provider}.enabled": False}})
+        r = client.post("/v1/chat/completions", json={"model": model, "messages": [
+            {"role": "user", "content": "hi"}]}, headers=h)
+        assert not reached, f"a {prefix}/ request still reached the provider after it was switched off"
+        # the request falls through to the ZCode path, which does not know the
+        # prefix: that is the proof it was not served by the provider
+        assert r.status_code == 400 and "unknown" in r.text.lower(), r.text
+        # and the models list no longer advertises it
+        ids = {m["id"] for m in client.get("/v1/models", headers=h).json()["data"]}
+        assert not any(i.startswith(prefix + "/") for i in ids)
+
+
+def test_switching_off_makes_no_outbound_calls(tmp_path):
+    cfg, app = _serving_app(tmp_path, "opencode", True)
+    h = {"Authorization": f"Bearer {cfg.server.admin_key}"}
+    with TestClient(app) as client:
+        state = app.state.app_state
+        up = _Upstream()
+        state.opencode_http = up
+        client.put("/admin/dash/settings", headers=h, json={"values": {"opencode.enabled": False}})
+        client.get("/v1/models", headers=h)                 # would refresh the catalog if serving
+        assert up.calls == [], "a switched-off provider still called its upstream"
+
+
+def test_the_fallback_chain_skips_a_provider_that_was_switched_off(tmp_path):
+    cfg, app = _serving_app(tmp_path, "kilo", True)
+    h = {"Authorization": f"Bearer {cfg.server.admin_key}"}
+    with TestClient(app) as client:
+        state = app.state.app_state
+        state.cfg.models.auto_free_fallback.enabled = True
+        state.cfg.models.auto_free_fallback.chain = ["GLM-5.4", "kilo/kilo-auto/free"]
+        from zcode_gateway.api_openai import _kilo_fallback
+        import asyncio
+        # the stub client answers the catalog with no models, so the path ends
+        # at a 404 from Kilo itself and never touches the network
+        up = _Upstream()
+        state.kilo_http = up
+        # while serving, the chain's tail is Kilo's: the fallback consults Kilo
+        asyncio.run(_kilo_fallback(state, {"model": "GLM-5.4"}, "GLM-5.4"))
+        assert len(up.calls) > 0, "while serving, the fallback should reach Kilo"
+        up.calls.clear()
+        client.put("/admin/dash/settings", headers=h, json={"values": {"kilo.enabled": False}})
+        assert asyncio.run(_kilo_fallback(state, {"model": "GLM-5.4"}, "GLM-5.4")) is None
+        assert up.calls == [], "the fallback still reached a provider that was switched off"

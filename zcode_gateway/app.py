@@ -217,7 +217,7 @@ async def lifespan(app: FastAPI):
         http = app.state.app_state.opencode_http
         if oc is None or http is None:
             return
-        while True:
+        while oc.serving:
             try:
                 await oc.refresh_version(http)
             except Exception:
