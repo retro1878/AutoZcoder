@@ -327,18 +327,30 @@ class KiloConfig(BaseModel):
 class OpenCodeConfig(BaseModel):
     """OpenCode Zen free tier (see opencode.py).
 
-    The free models answer only a request shaped like the OpenCode CLI's, so
-    this module mints that identity per request. Off by default so nothing
-    changes for an install that never asks for an `opencode/` model.
+    The free tier answers only a request shaped like the desktop client's
+    (OpenCode's own tools and system prompt, over Bun's TLS), and only from
+    an address it has granted an allowance to — which, measured on
+    2026-12-20, is this server's own address and essentially no shared exit.
+    Off by default so nothing changes for an install that never asks for an
+    `opencode/` model.
 
     No key is needed: the tier takes `Bearer public`."""
     enabled: bool = False
-    base_url: str = "https://opencode.ai/inference/v1"
+    # catalog reads live at /inference/v1, but a chat request must go where the
+    # CLI actually sends it; this is that place (see opencode.py)
+    base_url: str = "https://opencode.ai/inference/openai/v1"
     api_key: str = ""                    # optional; empty -> Bearer public
     catalog_ttl_s: int = Field(default=3600, ge=60)
     timeout_s: int = Field(default=300, ge=1)
-    # the allowance is per address; a short pause once it is spent
-    rotate_exits: bool = True
+    # Off: the allowance is per address and the scraped pool is refused (0 of
+    # 32+ across two clients, every reputation class and transport). Turn on
+    # with `exit_source` naming exits whose addresses OpenCode serves.
+    rotate_exits: bool = False
+    # Which exits to rotate through when rotate_exits is on:
+    #   zc_xray   the scraped manifest (refused by OpenCode on 2026-12-20)
+    #   psiphon   the generator's Psiphon regions (egress re-assigned per connection)
+    #   surfshark the generator's Surfshark locations (addresses private to the account)
+    exit_source: str = "zc_xray"
     exit_spent_s: int = Field(default=1800, ge=60)
 
 

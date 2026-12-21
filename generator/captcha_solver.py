@@ -673,12 +673,10 @@ class DistanceCalculator:
             # wisp background scores just as well on rows the hole can never
             # occupy, and the answer drifts there.
             band = self._vertical_band(data, bh)
-            dy = 0
             if band:
                 by0, by1 = band
                 if by1 - by0 >= ph:
                     bg_edges = bg_edges[by0:by1]
-                    dy = by0
 
             res = cv2.matchTemplate(bg_edges, piece_edges, cv2.TM_CCOEFF_NORMED)
             _, max_val, _, max_loc = cv2.minMaxLoc(res)

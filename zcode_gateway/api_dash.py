@@ -76,7 +76,8 @@ _EDITABLE = {
     "notify.webhook_url": str, "notify.min_level": str,
     "kilo.enabled": bool, "kilo.rotate_exits": bool, "kilo.exit_spent_s": int,
     "kilo.api_key": str, "kilo.base_url": str,
-    "opencode.enabled": bool, "opencode.rotate_exits": bool, "opencode.exit_spent_s": int,
+    "opencode.enabled": bool, "opencode.rotate_exits": bool, "opencode.exit_source": str,
+    "opencode.exit_spent_s": int,
     "opencode.api_key": str, "opencode.base_url": str,
     "desktop.close_to_tray": bool, "desktop.minimize_to_tray": bool,
 }
@@ -98,6 +99,11 @@ def _config_transaction(endpoint):
 # The dashboard renders these as dropdowns, and PUT rejects anything else (a
 # typo in config.yaml used to surface only at the next boot).
 _CHOICES: dict[str, list[tuple[str, str, str]]] = {
+    "opencode.exit_source": [
+        ("zc_xray", "Scraped pool", "The zc-xray manifest. Refused by OpenCode on 2026-12-20: 0 of 32+ served"),
+        ("psiphon", "Psiphon regions", "The generator's Psiphon tunnels; egress is re-assigned per connection"),
+        ("surfshark", "Surfshark locations", "The generator's Surfshark tunnels; addresses private to the account"),
+    ],
     "server.host": [
         ("127.0.0.1", "This computer only", "Safest: only programs on this PC can reach the gateway"),
         ("localhost", "This computer only (by name)", "Same as above, using the name localhost"),
@@ -536,7 +542,10 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
             generator.allow_direct = validated.server.allow_direct
     if any(k.startswith("kilo.") for k in values):
         # keep the live config current (the GET reads it); the live Kilo
-        # object, when one exists, reads these per request — no restart
+        # object, when one exists, reads these per request — no restart.
+        # `enabled` is among them on purpose: without it the file says off
+        # while the running object still reads the value it was built with
+        state.cfg.kilo.enabled = validated.kilo.enabled
         state.cfg.kilo.rotate_exits = validated.kilo.rotate_exits
         state.cfg.kilo.exit_spent_s = validated.kilo.exit_spent_s
         state.cfg.kilo.api_key = validated.kilo.api_key
@@ -544,7 +553,9 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
     if any(k.startswith("kilo.") for k in values) and getattr(state, "kilo", None) is not None:
         state.kilo.cfg = state.cfg.kilo
     if any(k.startswith("opencode.") for k in values):
+        state.cfg.opencode.enabled = validated.opencode.enabled
         state.cfg.opencode.rotate_exits = validated.opencode.rotate_exits
+        state.cfg.opencode.exit_source = validated.opencode.exit_source
         state.cfg.opencode.exit_spent_s = validated.opencode.exit_spent_s
         state.cfg.opencode.api_key = validated.opencode.api_key
         state.cfg.opencode.base_url = validated.opencode.base_url
@@ -554,12 +565,21 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
     for name in ("close_to_tray", "minimize_to_tray"):
         if f"desktop.{name}" in values:
             setattr(state.cfg.desktop, name, getattr(validated.desktop, name))
-    return {"changed": changed, "restart_required": any(
-        k not in ("pool.strategy", "models.default_effort", "models.force_default",
-                  "pool.allow_token_refresh", "accounts.purge_suspended",
-                  "server.allow_direct")
-        and not k.startswith(("desktop.", "models.glm54_reasoning.", "notify.", "kilo.",
-                              "opencode.")) for k in changed)}
+    live = ("pool.strategy", "models.default_effort", "models.force_default",
+            "pool.allow_token_refresh", "accounts.purge_suspended", "server.allow_direct")
+    live_prefixes = ("desktop.", "models.glm54_reasoning.", "notify.", "kilo.", "opencode.")
+    # The routes gate on the provider's own `serving`, so switching a provider
+    # OFF applies on the next request — and so does switching it back on while
+    # the object still exists. Only turning on a provider that was off at boot
+    # needs a restart (the object is built in app.lifespan), and so does
+    # swapping OpenCode's exit source (the adapter is built once).
+    enabled_now = {k for k in changed if k in ("kilo.enabled", "opencode.enabled")
+                   and getattr(validated, k.split(".")[0]).enabled
+                   and getattr(state, k.split(".")[0], None) is None}
+    restart_required = any(
+        k in enabled_now or k == "opencode.exit_source"
+        or (k not in live and not k.startswith(live_prefixes)) for k in changed)
+    return {"changed": changed, "restart_required": restart_required}
 
 
 @router.post("/admin/dash/import")
@@ -1045,12 +1065,18 @@ async def dash_notifications_test(request: Request,
 async def kilo_status(request: Request, key: str = Depends(admin_key)) -> dict:
     """Kilo Free health: models, exits, recent requests. 404-shaped empty
     when Kilo is disabled so the card knows to hide."""
-    kilo = getattr(get_state(request), "kilo", None)
+    state = get_state(request)
+    kilo = getattr(state, "kilo", None)
+    # `enabled` says what the routes will do right now (the provider's own
+    # `serving`), not what the saved config holds: switching off applies on
+    # the next request. A restart is owed only for turning a provider ON —
+    # the object is built in app.lifespan — and that is the pending case.
+    restart_pending = kilo is None and bool(state.cfg.kilo.enabled)
     if kilo is None:
-        return {"enabled": False, "rotate": False, "limited_for_s": 0,
+        return {"enabled": False, "rotate": False, "limited_for_s": 0, "restart_pending": restart_pending,
                 "exits": {"total": 0, "ready": 0, "spent": 0, "down": 0},
                 "models": [], "recent": []}
-    return kilo.status()
+    return {**kilo.status(), "restart_pending": restart_pending}
 
 
 @router.get("/admin/dash/claims/history")
@@ -1075,6 +1101,37 @@ async def kilo_test(request: Request, key: str = Depends(admin_key)) -> dict:
             "max_tokens": 400}
     from .api_openai import _kilo_chat
     return await _kilo_chat(get_state(request), body)
+
+
+@router.get("/admin/dash/opencode")
+async def opencode_status(request: Request, key: str = Depends(admin_key)) -> dict:
+    """OpenCode Free health: models, exits, recent requests. Empty when
+    OpenCode is disabled so the card knows to hide."""
+    state = get_state(request)
+    oc = getattr(state, "opencode", None)
+    restart_pending = oc is None and bool(state.cfg.opencode.enabled)
+    if oc is not None and getattr(oc, "source", None) not in (None, state.cfg.opencode.exit_source):
+        restart_pending = True            # the exit source is bound when the adapter is built
+    if oc is None:
+        return {"enabled": False, "rotate": False, "version": "", "limited_for_s": 0,
+                "restart_pending": restart_pending,
+                "exits": {"total": 0, "ready": 0, "spent": 0, "down": 0},
+                "models": [], "recent": []}
+    return {**oc.status(), "restart_pending": restart_pending}
+
+
+@router.post("/admin/dash/opencode/test")
+async def opencode_test(request: Request, key: str = Depends(admin_key)) -> dict:
+    """One real request through OpenCode, via the normal path, so it exercises
+    the same exits and mapping a client request would."""
+    oc = getattr(get_state(request), "opencode", None)
+    if oc is None:
+        raise HTTPException(status_code=400, detail="OpenCode is not enabled")
+    body = {"model": "opencode/big-pickle", "stream": False,
+            "messages": [{"role": "user", "content": "Reply with exactly: OK"}],
+            "max_tokens": 400}
+    from .api_openai import _opencode_chat
+    return await _opencode_chat(get_state(request), body)
 
 
 @router.get("/admin/dash/server")

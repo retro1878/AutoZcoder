@@ -461,7 +461,6 @@ def _purge_locked(state, review):
 
     candidates, purged, kept_unknown = [], [], 0
     now = time.time()
-    purge_suspended = getattr(state.cfg.accounts, "purge_suspended", False)
     for account in state.pool._accounts.values():
         # Confirmed suspensions (a model cap whose message IS a suspension)
         # always qualify, matching upstream's unconditional contract. The

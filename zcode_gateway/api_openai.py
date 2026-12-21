@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
 from .deps import client_key, get_state
+from .opencode_shim import ClientCancelled
 from .service import NoAccountsAvailable, UpstreamFailure, aggregate_openai_stream
 from .translate_anthropic import extract_stream_error, stream_had_content
 from .upstream import openai_error
@@ -45,13 +46,13 @@ async def list_models(request: Request, key: str = Depends(client_key)) -> dict:
     if state.catalog is not None:
         await state.catalog.refresh_if_due()
     data = state.registry.catalogue()
-    if state.kilo is not None:
+    if getattr(state, "kilo", None) is not None and state.kilo.serving:
         try:
             await state.kilo.refresh_catalog(state.kilo_http)
         except Exception:
             pass                      # the ZCode list must still answer
         data = data + state.kilo.catalogue()
-    if getattr(state, "opencode", None) is not None:
+    if getattr(state, "opencode", None) is not None and state.opencode.serving:
         try:
             await state.opencode.refresh_catalog(state.opencode_http)
         except Exception:
@@ -60,7 +61,7 @@ async def list_models(request: Request, key: str = Depends(client_key)) -> dict:
     return {"object": "list", "data": data}
 
 
-async def _opencode_chat(state, body: dict[str, Any]):
+async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
     """Serve an `opencode/` model from the anonymous free tier. Returns None
     when the model is not OpenCode's (the caller then takes the ZCode path).
 
@@ -69,7 +70,7 @@ async def _opencode_chat(state, body: dict[str, Any]):
     once every exit is spent. The tier is always answered as a stream and
     folded back to JSON for a caller that did not ask to stream."""
     oc = state.opencode
-    if oc is None or not oc.is_opencode(body.get("model")):
+    if oc is None or not oc.serving or not oc.is_opencode(body.get("model")):
         return None
     model = body["model"]
     if not oc.knows(model):
@@ -97,12 +98,21 @@ async def _opencode_chat(state, body: dict[str, Any]):
                     else "no OpenCode exit is ready")
             break
         started = time.monotonic()
-        client = await oc.client_for(exit_ .ip if exit_ else None, exit_.port if exit_ else None)
-        sender = client or state.opencode_http
         try:
-            req = sender.build_request("POST", oc.base + "/chat/completions",
-                                       json=upstream, headers=oc.headers())
-            resp = await sender.send(req, stream=True)
+            status, text, retry_after = await oc.post(
+                oc.base + "/chat/completions", oc.headers(), json.dumps(upstream),
+                exit_.port if exit_ else None,
+                # the whole answer is read before any byte reaches the client,
+                # so a caller that hangs up mid-answer must abort the upstream
+                # itself, or the allowance is spent on an answer nobody reads
+                cancelled=is_disconnected)
+        except ClientCancelled:
+            ms = int((time.monotonic() - started) * 1000)
+            oc._record(upstream_model, exit_.ip if exit_ else None, 499, ms, "client_cancel")
+            # the caller is gone: there is nobody to answer, so this is neither
+            # an upstream failure nor a retry — return quietly (the ledger row
+            # above is the record). Starlette drops a 499 body on a closed socket.
+            return Response(status_code=499)
         except Exception as exc:
             ms = int((time.monotonic() - started) * 1000)
             oc._record(upstream_model, exit_.ip if exit_ else None, 0, ms, "connect")
@@ -113,35 +123,32 @@ async def _opencode_chat(state, body: dict[str, Any]):
             return _error_response(502, "opencode_unavailable",
                                    f"OpenCode unreachable: {type(exc).__name__}")
         ms = int((time.monotonic() - started) * 1000)
-        if resp.status_code >= 400:
+        if status >= 400:
             try:
-                raw = await resp.aread()
-                err_body = json.loads(raw) if raw else {}
+                err_body = json.loads(text) if text else {}
             except ValueError:
                 err_body = {}
-            await resp.aclose()
-            status, code, message = oc.translate_error(resp.status_code, err_body)
-            oc._record(upstream_model, exit_.ip if exit_ else None, resp.status_code, ms, "http")
-            last = (status, code, message)
-            if status == 429 and code == "free_allowance_reached":
-                oc.note_limit(exit_.ip if exit_ else None)
+            code, message = "", ""
+            mapped, code, message = oc.translate_error(status, err_body)
+            oc._record(upstream_model, exit_.ip if exit_ else None, status, ms, "http")
+            last = (mapped, code, message)
+            if mapped == 429 and code == "free_allowance_reached":
+                oc.note_limit(exit_.ip if exit_ else None, retry_after)
                 if oc.rotate:
                     continue                  # the next exit has its own allowance
-            if exit_ and status in (403, 451, 502, 503, 504) and oc.rotate:
+            if exit_ and mapped in (403, 451, 502, 503, 504) and oc.rotate:
                 # 403 is the identity being refused, not the exit: the exit
                 # stays usable, so only down it on a transport-ish status
-                if status != 403:
+                if mapped != 403:
                     oc.exits.note_down(exit_.ip)
                 continue
             break
         oc._record(upstream_model, exit_.ip if exit_ else None, 200, ms, "http")
         oc.note_success(exit_.ip if exit_ else None)
         if wants_stream:
-            return StreamingResponse(resp.aiter_raw(), media_type="text/event-stream",
-                                     headers=SSE_HEADERS, background=BackgroundTask(resp.aclose))
-        raw = await resp.aread()
-        await resp.aclose()
-        text = raw.decode("utf-8", "replace")
+            from .opencode import sse_frames
+            return StreamingResponse(sse_frames(text), media_type="text/event-stream",
+                                     headers=SSE_HEADERS)
         stream_err = extract_stream_error(text)
         if stream_err and not stream_had_content(text):
             return _error_response(502, stream_err["code"], stream_err["message"])
@@ -161,7 +168,7 @@ async def _kilo_chat(state, body: dict[str, Any]):
     connect error sits that exit out for a while. The client sees a 429 only
     once every exit is spent."""
     kilo = state.kilo
-    if kilo is None or not kilo.is_kilo(body.get("model")):
+    if kilo is None or not kilo.serving or not kilo.is_kilo(body.get("model")):
         return None
     model = body["model"]
     if not kilo.knows(model):
@@ -251,7 +258,7 @@ async def _kilo_fallback(state, body: dict[str, Any], requested) -> Response | N
     The answer names the model that actually responded."""
     kilo = getattr(state, "kilo", None)
     chain = state.cfg.models.auto_free_fallback
-    if kilo is None or not chain.enabled or not chain.chain:
+    if kilo is None or not kilo.serving or not chain.enabled or not chain.chain:
         return None
     tail = [m for m in chain.chain if kilo.is_kilo(m)]
     if not tail:
@@ -297,12 +304,12 @@ async def chat_completions(
                                "list of message objects")
 
     kilo = getattr(state, "kilo", None)
-    if kilo is not None and kilo.is_kilo(body.get("model")):
+    if kilo is not None and kilo.serving and kilo.is_kilo(body.get("model")):
         return await _kilo_chat(state, body)
 
     opencode = getattr(state, "opencode", None)
-    if opencode is not None and opencode.is_opencode(body.get("model")):
-        return await _opencode_chat(state, body)
+    if opencode is not None and opencode.serving and opencode.is_opencode(body.get("model")):
+        return await _opencode_chat(state, body, request.is_disconnected)
 
     requested = body.get("model")
     upstream_model = state.registry.route(requested, "openai")

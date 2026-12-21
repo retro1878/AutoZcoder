@@ -31,13 +31,17 @@ export function createKiloCard() {
   } });
 
   function paint(d) {
-    node.hidden = !d?.enabled;
-    if (!d?.enabled) return;
+    // a toggle awaiting its restart stays visible so the badge below can be read
+    node.hidden = !d?.enabled && !d?.restart_pending;
+    if (node.hidden) return;
     const ex = d.exits || {};
     const limited = d.limited_for_s || 0;
     fill(body, [
       el("div", { class: "row row--tight" }, [
         badge(d.rotate ? "exits: rotating" : "exits: off", d.rotate ? "ok" : "warn"),
+        // the provider is built once at startup: a saved toggle is not the
+        // running one until the gateway restarts, and the card must say so
+        d.restart_pending ? badge("restart needed: saved settings are not running yet", "warn") : null,
         limited ? badge("all exits spent · retry in " + Math.ceil(limited / 60) + " min", "err")
                 : badge("serving", "ok"),
         el("span", { class: "spacer" }),

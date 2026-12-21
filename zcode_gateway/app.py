@@ -39,7 +39,7 @@ log = logging.getLogger("zcode_gateway")
 class InferenceRequests:
     """Count requests through the last response frame and stream cleanup."""
 
-    paths = {"/v1/chat/completions", "/v1/completions", "/v1/messages"}
+    paths = {"/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"}
 
     def __init__(self, app):
         self.app = app
@@ -150,10 +150,18 @@ async def lifespan(app: FastAPI):
         from .opencode import OpenCode
         from .paths import base_dir
         from .kilo import ExitPool
+        from .opencode_exits import VpnExitAdapter
         # its own ledger: a chat request must never burn a signup exit for good
         data_dir = base_dir() / "generator-data"
-        exits = ExitPool(getattr(cfg.generator, "local_exits_manifest", "") or None,
-                         data_dir, ledger="opencode_exits.json")
+        if cfg.opencode.exit_source in ("psiphon", "surfshark"):
+            # the generator's own supervised clients, reached lazily: it is
+            # built on first signup and may be shut down under us
+            exits = VpnExitAdapter(lambda: app.state.app_state.generator,
+                                   cfg.opencode.exit_source,
+                                   spend_s=cfg.opencode.exit_spent_s)
+        else:
+            exits = ExitPool(getattr(cfg.generator, "local_exits_manifest", "") or None,
+                             data_dir, ledger="opencode_exits.json")
         app.state.app_state.opencode = OpenCode(
             cfg.opencode, exits=exits, notifications=app.state.app_state.notifications,
             directory=str(base_dir()))
@@ -203,6 +211,19 @@ async def lifespan(app: FastAPI):
                     log.exception("zcode release check iteration failed")
                 await asyncio.sleep(updater.interval_s)
 
+    async def opencode_version_loop() -> None:
+        from .opencode import UPDATE_EVERY_S
+        oc = app.state.app_state.opencode
+        http = app.state.app_state.opencode_http
+        if oc is None or http is None:
+            return
+        while oc.serving:
+            try:
+                await oc.refresh_version(http)
+            except Exception:
+                log.exception("opencode version refresh failed")
+            await asyncio.sleep(UPDATE_EVERY_S)
+
     tasks = [
         asyncio.create_task(tokens.refresh_loop(), name="token-refresh"),
         asyncio.create_task(update_loop(), name="update-check"),
@@ -214,6 +235,8 @@ async def lifespan(app: FastAPI):
         tasks.append(asyncio.create_task(zcode_watch_loop(), name="zcode-release-watch"))
     if cfg.pool.balance_poll_seconds > 0:
         tasks.append(asyncio.create_task(tokens.balance_loop(), name="balance-poll"))
+    if cfg.opencode.enabled and app.state.app_state.opencode is not None:
+        tasks.append(asyncio.create_task(opencode_version_loop(), name="opencode-version"))
 
     log.info("zcode gateway %s up — %d account(s), strategy=%s — Coded by @B3hnamR",
              __version__, len(accounts), cfg.pool.strategy)
