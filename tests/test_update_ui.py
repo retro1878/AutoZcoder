@@ -270,13 +270,15 @@ def test_init_is_idempotent_and_polling_is_hidden_aware(updater_page):
     page.evaluate("updates.poll()")
     _wait_status_calls(state, before + 2)
     page.evaluate("Object.defineProperty(document, 'hidden', {configurable:true, value:true})")
-    # the count is written by the route handler while the page's own request
-    # is still open, and poll() is single-flight; give the page a tick so its
-    # `finally` releases the request before the next poll is asked for
-    page.clock.run_for(50)
+    # hidden + downloading MUST still poll. poll() is single-flight and the
+    # previous request is released only when its response lands (real time,
+    # not the page clock), so wait for that before asking — otherwise this
+    # call would legitimately share the open request and prove nothing
+    page.wait_for_load_state("networkidle")
+    stable = state["calls"].count(("GET", "status"))
     page.evaluate("updates.poll()")
-    _wait_status_calls(state, before + 3)
-    assert state["calls"].count(("GET", "status")) == before + 3
+    _wait_status_calls(state, stable + 1)
+    assert state["calls"].count(("GET", "status")) == stable + 1
 
 
 @pytest.mark.parametrize("url", ["javascript:alert(1)", "http://github.com/example", "https://github.com.evil.test/", "https://user:password@github.com/example", "https://example.test/"])

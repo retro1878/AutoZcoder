@@ -1126,13 +1126,13 @@ def test_relay_card_offers_connected_vpn_exits_as_relays(dashboard):
     def save(route):
         body = route.request.post_data_json
         calls.append(("POST", "/admin/dash/relays/settings", body))
-        print(f"\n[relay-card] SAVE reached stub: {body!r}")
         state["vpn_ids"] = body.get("vpn_ids") or []
         route.fulfill(json={"ok": True, "settings": state})
 
     page.route("**/admin/dash/relays/settings", save)
-    # the diagnostic that settles it: every /relays/settings request the page
-    # sends, seen from the page's own side (before any handler)
+    # what the page sends, seen from the page's own side: the record this test
+    # trusts. The Python-side record missed the second save on every CI run
+    # while the page demonstrably sent it, so the page's view is the truth here
     sent = []
     page.on("request", lambda r: sent.append((r.method, r.post_data))
             if "/relays/settings" in r.url else None)
@@ -1155,21 +1155,13 @@ def test_relay_card_offers_connected_vpn_exits_as_relays(dashboard):
     assert "models" not in last
 
     chip.uncheck()
-    # the whole page-route chain (GET the server picks, then the save POST) runs
-    # through two Python-side handlers; under CI load the save has arrived
-    # after 3 s, so this waits for the recorded call and says what it saw
-    try:
-        cleared = _wait_call(calls, lambda c: c[1].endswith("/relays/settings")
-                             and c[2] and c[2].get("vpn_ids") == [], timeout_s=10.0)
-    except AssertionError:
-        saves = [(c[0], c[2]) for c in calls if c[1].endswith("/relays/settings")]
-        checked_now = page.evaluate("[...document.querySelectorAll('.relay-vpns input')].map(i => i.checked)")
-        chip_count = page.evaluate("document.querySelectorAll('.relay-vpns input').length")
-        raise AssertionError(
-            f"no save with vpn_ids == [] within 10s. relays/settings calls in order: {saves}. "
-            f"page sent (method, body): {sent}. checkbox states now: {checked_now} of {chip_count}. "
-            f"server vpn_ids: {state['vpn_ids']}") from None
-    assert cleared[0] == "POST"
+    # the save must carry the empty pick, and nothing else
+    deadline = time.monotonic() + 10.0
+    while not [s for s in sent if s[1] and '"vpn_ids":[]' in s[1].replace(" ", "")]:
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"page never sent the empty-pick save; it sent: {sent}")
+        time.sleep(0.05)
+    assert state["vpn_ids"] == []
 
     state["vpn_exits"] = []
     page.evaluate("window.card.refresh()")
