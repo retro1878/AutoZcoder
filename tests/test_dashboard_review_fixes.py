@@ -27,6 +27,14 @@ def dashboard():
             "/admin/claims/claim_all_status": {},
             "/admin/dash/proxy/socks_ready": {},
             "/admin/dash/relays": {"relays": [], "settings": {}},
+            # the Proxy page mounts a card per free provider and each card
+            # fetches its own status on mount; these are legitimate calls, and
+            # a second card made the race that once hid them reliable
+            "/admin/dash/kilo": {"enabled": False, "rotate": False, "limited_for_s": 0,
+                                "restart_pending": False, "exits": {}, "models": [], "recent": []},
+            "/admin/dash/opencode": {"enabled": False, "rotate": False, "version": "",
+                                     "limited_for_s": 0, "restart_pending": False,
+                                     "exits": {}, "models": [], "recent": []},
             "/admin/dash/generator/proxies": {"stats": {}, "lines": []},
             "/admin/dash/generator/mail": {},
             "/admin/dash/generator/mail/deploy-progress": {"running": False, "seq": 0, "lines": [], "steps": {}},
