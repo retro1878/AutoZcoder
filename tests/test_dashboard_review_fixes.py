@@ -35,6 +35,11 @@ def dashboard():
             "/admin/dash/opencode": {"enabled": False, "rotate": False, "version": "",
                                      "limited_for_s": 0, "restart_pending": False,
                                      "exits": {}, "models": [], "recent": []},
+            # the claims and generator pages fetch these on mount (added in
+            # 3.1.2.0, after this fixture's list was written); the shapes are
+            # what each endpoint answers with no generator present
+            "/admin/claims/pending": {"accounts": []},
+            "/admin/dash/claims/history": {"rows": []},
             "/admin/dash/generator/proxies": {"stats": {}, "lines": []},
             "/admin/dash/generator/mail": {},
             "/admin/dash/generator/mail/deploy-progress": {"running": False, "seq": 0, "lines": [], "steps": {}},
@@ -1120,7 +1125,10 @@ def test_relay_card_offers_connected_vpn_exits_as_relays(dashboard):
     assert chip.is_checked()
     last = [entry[2] for entry in calls if entry[1].endswith("/relays/settings")][-1]
     assert last["vpn_ids"] == ["psiphon:DE"]
-    assert last["models"] == ["GLM-5.4"]
+    # the card posts only the field that changed (a card opened earlier must
+    # not write its stale models back over changes made elsewhere), so a
+    # chip-check must leave models out of the body entirely
+    assert "models" not in last
 
     chip.uncheck()
     page.wait_for_function("document.querySelector('.relay-vpns input:checked') === null")

@@ -302,9 +302,14 @@ class DistanceCalculator:
         out of calculate().
         """
         if self.ocr is None:
+            if self._ocr_factory is None:
+                # no lazy loader was injected (CaptchaSolver passes one; a
+                # calculator built on its own has none), so there is nothing
+                # to import through: say so and answer None, as documented
+                self.logger.warning("no OCR loader: CV methods unavailable")
+                return None
             try:
-                self.ocr = (self._ocr_factory() if self._ocr_factory is not None
-                            else self._get_ocr())
+                self.ocr = self._ocr_factory()
             except RuntimeError as e:
                 self.logger.warning(str(e))
                 return None

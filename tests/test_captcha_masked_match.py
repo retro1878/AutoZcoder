@@ -25,6 +25,11 @@ if str(GEN) not in sys.path:
 import captcha_solver as cs  # noqa: E402
 
 Image = pytest.importorskip("PIL.Image")
+# the method itself answers None unless numpy is present too (the Windows
+# desktop runtime ships neither numpy nor OpenCV on purpose: AI judge only),
+# so a host without numpy cannot exercise it — skip, as the sibling files do
+if cs.np is None:
+    pytest.skip("numpy not installed", allow_module_level=True)
 
 
 class _Quiet:

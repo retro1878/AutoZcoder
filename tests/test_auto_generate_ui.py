@@ -280,6 +280,10 @@ def test_windows_manual_display_is_separate(saved_display):
             route.fulfill(json={"ok": True})
         elif path in {"/admin/dash/generator/mail", "/admin/claims/claim_all_status"}:
             route.fulfill(json={})
+        elif path == "/admin/claims/pending":
+            route.fulfill(json={"accounts": []})
+        elif path == "/admin/dash/claims/history":
+            route.fulfill(json={"rows": []})
         elif path.startswith("/assets/"):
             target = ASSETS / path.removeprefix("/assets/")
             route.fulfill(body=target.read_text(encoding="utf-8"),
