@@ -1134,8 +1134,14 @@ def test_relay_card_offers_connected_vpn_exits_as_relays(dashboard):
     # trusts. The Python-side record missed the second save on every CI run
     # while the page demonstrably sent it, so the page's view is the truth here
     sent = []
-    page.on("request", lambda r: sent.append((r.method, r.post_data))
-            if "/relays/settings" in r.url else None)
+    # the listener, with the Python-side arrival time recorded beside every
+    # entry, so it can be compared against the page trace's send time for the
+    # same request; the entry's exact type and value are kept too
+    def _on_request(r):
+        if "/relays/settings" in r.url:
+            sent.append({"t": round(time.monotonic(), 4), "method": r.method,
+                         "post_data": r.post_data, "type": type(r.post_data).__name__})
+    page.on("request", _on_request)
     # the trace that answers "where does toggleVpn stop?": wrap the page's
     # own fetch so each step of the handler's chain is logged with a timestamp
     # and read back from the page (the Python-side route record has proven
@@ -1180,11 +1186,13 @@ def test_relay_card_offers_connected_vpn_exits_as_relays(dashboard):
     # one. The save must still carry the empty pick; if it never comes, the
     # page-side fetch trace says where the handler stopped
     deadline = time.monotonic() + 10.0
-    while not any('"vpn_ids":[]' in (t or "") for (m, t) in sent):
+    while not any('"vpn_ids":[]' in (s["post_data"] or "") for s in sent):
         if time.monotonic() >= deadline:
             trace = page.evaluate("window.__trace.slice(-12)")
+            page_now = page.evaluate("Math.round(performance.now() * 10) / 10")
             raise AssertionError(f"page never sent the empty-pick save; it sent: {sent}. "
-                                 f"page-side fetch trace: {trace}") from None
+                                 f"page-side fetch trace: {trace}. page clock now: {page_now}ms. "
+                                 f"python clock now: {round(time.monotonic(), 4)}") from None
         time.sleep(0.05)
     trace = page.evaluate("window.__trace.slice(-12)")
     print(f"\n[relay-card] trace: {trace}")
