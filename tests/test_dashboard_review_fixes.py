@@ -1149,10 +1149,16 @@ def test_relay_card_offers_connected_vpn_exits_as_relays(dashboard):
     assert "models" not in last
 
     chip.uncheck()
-    page.wait_for_function("document.querySelector('.relay-vpns input:checked') === null")
     # the DOM leads the record here too: wait for a save that carries the empty pick
-    cleared = _wait_call(calls, lambda c: c[1].endswith("/relays/settings")
-                         and c[2] and c[2].get("vpn_ids") == [])
+    try:
+        cleared = _wait_call(calls, lambda c: c[1].endswith("/relays/settings")
+                             and c[2] and c[2].get("vpn_ids") == [])
+    except AssertionError:
+        saves = [(c[0], c[2]) for c in calls if c[1].endswith("/relays/settings")]
+        checked_now = page.evaluate("[...document.querySelectorAll('.relay-vpns input')].map(i => i.checked)")
+        raise AssertionError(
+            f"no save with vpn_ids == [] within 3s. relays/settings calls in order: {saves}. "
+            f"checkbox states now: {checked_now}. server vpn_ids: {state['vpn_ids']}") from None
     assert cleared[0] == "POST"
 
     state["vpn_exits"] = []

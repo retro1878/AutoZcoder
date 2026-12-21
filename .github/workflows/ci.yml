@@ -39,6 +39,8 @@ jobs:
           python -m venv .venv
           .\.venv\Scripts\python -m pip install --upgrade pip
           .\.venv\Scripts\python -m pip install -r requirements/windows.txt -r requirements/dev.txt
+          .\.venv\Scripts\python -m pip install playwright Pillow
+          .\.venv\Scripts\python -m playwright install chromium
       - name: "Ruff (runtime-error subset: undefined names, syntax, duplicate keys)"
         run: |
           .\.venv\Scripts\python -m pip install ruff
@@ -63,5 +65,9 @@ jobs:
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
           .venv/bin/python -m pip install -r requirements/server.txt -r requirements/dev.txt
+          # five captcha test modules import playwright at module level, so a
+          # bare install died at collection (this gate was red for weeks)
+          .venv/bin/python -m pip install playwright Pillow
+          .venv/bin/python -m playwright install --with-deps chromium
       - name: Run tests
         run: .venv/bin/python -m pytest tests -q
