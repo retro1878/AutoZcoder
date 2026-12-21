@@ -233,6 +233,16 @@ class OpenCode:
     def rotate(self) -> bool:
         return bool(self.cfg.rotate_exits) and self.exits is not None and self.exits.configured
 
+    @property
+    def source(self) -> str:
+        """The exit source this object was BUILT with, not the saved setting:
+        the adapter is made once at startup, so this is what a restart_pending
+        check compares against."""
+        from .opencode_exits import VpnExitAdapter
+        if isinstance(self.exits, VpnExitAdapter):
+            return self.exits.attr
+        return "zc_xray"
+
     @staticmethod
     def is_opencode(model: str | None) -> bool:
         return isinstance(model, str) and model.lower().startswith(PREFIX)
@@ -479,7 +489,10 @@ class OpenCode:
         ex = (self.exits.counts() if self.exits is not None
               else {"total": 0, "ready": 0, "spent": 0, "down": 0})
         return {"enabled": self.enabled, "rotate": self.rotate, "version": self.version,
-                "limited_for_s": self.limited(), "exits": ex,
+                "rotate_exits": bool(self.cfg.rotate_exits),
+                "limited_for_s": self.limited(), "exits": ex, "source": self.source,
+                "shape_fault": self._was_shape_fault,
+                "holds": len(self._pending),
                 "models": [{"id": PREFIX + m["id"]} for m in self._models],
                 "recent": list(self._recent)[-50:]}
 

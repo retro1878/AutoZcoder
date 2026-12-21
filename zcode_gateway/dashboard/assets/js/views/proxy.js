@@ -7,6 +7,7 @@ import { card, button, metric } from "../core/ui.js";
 import { locateCard } from "./generator/setup.js";
 import { createSourcesCard } from "./proxy/sources.js";
 import { createKiloCard } from "./proxy/kilo.js";
+import { createOpenCodeCard } from "./proxy/opencode.js";
 import { num, duration } from "../core/format.js";
 
 const PRESETS = {
@@ -32,6 +33,7 @@ export async function mount({ root, signal }) {
   const loadWarning = el("div", { class: "notice notice--warn", role: "status", hidden: true });
   const sources = createSourcesCard(() => load());
   const kilo = createKiloCard();
+  const opencode = createOpenCodeCard();
 
   const autoToggle = el("input", { class: "switch__input", type: "checkbox" });
   const autoInterval = el("select", { class: "select", style: { maxWidth: "150px" } },
@@ -218,7 +220,7 @@ export async function mount({ root, signal }) {
     });
 
     fill(root, el("div", { class: "stack" }, [
-      loadWarning, checker, sources.node, kilo.node, maintenance,
+      loadWarning, checker, sources.node, kilo.node, opencode.node, maintenance,
     ]));
     applyPreset("balanced");
     loadAutoVerify();

@@ -179,6 +179,11 @@ class VpnExitAdapter:
 
     # ---- pool reachability ---------------------------------------------- #
     @property
+    def attr(self) -> str:
+        """Which generator pool this adapter reads: "psiphon" | "surfshark"."""
+        return self._attr
+
+    @property
     def pool(self):
         owner = self._owner() if callable(self._owner) else self._owner
         return getattr(owner, self._attr, None) if owner is not None else None

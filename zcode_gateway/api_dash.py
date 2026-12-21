@@ -1058,12 +1058,20 @@ async def dash_notifications_test(request: Request,
 async def kilo_status(request: Request, key: str = Depends(admin_key)) -> dict:
     """Kilo Free health: models, exits, recent requests. 404-shaped empty
     when Kilo is disabled so the card knows to hide."""
-    kilo = getattr(get_state(request), "kilo", None)
+    state = get_state(request)
+    kilo = getattr(state, "kilo", None)
+    # the object exists only if Kilo was enabled at startup; the config holds
+    # the saved value. When they disagree a restart is owed, and until then the
+    # card must say so rather than read the saved state as the running one.
+    restart_pending = (kilo is not None) != bool(state.cfg.kilo.enabled)
     if kilo is None:
-        return {"enabled": False, "rotate": False, "limited_for_s": 0,
+        return {"enabled": False, "rotate": False, "limited_for_s": 0, "restart_pending": restart_pending,
                 "exits": {"total": 0, "ready": 0, "spent": 0, "down": 0},
                 "models": [], "recent": []}
-    return kilo.status()
+    # `enabled` reports whether Kilo is RUNNING. The object reads its config
+    # per request and that config is the saved one, so with a toggle awaiting
+    # its restart the two disagree: the object is the truth.
+    return {**kilo.status(), "enabled": True, "restart_pending": restart_pending}
 
 
 @router.get("/admin/dash/claims/history")
@@ -1094,12 +1102,17 @@ async def kilo_test(request: Request, key: str = Depends(admin_key)) -> dict:
 async def opencode_status(request: Request, key: str = Depends(admin_key)) -> dict:
     """OpenCode Free health: models, exits, recent requests. Empty when
     OpenCode is disabled so the card knows to hide."""
-    oc = getattr(get_state(request), "opencode", None)
+    state = get_state(request)
+    oc = getattr(state, "opencode", None)
+    restart_pending = (oc is not None) != bool(state.cfg.opencode.enabled)
+    if oc is not None and getattr(oc, "source", None) not in (None, state.cfg.opencode.exit_source):
+        restart_pending = True            # the exit source is bound when the adapter is built
     if oc is None:
         return {"enabled": False, "rotate": False, "version": "", "limited_for_s": 0,
+                "restart_pending": restart_pending,
                 "exits": {"total": 0, "ready": 0, "spent": 0, "down": 0},
                 "models": [], "recent": []}
-    return oc.status()
+    return {**oc.status(), "enabled": True, "restart_pending": restart_pending}
 
 
 @router.post("/admin/dash/opencode/test")
