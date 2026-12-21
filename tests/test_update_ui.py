@@ -7,17 +7,17 @@ import time
 import pytest
 
 
-def _wait_status_calls(state, target, timeout_s=10.0):
-    """Wait until `target` GET /status calls are recorded. The page's interval
-    fires the fetch under the fake clock, but the Python-side route handler
-    records it a tick later; asserting the count the moment the clock stops
-    raced that tick and failed on a loaded CI runner."""
+def _wait_status_calls(page, state, target, timeout_s=10.0):
+    """Wait until `target` GET /status calls are recorded. The page fires the
+    fetch and the Python-side route handler records it, but the sync Playwright
+    API dispatches events only inside a Playwright call, so a plain time.sleep
+    loop never let the record land and the test spun on a stale count."""
     deadline = time.monotonic() + timeout_s
     while state["calls"].count(("GET", "status")) < target:
         if time.monotonic() >= deadline:
             raise AssertionError(f"expected {target} GET /status calls, saw "
                                  f"{state['calls'].count(('GET', 'status'))}")
-        time.sleep(0.02)
+        page.wait_for_timeout(25)
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "zcode_gateway/dashboard/assets"
@@ -259,7 +259,7 @@ def test_init_is_idempotent_and_polling_is_hidden_aware(updater_page):
     assert not page.get_by_role("dialog").count()  # Exactly one toggle listener.
     before = state["calls"].count(("GET", "status"))
     page.clock.run_for(60_000)
-    _wait_status_calls(state, before + 1)
+    _wait_status_calls(page, state, before + 1)
     assert state["calls"].count(("GET", "status")) == before + 1
     page.evaluate("Object.defineProperty(document, 'hidden', {configurable:true, value:true})")
     page.evaluate("updates.poll()")
@@ -268,7 +268,7 @@ def test_init_is_idempotent_and_polling_is_hidden_aware(updater_page):
     page.evaluate("Object.defineProperty(document, 'hidden', {configurable:true, value:false})")
     state["status"].update(updater_phase="downloading")
     page.evaluate("updates.poll()")
-    _wait_status_calls(state, before + 2)
+    _wait_status_calls(page, state, before + 2)
     page.evaluate("Object.defineProperty(document, 'hidden', {configurable:true, value:true})")
     # hidden + downloading MUST still poll. poll() is single-flight and the
     # previous request is released only when its response lands (real time,
@@ -277,7 +277,7 @@ def test_init_is_idempotent_and_polling_is_hidden_aware(updater_page):
     page.wait_for_load_state("networkidle")
     stable = state["calls"].count(("GET", "status"))
     page.evaluate("updates.poll()")
-    _wait_status_calls(state, stable + 1)
+    _wait_status_calls(page, state, stable + 1)
     assert state["calls"].count(("GET", "status")) == stable + 1
 
 

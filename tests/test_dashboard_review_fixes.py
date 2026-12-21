@@ -9,7 +9,7 @@ import pytest
 ASSETS = Path(__file__).resolve().parents[1] / "zcode_gateway/dashboard/assets"
 
 
-def _wait_call(calls, predicate, timeout_s=3.0):
+def _wait_call(page, calls, predicate, timeout_s=3.0):
     """Wait for a recorded call matching `predicate`. The DOM signal of a save
     (toast, checkbox, input) can lead the Python-side record by a tick, and a
     pytest assertion runs once — it cannot wait, so a race here fails a save
@@ -22,7 +22,9 @@ def _wait_call(calls, predicate, timeout_s=3.0):
         if time.monotonic() >= deadline:
             raise AssertionError(f"no recorded call matching {predicate} within {timeout_s}s; "
                                  f"recorded {len(calls)} calls in total")
-        time.sleep(0.05)
+        # a Playwright call, not time.sleep: the sync API dispatches events only
+        # inside a Playwright call, so a plain sleep never lets the listener run
+        page.wait_for_timeout(25)
 
 
 @pytest.fixture
@@ -533,7 +535,7 @@ def test_dashboard_sidebar_opens_separate_generator_and_route_pages(dashboard):
     endpoint.fill("https://other.invalid/v1")
     page.get_by_role("button", name="Save AI judge", exact=True).click()
     page.get_by_text("AI judge settings saved", exact=True).first.wait_for()
-    saved = _wait_call(calls, lambda c: c[1] == "/admin/dash/generator/options")
+    saved = _wait_call(page, calls, lambda c: c[1] == "/admin/dash/generator/options")
     # the form posts both fields with the trimmed values it holds
     assert saved[0] == "POST" and saved[2]["custom_ai_url"] == "https://other.invalid/v1"
     assert saved[2]["custom_ai_model"] == ""
@@ -1193,7 +1195,10 @@ def test_relay_card_offers_connected_vpn_exits_as_relays(dashboard):
             raise AssertionError(f"page never sent the empty-pick save; it sent: {sent}. "
                                  f"page-side fetch trace: {trace}. page clock now: {page_now}ms. "
                                  f"python clock now: {round(time.monotonic(), 4)}") from None
-        time.sleep(0.05)
+        # a Playwright call, not time.sleep: the sync API dispatches events
+        # only inside a Playwright call, so a plain sleep never lets the
+        # listener run and the loop would spin on a stale list
+        page.wait_for_timeout(25)
     trace = page.evaluate("window.__trace.slice(-12)")
     print(f"\n[relay-card] trace: {trace}")
     assert state["vpn_ids"] == []
