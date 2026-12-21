@@ -270,6 +270,10 @@ def test_init_is_idempotent_and_polling_is_hidden_aware(updater_page):
     page.evaluate("updates.poll()")
     _wait_status_calls(state, before + 2)
     page.evaluate("Object.defineProperty(document, 'hidden', {configurable:true, value:true})")
+    # the count is written by the route handler while the page's own request
+    # is still open, and poll() is single-flight; give the page a tick so its
+    # `finally` releases the request before the next poll is asked for
+    page.clock.run_for(50)
     page.evaluate("updates.poll()")
     _wait_status_calls(state, before + 3)
     assert state["calls"].count(("GET", "status")) == before + 3

@@ -48,4 +48,4 @@ try:
     assert form.IsDisposed
 finally:
     form.Dispose()
-"""], cwd=Path(__file__).resolve().parents[1], check=True, timeout=20)
+            """], cwd=Path(__file__).resolve().parents[1], check=True, timeout=90)  # .NET cold start on a loaded runner has taken >20 s

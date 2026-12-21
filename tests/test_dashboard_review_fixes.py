@@ -1126,10 +1126,16 @@ def test_relay_card_offers_connected_vpn_exits_as_relays(dashboard):
     def save(route):
         body = route.request.post_data_json
         calls.append(("POST", "/admin/dash/relays/settings", body))
+        print(f"\n[relay-card] SAVE reached stub: {body!r}")
         state["vpn_ids"] = body.get("vpn_ids") or []
         route.fulfill(json={"ok": True, "settings": state})
 
     page.route("**/admin/dash/relays/settings", save)
+    # the diagnostic that settles it: every /relays/settings request the page
+    # sends, seen from the page's own side (before any handler)
+    sent = []
+    page.on("request", lambda r: sent.append((r.method, r.post_data))
+            if "/relays/settings" in r.url else None)
     page.evaluate("""async () => {
       const module = await import('/assets/js/views/proxy/relays.js');
       const card = module.createRelaysCard();
@@ -1158,9 +1164,11 @@ def test_relay_card_offers_connected_vpn_exits_as_relays(dashboard):
     except AssertionError:
         saves = [(c[0], c[2]) for c in calls if c[1].endswith("/relays/settings")]
         checked_now = page.evaluate("[...document.querySelectorAll('.relay-vpns input')].map(i => i.checked)")
+        chip_count = page.evaluate("document.querySelectorAll('.relay-vpns input').length")
         raise AssertionError(
             f"no save with vpn_ids == [] within 10s. relays/settings calls in order: {saves}. "
-            f"checkbox states now: {checked_now}. server vpn_ids: {state['vpn_ids']}") from None
+            f"page sent (method, body): {sent}. checkbox states now: {checked_now} of {chip_count}. "
+            f"server vpn_ids: {state['vpn_ids']}") from None
     assert cleared[0] == "POST"
 
     state["vpn_exits"] = []
