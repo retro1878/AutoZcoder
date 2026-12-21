@@ -1,4 +1,5 @@
 """Dashboard lifecycle regressions, with all browser traffic intercepted locally."""
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -6,6 +7,22 @@ import pytest
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "zcode_gateway/dashboard/assets"
+
+
+def _wait_call(calls, predicate, timeout_s=3.0):
+    """Wait for a recorded call matching `predicate`. The DOM signal of a save
+    (toast, checkbox, input) can lead the Python-side record by a tick, and a
+    pytest assertion runs once — it cannot wait, so a race here fails a save
+    that actually happened. Returns the matched call body, or raises."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        found = [c for c in calls if predicate(c)]
+        if found:
+            return found[-1]
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"no recorded call matching {predicate} within {timeout_s}s; "
+                                 f"recorded {len(calls)} calls in total")
+        time.sleep(0.05)
 
 
 @pytest.fixture
@@ -516,9 +533,10 @@ def test_dashboard_sidebar_opens_separate_generator_and_route_pages(dashboard):
     endpoint.fill("https://other.invalid/v1")
     page.get_by_role("button", name="Save AI judge", exact=True).click()
     page.get_by_text("AI judge settings saved", exact=True).first.wait_for()
-    assert ("POST", "/admin/dash/generator/options", {
-        "custom_ai_url": "https://other.invalid/v1", "custom_ai_model": "",
-    }) in calls
+    saved = _wait_call(calls, lambda c: c[1] == "/admin/dash/generator/options")
+    # the form posts both fields with the trimmed values it holds
+    assert saved[0] == "POST" and saved[2]["custom_ai_url"] == "https://other.invalid/v1"
+    assert saved[2]["custom_ai_model"] == ""
     page.set_viewport_size({"width": 375, "height": 812})
     page.locator('#nav a[href="#/generator/mail"]').evaluate("link => link.focus()")
     assert not page.evaluate("document.activeElement.closest('.sidebar') !== null")
@@ -1132,8 +1150,10 @@ def test_relay_card_offers_connected_vpn_exits_as_relays(dashboard):
 
     chip.uncheck()
     page.wait_for_function("document.querySelector('.relay-vpns input:checked') === null")
-    last = [entry[2] for entry in calls if entry[1].endswith("/relays/settings")][-1]
-    assert last["vpn_ids"] == []
+    # the DOM leads the record here too: wait for a save that carries the empty pick
+    cleared = _wait_call(calls, lambda c: c[1].endswith("/relays/settings")
+                         and c[2] and c[2].get("vpn_ids") == [])
+    assert cleared[0] == "POST"
 
     state["vpn_exits"] = []
     page.evaluate("window.card.refresh()")
