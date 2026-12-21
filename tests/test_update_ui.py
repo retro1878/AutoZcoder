@@ -2,8 +2,22 @@
 from copy import deepcopy
 from pathlib import Path
 from urllib.parse import urlsplit
+import time
 
 import pytest
+
+
+def _wait_status_calls(state, target, timeout_s=10.0):
+    """Wait until `target` GET /status calls are recorded. The page's interval
+    fires the fetch under the fake clock, but the Python-side route handler
+    records it a tick later; asserting the count the moment the clock stops
+    raced that tick and failed on a loaded CI runner."""
+    deadline = time.monotonic() + timeout_s
+    while state["calls"].count(("GET", "status")) < target:
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"expected {target} GET /status calls, saw "
+                                 f"{state['calls'].count(('GET', 'status'))}")
+        time.sleep(0.02)
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "zcode_gateway/dashboard/assets"
@@ -245,16 +259,19 @@ def test_init_is_idempotent_and_polling_is_hidden_aware(updater_page):
     assert not page.get_by_role("dialog").count()  # Exactly one toggle listener.
     before = state["calls"].count(("GET", "status"))
     page.clock.run_for(60_000)
-    page.wait_for_function("true")
+    _wait_status_calls(state, before + 1)
     assert state["calls"].count(("GET", "status")) == before + 1
     page.evaluate("Object.defineProperty(document, 'hidden', {configurable:true, value:true})")
     page.evaluate("updates.poll()")
+    page.wait_for_timeout(200)                      # a hidden page must NOT poll: give it the chance to be wrong
     assert state["calls"].count(("GET", "status")) == before + 1
     page.evaluate("Object.defineProperty(document, 'hidden', {configurable:true, value:false})")
     state["status"].update(updater_phase="downloading")
     page.evaluate("updates.poll()")
+    _wait_status_calls(state, before + 2)
     page.evaluate("Object.defineProperty(document, 'hidden', {configurable:true, value:true})")
     page.evaluate("updates.poll()")
+    _wait_status_calls(state, before + 3)
     assert state["calls"].count(("GET", "status")) == before + 3
 
 
