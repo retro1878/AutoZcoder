@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
 from .deps import client_key, get_state
+from .opencode_shim import ClientCancelled
 from .service import NoAccountsAvailable, UpstreamFailure, aggregate_openai_stream
 from .translate_anthropic import extract_stream_error, stream_had_content
 from .upstream import openai_error
@@ -60,7 +61,7 @@ async def list_models(request: Request, key: str = Depends(client_key)) -> dict:
     return {"object": "list", "data": data}
 
 
-async def _opencode_chat(state, body: dict[str, Any]):
+async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
     """Serve an `opencode/` model from the anonymous free tier. Returns None
     when the model is not OpenCode's (the caller then takes the ZCode path).
 
@@ -100,7 +101,18 @@ async def _opencode_chat(state, body: dict[str, Any]):
         try:
             status, text, retry_after = await oc.post(
                 oc.base + "/chat/completions", oc.headers(), json.dumps(upstream),
-                exit_.port if exit_ else None)
+                exit_.port if exit_ else None,
+                # the whole answer is read before any byte reaches the client,
+                # so a caller that hangs up mid-answer must abort the upstream
+                # itself, or the allowance is spent on an answer nobody reads
+                cancelled=is_disconnected)
+        except ClientCancelled:
+            ms = int((time.monotonic() - started) * 1000)
+            oc._record(upstream_model, exit_.ip if exit_ else None, 499, ms, "client_cancel")
+            # the caller is gone: there is nobody to answer, so this is neither
+            # an upstream failure nor a retry — return quietly (the ledger row
+            # above is the record). Starlette drops a 499 body on a closed socket.
+            return Response(status_code=499)
         except Exception as exc:
             ms = int((time.monotonic() - started) * 1000)
             oc._record(upstream_model, exit_.ip if exit_ else None, 0, ms, "connect")
@@ -297,7 +309,7 @@ async def chat_completions(
 
     opencode = getattr(state, "opencode", None)
     if opencode is not None and opencode.is_opencode(body.get("model")):
-        return await _opencode_chat(state, body)
+        return await _opencode_chat(state, body, request.is_disconnected)
 
     requested = body.get("model")
     upstream_model = state.registry.route(requested, "openai")

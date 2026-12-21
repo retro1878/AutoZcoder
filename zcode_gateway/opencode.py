@@ -207,6 +207,12 @@ class OpenCode:
         self._health: dict[tuple[str, str], dict] = {}
         self._recent: deque[dict] = deque(maxlen=200)
         self._was_all_spent = False
+        # (exit_ip, pause, refused_at): a refusal is held here, not spent at
+        # once, until it is known whether the OTHER exits refuse in the same
+        # minute (a request-shape fault) or not (an ordinary spent address)
+        self._pending: list[tuple[str, int, float]] = []
+        self._refusals: deque[float] = deque(maxlen=64)
+        self._was_shape_fault = False
         # one project id for the process: the tier reads it as one project
         self.project = project_id(self.directory)
 
@@ -294,8 +300,17 @@ class OpenCode:
     # ---- limits ------------------------------------------------------------ #
     def limited(self) -> int:
         if self.rotate:
+            self._settle()
             return self.exits.next_free_in() if self.exits.counts()["ready"] == 0 else 0
         return max(0, int(self._limited_until - time.time() + .999))
+
+    def _settle(self) -> None:
+        """Commit held refusals that have outlived the window: the other exits
+        did not refuse in time, so these were ordinary spent addresses."""
+        now = time.time()
+        for ip, p, t in [x for x in self._pending if now - x[2] > 60]:
+            self._pending.remove((ip, p, t))
+            self._spend(ip, p)
 
     def note_limit(self, exit_ip: str | None = None, retry_after_s: int | None = None) -> None:
         """Spend the exit. The tier sends `retry-after` (~3600-4300 s, a rolling
@@ -303,12 +318,28 @@ class OpenCode:
         the configured 1800 s came back to a still-blocked address."""
         pause = retry_after_s or self.cfg.exit_spent_s
         if self.rotate and exit_ip:
-            self.exits.note_spent(exit_ip, pause)
-            if self.exits.counts()["ready"] == 0 and not self._was_all_spent:
-                self._was_all_spent = True
-                self._emit("opencode_allowance", "error",
-                           "OpenCode's free allowance is spent on every exit; "
-                           f"next retry in {self.exits.next_free_in() // 60} min")
+            # The same 429 also answers the likeness and TLS refusals, and those
+            # are not per address. Independent exits do not all lose their
+            # allowance in the same minute; if every one refuses at once the
+            # request is what changed, and spending them would park good exits
+            # for an hour behind a body-shape regression.
+            now = time.time()
+            total = self.exits.counts()["total"]
+            if total < 2:
+                self._spend(exit_ip, pause)          # no second address to compare against
+                return
+            self._refusals.append(now)
+            self._pending.append((exit_ip, pause, now))
+            self._settle()
+            if sum(1 for t in self._refusals if now - t <= 60) >= total:
+                if not self._was_shape_fault:
+                    self._was_shape_fault = True
+                    self._emit("opencode_shape_fault", "error",
+                               f"all {total} OpenCode exits refused within one minute: "
+                               "that is the request shape, not the exits (likeness or TLS). "
+                               "Exits are not being spent; check the captured assets.")
+                self._pending.clear()               # the holds are released, not spent
+                return
         else:
             self._limited_until = time.time() + pause
             if not self._was_all_spent:
@@ -317,8 +348,26 @@ class OpenCode:
                            "OpenCode's free allowance for this address is spent; "
                            f"next retry in {int(pause + 59) // 60} min")
 
+    def _spend(self, exit_ip: str, pause: int) -> None:
+        """Commit one refusal as a spent address, and say so when that was the last."""
+        self.exits.note_spent(exit_ip, pause)
+        if self.exits.counts()["ready"] == 0 and not self._was_all_spent:
+            self._was_all_spent = True
+            self._emit("opencode_allowance", "error",
+                       "OpenCode's free allowance is spent on every exit; "
+                       f"next retry in {self.exits.next_free_in() // 60} min")
+
     def note_success(self, exit_ip: str | None = None) -> None:
         self._limited_until = 0.0
+        self._refusals.clear()
+        # an answer came through, so the held refusals were real spent addresses
+        for ip, p, _ in self._pending:
+            self._spend(ip, p)
+        self._pending.clear()
+        if self._was_shape_fault:
+            self._was_shape_fault = False
+            self._emit("opencode_recovered", "success",
+                       "OpenCode Free answered again; the exits were never at fault")
         if exit_ip and self.exits is not None:
             self.exits.note_ok(exit_ip)
         if self._was_all_spent:
@@ -406,9 +455,11 @@ class OpenCode:
         await self.shim.stop()
 
     async def post(self, url: str, headers: dict[str, str], body: str,
-                   port: int | None) -> tuple[int, str, int]:
-        """Send one request over Bun. (status, text, retry_after_s)."""
-        return await self.shim.post(url, headers, body, port)
+                   port: int | None, cancelled=None) -> tuple[int, str, int]:
+        """Send one request over Bun. (status, text, retry_after_s). With
+        `cancelled`, an upstream still answering when the caller goes away is
+        aborted rather than left to finish for nobody."""
+        return await self.shim.post(url, headers, body, port, cancelled)
 
     # ---- observability ----------------------------------------------------- #
     def _record(self, model: str, exit_ip: str | None, status: int, ms: int, kind: str) -> None:
