@@ -1136,6 +1136,27 @@ def test_relay_card_offers_connected_vpn_exits_as_relays(dashboard):
     sent = []
     page.on("request", lambda r: sent.append((r.method, r.post_data))
             if "/relays/settings" in r.url else None)
+    # the trace that answers "where does toggleVpn stop?": wrap the page's
+    # own fetch so each step of the handler's chain is logged with a timestamp
+    # and read back from the page (the Python-side route record has proven
+    # unreliable for the second request)
+    page.evaluate("""() => {
+      window.__trace = [];
+      const log = (msg) => window.__trace.push(`${Math.round(performance.now() * 10) / 10}ms ${msg}`);
+      if (!window.__rawFetch) {
+        window.__rawFetch = window.fetch;
+        window.fetch = function (input, init = {}) {
+          const url = typeof input === "string" ? input : input.url;
+          const method = (init && init.method) || "GET";
+          const bodyPart = init && init.body ? ` body=${String(init.body)}` : "";
+          const short = url.split("/").pop();
+          log(`fetch ${method} ${short}${bodyPart}`);
+          return window.__rawFetch.apply(this, arguments).then(
+            (res) => { log(`  <- ${res.status} ${short}`); return res; },
+            (err) => { log(`  !! ${short}: ${err && err.message}`); throw err; });
+        };
+      }
+    }""")
     page.evaluate("""async () => {
       const module = await import('/assets/js/views/proxy/relays.js');
       const card = module.createRelaysCard();
@@ -1155,12 +1176,18 @@ def test_relay_card_offers_connected_vpn_exits_as_relays(dashboard):
     assert "models" not in last
 
     chip.uncheck()
-    # the save must carry the empty pick, and nothing else
+    # NO wait: this run exists to see exactly where the handler stops without
+    # one. The save must still carry the empty pick; if it never comes, the
+    # page-side fetch trace says where the handler stopped
     deadline = time.monotonic() + 10.0
-    while not [s for s in sent if s[1] and '"vpn_ids":[]' in s[1].replace(" ", "")]:
+    while not any('"vpn_ids":[]' in (t or "") for (m, t) in sent):
         if time.monotonic() >= deadline:
-            raise AssertionError(f"page never sent the empty-pick save; it sent: {sent}")
+            trace = page.evaluate("window.__trace.slice(-12)")
+            raise AssertionError(f"page never sent the empty-pick save; it sent: {sent}. "
+                                 f"page-side fetch trace: {trace}") from None
         time.sleep(0.05)
+    trace = page.evaluate("window.__trace.slice(-12)")
+    print(f"\n[relay-card] trace: {trace}")
     assert state["vpn_ids"] == []
 
     state["vpn_exits"] = []
