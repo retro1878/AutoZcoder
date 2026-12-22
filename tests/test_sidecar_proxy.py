@@ -43,7 +43,7 @@ def upstream(monkeypatch):
                 finally:
                     peer.close()
 
-            worker = threading.Thread(target=echo, daemon=True)
+            worker = threading.Thread(target=echo, name='fixture-echo', daemon=True)
             threads.append(worker)
             worker.start()
 
@@ -127,7 +127,9 @@ def test_tunnel_flushes_large_payload_before_half_close(upstream):
     b'CONNECT https://target.invalid/ HTTP/1.1\r\n\r\n',
     b'CONNECT target.invalid:0 HTTP/1.1\r\n\r\n',
     b'CONNECT target.invalid:99999 HTTP/1.1\r\n\r\n',
-    b'CONNECT target.invalid:443 HTTP/1.1\r\nX: ' + b'x' * (16 << 10) + b'\r\n\r\n'])
+    # one byte over the limit and no more: unread bytes at close make Windows reset
+    # the connection before the 502 is read
+    b'CONNECT target.invalid:443 HTTP/1.1\r\nX: '.ljust(bridge.MAX_HEADER + 1, b'x')])
 def test_reject_invalid_requests_without_socks_connect(upstream, wire_request):
     with bridge.sidecar_proxy_route('socks5://192.0.2.1:1080') as route:
         sock, reply = client(route, wire_request)

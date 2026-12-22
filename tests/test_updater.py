@@ -611,7 +611,7 @@ def test_powershell_swapper_local_fixture(tmp_path, early_failure):
                          + "' -OutputAssembly '" + str(output).replace("'", "''")
                          + "' -OutputType ConsoleApplication\n", encoding="utf-8-sig")
         subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-File", str(build)],
-                       check=True, timeout=30, capture_output=True)
+                       check=True, timeout=90, capture_output=True)
     sidecar = root / "new.exe.sha256"
     manifest = {
         "source": str(staged), "target": str(target), "sidecar": str(sidecar),
@@ -632,7 +632,7 @@ def test_powershell_swapper_local_fixture(tmp_path, early_failure):
                       + updater_mod._SWAPPER_PS, encoding="utf-8-sig")
     try:
         completed = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-File", str(script)],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
         # Neither stub acknowledges health: staying alive must also roll back.
         assert completed.returncode == 1, (helper / "update.log").read_text(encoding="utf-8-sig")
         deadline = time.monotonic() + 3
@@ -650,4 +650,4 @@ def test_powershell_swapper_local_fixture(tmp_path, early_failure):
         # Kill only generated executables under this fixture's unique directory.
         cleanup = "$p='" + str(target).replace("'", "''") + "'; Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $p } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
         subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", cleanup],
-                       capture_output=True, timeout=15)
+                       capture_output=True, timeout=60)

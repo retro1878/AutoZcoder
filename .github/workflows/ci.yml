@@ -29,6 +29,7 @@ jobs:
 
   test:
     runs-on: windows-latest
+    timeout-minutes: 20  # one run hung for 25 min with no output
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -46,7 +47,7 @@ jobs:
           .\.venv\Scripts\python -m pip install ruff
           .\.venv\Scripts\python -m ruff check --select E9,F63,F7,F82,F811,F841 zcode_gateway generator gui_main.py
       - name: Run tests
-        run: .\.venv\Scripts\python -m pytest tests -q
+        run: .\.venv\Scripts\python -m pytest tests -q -o faulthandler_timeout=120
       - name: Syntax check generator package
         run: |
           .\.venv\Scripts\python -m py_compile generator\main.py generator\invite_claim.py generator\captcha_solver.py generator\proxy_pool.py generator\fingerprint.py generator\claim100.py
