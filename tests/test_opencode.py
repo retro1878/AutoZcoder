@@ -5,6 +5,7 @@ The tier is a fingerprint gate: it answers only a request shaped like the
 OpenCode CLI's. These tests pin the shape, so a drift here is a test failure
 instead of a silent 403 FreeTierError in production."""
 import json
+import re
 import time
 
 import pytest
@@ -83,7 +84,8 @@ def test_headers_carry_the_client_identity_and_a_fresh_session_pair():
     assert a["authorization"] == "Bearer public"          # keyless
     ses = a["x-opencode-session"]
     assert ses == a["x-session-affinity"] == a["x-session-id"]
-    assert ses.startswith("ses_") and len(ses) == 30
+    # the shape OpenCode's request builder accepts (model-request.ts: ^ses_[0-9a-f]{64}$)
+    assert re.fullmatch(r"ses_[0-9a-f]{64}", ses)
     assert a["x-opencode-session-id"] == ses
     assert a["x-opencode-project"] == oc.project
     assert "b3" in a and a["traceparent"].startswith("00-")
@@ -125,8 +127,11 @@ async def test_refresh_version_updates_the_ua():
 
 # ---- request shape ------------------------------------------------------------- #
 
-def test_a_body_without_tools_gets_opencode_real_twelve():
+def test_the_full_shape_sends_opencode_real_twelve():
+    """The captured desktop body (the fallback shape): OpenCode's own tools,
+    real names, real schemas."""
     oc = _oc()
+    assert oc.fall_back_shape()                      # lean -> full
     _, out, _ = oc.prepare("opencode/big-pickle", _body())
     # the likeness check: OpenCode's own tools, real names, real schemas
     assert [t["function"]["name"] for t in out["tools"]] == [
@@ -137,11 +142,11 @@ def test_a_body_without_tools_gets_opencode_real_twelve():
     assert edit["required"] == ["path", "oldString", "newString"]
 
 
-def test_the_body_carries_opencode_system_prompt_and_env_block():
-    """The gate is the body's shape. A minimal body 429s from an address where
-    the real one 200s in the same minute (2026-12-20), so the real prompt and
-    the desktop's exact env block are non-negotiable."""
+def test_the_full_shape_carries_opencode_system_prompt_and_env_block():
+    """The captured desktop body: the real prompt and the desktop's exact env
+    block (2026-12-20: this body 200s where a minimal one 429s)."""
     oc = _oc()
+    assert oc.fall_back_shape()
     _, out, _ = oc.prepare("opencode/big-pickle", _body())
     system = out["messages"][0]["content"]
     assert system.startswith(OPENCODE_SYSTEM)
@@ -154,6 +159,7 @@ def test_the_body_carries_opencode_system_prompt_and_env_block():
 
 def test_the_asset_is_never_mutated_by_a_request():
     oc = _oc()
+    assert oc.fall_back_shape()
     before = json.dumps(OPENCODE_TOOLS, sort_keys=True)
     _, out, _ = oc.prepare("opencode/big-pickle",
                            _body(tools=[{"type": "function", "function": {"name": "edit"}}]))
@@ -184,10 +190,9 @@ def test_the_env_block_is_appended_with_a_real_directory():
     assert "<env>" in env["content"] and "unknown" not in env["content"]
 
 
-def test_a_prompt_that_already_has_an_env_block_keeps_its_own():
+def test_in_the_full_shape_a_plain_agent_prompt_is_placed_after_opencode_s():
     oc = _oc()
-    # a bare <env>x</env> does not match OpenCode's regex, so it is left alone
-    # and the real block still goes in beside it
+    assert oc.fall_back_shape()
     body = _body(messages=[{"role": "system", "content": "sys"},
                            {"role": "user", "content": "hi"}])
     _, out, _ = oc.prepare("opencode/big-pickle", body)
@@ -196,6 +201,20 @@ def test_a_prompt_that_already_has_an_env_block_keeps_its_own():
     content = out["messages"][0]["content"]
     assert content.startswith(OPENCODE_SYSTEM) and "\n\nsys\n\n" in content
     assert len([m for m in out["messages"] if m["role"] == "system"]) == 1
+
+
+def test_a_prompt_with_a_real_env_block_keeps_its_own():
+    """An agent prompt that already carries the block the gate reads is sent
+    verbatim, in either shape."""
+    own = "sys<env>\n  Working directory: /srv/app\n  Platform: linux\n</env>"
+    for shape in ("lean", "full"):
+        oc = _oc()
+        if shape == "full":
+            assert oc.fall_back_shape()
+        _, out, _ = oc.prepare("opencode/big-pickle",
+                               _body(messages=[{"role": "system", "content": own},
+                                               {"role": "user", "content": "hi"}]))
+        assert out["messages"][0]["content"] == own
 
 
 def test_prepare_forces_a_stream_and_strips_internal_fields():

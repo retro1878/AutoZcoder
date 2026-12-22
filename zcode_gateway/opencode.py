@@ -49,17 +49,26 @@ def _load_assets() -> tuple[str, list[dict]]:
 
 OPENCODE_SYSTEM, OPENCODE_TOOLS = _load_assets()
 
+# The one tool the gate requires BY NAME (measured 2026-10-18 by the
+# opencode-free-bridge: `read` alone -> 200, the real `read` renamed -> 403,
+# any other single tool removed -> 200). The schema is not read.
+_READ_TOOL = {"type": "function", "function": {
+    "name": "read",
+    "description": "Read the contents of a file or directory.",
+    "parameters": {"type": "object",
+                   "properties": {"path": {"type": "string", "description": "File or directory to read"}},
+                   "required": ["path"]}}}
+
 PREFIX = "opencode/"
 # The UA the tier reads the version out of. Kept current from OpenCode's own
-# updater; a stale version here is a 429.
+# updater; a stale version here is a 429. 2.6.5 is only the value used until
+# the first refresh answers.
 CLIENT_VERSION = "2.6.5"
 UPDATE_URL = "https://opencode.ai/update/api/latest/cli/npm"
 UPDATE_EVERY_S = 6 * 60 * 60
-# OpenCode's ids: 12 hex of a millisecond timestamp plus a per-ms counter
-# (bit-inverted for a session, so newer sorts first), then 14 random base62.
-# The tier checks the counter is small and 403s an id that only looks similar.
-ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-_STAMP = {"ms": 0, "n": 0}
+# Re-ask the updater this soon after a refusal: a release that changed the
+# identity answers 403/429 until the version follows it.
+REFUSAL_REFRESH_S = 10 * 60
 # Names the tier refuses outright whatever their description. Sent under other
 # words of the same meaning.
 _REFUSED_SUBSTRING = ("terminal", "run_code")
@@ -126,17 +135,11 @@ async def sse_frames(text: str):
 
 
 def opencode_id(prefix: str, descending: bool) -> str:
-    """An id the way OpenCode makes one."""
-    now = int(time.time() * 1000)
-    if now != _STAMP["ms"]:
-        _STAMP["ms"] = now
-        _STAMP["n"] = 0
-    _STAMP["n"] += 1
-    value = (now * 0x1000 + _STAMP["n"]) & 0xFFFFFFFFFFFF
-    if descending:
-        value = ~value & 0xFFFFFFFFFFFF
-    tail = "".join(ALPHABET[b % 62] for b in secrets.token_bytes(14))
-    return f"{prefix}_{value:012x}{tail}"
+    """A session id the way OpenCode's own request builder accepts one: the
+    prefix plus 64 hex (``model-request.ts`` matches ``^ses_[0-9a-f]{64}$``
+    for the cache key, 2.6.7). `descending` is kept for older callers and
+    no longer changes the shape."""
+    return f"{prefix}_{secrets.token_hex(32)}"
 
 
 def project_id(directory: str) -> str:
@@ -215,6 +218,14 @@ class OpenCode:
         self._was_shape_fault = False
         # one project id for the process: the tier reads it as one project
         self.project = project_id(self.directory)
+        # which body shape is sent: "lean" (the agent's own prompt, the env
+        # block, and one tool named `read`) or "full" (the captured desktop
+        # prompt and twelve tools). Starts lean; the first refusal moves it to
+        # full, and the first success locks the shape in.
+        # shortcut: the choice is per process, not persisted. <when to upgrade:
+        # once a live test settles which shape the gate takes, keep only that>
+        self._shape = "lean"
+        self._shape_locked = False
 
     # ---- addressing -------------------------------------------------------- #
     @property
@@ -259,9 +270,10 @@ class OpenCode:
         """`opencode/big-pickle` -> `big-pickle`."""
         return model[len(PREFIX):] if self.is_opencode(model) else model
 
-    async def refresh_version(self, http) -> None:
-        """Ask OpenCode's own updater; keep the current value when it fails."""
-        if time.time() - self._version_at < UPDATE_EVERY_S:
+    async def refresh_version(self, http, force: bool = False) -> None:
+        """Ask OpenCode's own updater; keep the current value when it fails.
+        Asked every UPDATE_EVERY_S, or sooner after a refusal (``force``)."""
+        if not force and time.time() - self._version_at < UPDATE_EVERY_S:
             return
         self._version_at = time.time()
         try:
@@ -271,6 +283,13 @@ class OpenCode:
             return
         if re.fullmatch(r"\d+\.\d+\.\d+", found):
             self.version = found
+
+    def note_refusal(self) -> None:
+        """A 403/429 was answered: let the next catalog read re-ask the version
+        sooner than the hourly-alike cadence, since a new release may have
+        changed the identity."""
+        if time.time() - self._version_at > REFUSAL_REFRESH_S:
+            self._version_at = 0.0
 
     # ---- catalog ----------------------------------------------------------- #
     @property
@@ -375,7 +394,19 @@ class OpenCode:
                        "OpenCode's free allowance is spent on every exit; "
                        f"next retry in {self.exits.next_free_in() // 60} min")
 
+    def fall_back_shape(self) -> bool:
+        """After a refusal in the lean shape, with no shape answered yet: move
+        to the captured desktop body. True when the move was made. Until one
+        shape has been answered 200, a 429/403 means "wrong shape" as likely as
+        "spent address" (the tier answers both with the same error), so the
+        route retries on the other shape before it records anything."""
+        if self._shape_locked or self._shape != "lean":
+            return False
+        self._shape = "full"
+        return True
+
     def note_success(self, exit_ip: str | None = None) -> None:
+        self._shape_locked = True                 # this shape was answered: keep it
         self._limited_until = 0.0
         self._refusals.clear()
         # an answer came through, so the held refusals were real spent addresses
@@ -401,22 +432,24 @@ class OpenCode:
 
     # ---- identity ---------------------------------------------------------- #
     def headers(self, session: str | None = None) -> dict[str, str]:
-        """One request's headers, in OpenCode's own order and spelled its way."""
-        session = session or opencode_id("ses", True)
+        """One request's headers, in the order OpenCode's request builder sets
+        them (model-request.ts, 2.6.7): the session headers, then User-Agent,
+        project and client."""
+        session = session or opencode_id("ses", False)
         trace = secrets.token_hex(16)
         span = secrets.token_hex(8)
         h = {
-            "authorization": "Bearer " + (self.cfg.api_key or "public"),
-            "content-type": "application/json",
-            "user-agent": self.ua,
-            "b3": f"{trace}-{span}-1-{secrets.token_hex(8)}",
-            "traceparent": f"00-{trace}-{span}-01",
-            "x-opencode-client": "cli",
-            "x-opencode-project": self.project,
-            "x-opencode-session": session,
             "x-opencode-session-id": session,
             "x-session-affinity": session,
             "x-session-id": session,
+            "x-opencode-session": session,
+            "authorization": "Bearer " + (self.cfg.api_key or "public"),
+            "content-type": "application/json",
+            "user-agent": self.ua,
+            "x-opencode-project": self.project,
+            "x-opencode-client": "cli",
+            "b3": f"{trace}-{span}-1-{secrets.token_hex(8)}",
+            "traceparent": f"00-{trace}-{span}-01",
         }
         return h
 
@@ -434,6 +467,11 @@ class OpenCode:
         forms, and the original asset must never be mutated."""
         return json.loads(json.dumps(OPENCODE_TOOLS))
 
+    @staticmethod
+    def read_tool() -> list[dict]:
+        """The lean shape's one tool, copied per request like core_tools()."""
+        return json.loads(json.dumps([_READ_TOOL]))
+
     # ---- request preparation ---------------------------------------------- #
     def prepare(self, model: str, body: dict) -> tuple[str, dict, Any]:
         """(upstream model, upstream body, exit)."""
@@ -450,16 +488,21 @@ class OpenCode:
                 fn["name"] = self.tool_name(fn["name"])
             if not fn.get("parameters"):
                 fn["parameters"] = {"type": "object", "properties": {}}
-        out["tools"] = self.core_tools() + tools
+        # Which tools to send: the lean shape's one named `read`, or the full
+        # desktop capture (see self._shape).
+        lean = self._shape == "lean"
+        out["tools"] = (self.read_tool() if lean else self.core_tools()) + tools
         msgs = list(out.get("messages") or [])
-        # OpenCode's prompt first, then the agent's own, then the env block:
-        # one system message, as the desktop sends it. An agent prompt that
-        # already carries an <env> block is left exactly as it is.
+        # The agent's own prompt, then the env block: one system message. In
+        # the lean shape that is the whole system prompt (measured 2026-10-25:
+        # the trigger is an <env> block with a `Working directory:` line, not
+        # prompt length). An agent prompt that already carries an <env> block
+        # is left exactly as it is.
         block = _env_block(_stated_directory(msgs) or self.directory)
         first = next((m for m in msgs if isinstance(m, dict) and m.get("role") == "system"), None)
         if first is None or not HAS_ENV.search(_text_of(first.get("content"))):
             own = _text_of(first.get("content")) if first is not None else ""
-            content = "\n\n".join(p for p in (OPENCODE_SYSTEM, own, block) if p)
+            content = "\n\n".join(p for p in (() if lean else (OPENCODE_SYSTEM,)) + (own, block) if p)
             if first is not None:
                 first["content"] = content
             else:
@@ -500,6 +543,7 @@ class OpenCode:
                 "rotate_exits": bool(self.cfg.rotate_exits),
                 "limited_for_s": self.limited(), "exits": ex, "source": self.source,
                 "shape_fault": self._was_shape_fault,
+                "shape": self._shape,
                 "holds": len(self._pending),
                 "models": [{"id": PREFIX + m["id"]} for m in self._models],
                 "recent": list(self._recent)[-50:]}

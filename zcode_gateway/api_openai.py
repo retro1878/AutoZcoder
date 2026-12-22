@@ -87,8 +87,12 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
         return _error_response(429, "free_allowance_reached",
                                "OpenCode's free allowance for this address is spent",
                                {"retry_after": wait})
-    tries = 4 if oc.rotate else 1
+    # A 429 is retried once on a fresh session before it counts (see retried429):
+    # with rotation that retry is the next exit's turn, without it the loop
+    # needs a second turn of its own.
+    tries = 4 if oc.rotate else 2
     last: tuple[int, str, str] | None = None
+    retried429 = False
     for _ in range(tries):
         upstream_model, upstream, exit_ = oc.prepare(model, body)
         if oc.rotate and exit_ is None:
@@ -133,9 +137,30 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
             oc._record(upstream_model, exit_.ip if exit_ else None, status, ms, "http")
             last = (mapped, code, message)
             if mapped == 429 and code == "free_allowance_reached":
+                oc.note_refusal()
+                if oc.fall_back_shape():
+                    # No shape has been answered 200 yet, so this refusal may be
+                    # the body, not the address: the next turn sends the other
+                    # shape on a fresh session, and nothing is spent for it.
+                    retried429 = True
+                    continue
+                if not retried429 and not (oc.rotate and oc.exits.counts()["ready"] > 1):
+                    # Only when there is no other address to move to: with exits
+                    # to spare, the next exit is the better retry.
+                    # The 429 is not a reliable "spent" signal. Measured by the
+                    # opencode-free-bridge on 2026-11-09: 1 of 12 identical
+                    # requests answered 429 with a ~6 h Retry-After, and the same
+                    # request on a fresh session answered 200 about 400 ms later.
+                    # So one retry on a new session comes first; a second 429
+                    # is then recorded as the address being spent.
+                    retried429 = True
+                    continue
                 oc.note_limit(exit_.ip if exit_ else None, retry_after)
                 if oc.rotate:
                     continue                  # the next exit has its own allowance
+                break
+            if mapped == 403:
+                oc.note_refusal()
             if exit_ and mapped in (403, 451, 502, 503, 504) and oc.rotate:
                 # 403 is the identity being refused, not the exit: the exit
                 # stays usable, so only down it on a transport-ish status
