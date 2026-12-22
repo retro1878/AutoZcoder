@@ -61,7 +61,7 @@ CHAT_REFRESH = "https://chat.z.ai/api/v1/auths/refresh"
 # 2026-12-09/10: 4.2.0 got no Start Plan, 4.0.0 granted. 2026-12-11: flipped -
 # 4.0.0 got none, 4.2.0 granted (same account, seconds apart). Z.ai moves this
 # gate; when signups stop yielding plans, probe the version first.
-APP_VERSION = (os.environ.get("ZAI_APP_VERSION") or "4.2.0").strip() or "4.2.0"
+APP_VERSION = (os.environ.get("ZAI_APP_VERSION") or "4.2.1").strip() or "4.2.1"
 BRIDGE_REDIRECT = (
     "https://zcode.z.ai/app/oauth/login?redirect=zcode%3A%2F%2Foauth%2Fcallback"
     f"&app_version={APP_VERSION}"
