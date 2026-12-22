@@ -6,6 +6,7 @@ import { toast, confirmDialog } from "../core/toast.js";
 import { card, table, toolbar, searchBox, button, stateBadge, badge, metric } from "../core/ui.js";
 import { num, duration, dateTime, relative, parseTime } from "../core/format.js";
 import { can, gate } from "../core/caps.js";
+import { createClaimBatch } from "./claim-batch.js";
 import { importJwt, copyAccountForSharing, copyAllAccountsForSharing, copyAccountPassword } from "./accounts-jwt.js";
 import { aggregateModelQuotas } from "./model-quota.js";
 
@@ -292,7 +293,7 @@ function applyFilter(root) {
   if (none) none.hidden = !(total > 0 && shown === 0);
 }
 
-function render(root, accounts, pool, reload, signal, actions, campaign = {}, models) {
+function render(root, accounts, pool, reload, signal, actions, batch, campaign = {}, models) {
   const rows = accounts.map((a) => Object.assign(a, {
     __searchText: [a.email, a.id, a.state, a.source, ...(a.capped_models || [])]
       .filter(Boolean).join(" ").toLowerCase(),
@@ -431,11 +432,13 @@ function render(root, accounts, pool, reload, signal, actions, campaign = {}, mo
     flush: true,
   });
 
-  fill(root, el("div", { class: "stack" }, [summary, quotaTotals, bar, tableCard]));
+  fill(root, el("div", { class: "stack" }, [summary, quotaTotals, bar, batch.node, tableCard]));
   applyFilter(root);
 }
 
 export async function mount({ root, signal }) {
+  // built once so a re-render keeps the chosen connection mode
+  const batch = createClaimBatch({ signal, compact: true, spent: true });
   const actions = {
     busy: false,
     async run(action) {
@@ -467,7 +470,8 @@ export async function mount({ root, signal }) {
     if (!force && filtering) {
       return;
     }
-    render(root, accs.accounts || [], pool || {}, load, signal, actions, campaign || {}, accs.models);
+    render(root, accs.accounts || [], pool || {}, load, signal, actions, batch, campaign || {}, accs.models);
+    batch.refresh();
     if (filtering) root.querySelector('input[type="search"]')?.focus({ preventScroll: true });
   };
 

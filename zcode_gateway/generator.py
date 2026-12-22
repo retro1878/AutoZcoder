@@ -5924,7 +5924,7 @@ class GeneratorManager:
         except Exception:
             return -1
 
-    def start_claim_all(self, mode: str = "direct") -> dict:
+    def start_claim_all(self, mode: str = "direct", emails: list[str] | None = None) -> dict:
         with self._lock:
             if self._closed.is_set():
                 return {"error": "generator is shut down"}
@@ -5937,7 +5937,7 @@ class GeneratorManager:
                                       "current_email": "", "mode": mode, "error": ""}
         def run():
             try:
-                self.claim_all_pending(mode)
+                self.claim_all_pending(mode, emails)
                 with self._lock:
                     self._claim_all_status["state"] = "cancelled" if self._claim_all_cancel.is_set() else "completed"
             except Exception:
@@ -5972,15 +5972,16 @@ class GeneratorManager:
             job.stop()
         return self.claim_all_status()
 
-    def claim_all_pending(self, mode: str = "direct") -> dict:
+    def claim_all_pending(self, mode: str = "direct", emails: list[str] | None = None) -> dict:
         """Recover successful signups without an observed plan grant.
 
         With `holders`, also re-run the accounts that already hold a plan:
         the Start Plan and the campaign cards are independent buckets, so a
         holder can still pick up a Weekend Build card (claim_start.py)."""
         started, skipped, errors = [], [], []
-        pending = self.unclaimed_accounts()
-        if self.recheck_holders:
+        # `emails` is an explicit queue (the Accounts page's exhausted/dead batch)
+        pending = self.unclaimed_accounts() if emails is None else [{"email": e} for e in emails]
+        if emails is None and self.recheck_holders:
             have = {p["email"] for p in pending}
             pending += [info for info in self.plan_holders() if info["email"] not in have]
         with self._lock:

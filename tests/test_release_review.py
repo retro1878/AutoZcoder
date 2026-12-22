@@ -16,6 +16,7 @@ from zcode_gateway import api_responses as ar
 from zcode_gateway.app import InferenceRequests, create_app
 from zcode_gateway.config import load_config
 from zcode_gateway.kilo import Kilo, KiloConfig
+from zcode_gateway.pool import Account, AccountState
 from zcode_gateway.service import NoAccountsAvailable, UpstreamFailure
 from zcode_gateway.store import Store
 
@@ -626,3 +627,20 @@ def test_broken_opencode_does_not_stop_startup(tmp_path, monkeypatch):
     with TestClient(app) as client:
         assert client.get("/health").status_code == 200
         assert app.state.app_state.opencode is None
+
+
+def test_claim_all_spent_queues_only_exhausted_and_dead(tmp_path, monkeypatch):
+    queued = {}
+    manager = types.SimpleNamespace(
+        start_claim_all=lambda mode, emails: queued.update(mode=mode, emails=emails) or {"started": True})
+    monkeypatch.setattr("zcode_gateway.api_dash._generator", lambda request: manager)
+    cfg, _, app = _app(tmp_path, "server:\n  host: 127.0.0.1\n  admin_key: test-admin-key\n")
+    with TestClient(app) as client:
+        pool = app.state.app_state.pool
+        for state in AccountState:
+            client.portal.call(pool.upsert, Account(state.value, email=state.value + "@x.test",
+                                                    access_token="t", state=state))
+        r = client.post("/admin/claims/claim_all_spent", headers={"Authorization": "Bearer test-admin-key"},
+                        json={"mode": "proxy"})
+        assert r.json() == {"started": True, "queued": 2}
+        assert queued == {"mode": "proxy", "emails": ["dead@x.test", "exhausted@x.test"]}

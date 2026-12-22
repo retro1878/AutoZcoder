@@ -3,7 +3,8 @@ import { api } from "../core/api.js";
 import { button } from "../core/ui.js";
 import { toast, confirmDialog } from "../core/toast.js";
 
-export function createClaimBatch({ signal, compact = false } = {}) {
+// `spent` is the Accounts page variant: it queues exhausted and dead accounts.
+export function createClaimBatch({ signal, compact = false, spent = false } = {}) {
   let busy = false;
   const mode = el("select", { class: "select", "aria-label": "Batch claim connection",
     style: { maxWidth: "200px" } }, [
@@ -12,11 +13,12 @@ export function createClaimBatch({ signal, compact = false } = {}) {
     el("option", { value: "exits", text: "Same as auto-generate (IP sources)" }),
   ]);
   const status = el("span", { class: "field__help", role: "status", "aria-live": "polite" });
-  const start = button({ label: "Claim all pending", icon: "bolt", onClick: async () => {
+  const start = button({ label: spent ? "Claim all" : "Claim all pending", icon: "bolt", onClick: async () => {
     if (busy) return;
     const selected = mode.value;
-    const ok = await confirmDialog({ title: "Claim Start Plan for pending signups?",
-      body: "Only locally saved successful signups without a recorded grant are queued. "
+    const ok = await confirmDialog({ title: spent ? "Claim for exhausted and dead accounts?" : "Claim Start Plan for pending signups?",
+      body: (spent ? "Only accounts that are exhausted or dead are queued; a granted claim puts one back in rotation. "
+        : "Only locally saved successful signups without a recorded grant are queued. ")
         + "They run one at a time. " + (selected === "direct"
           ? "Direct skips proxy-pool selection; your system VPN/TUN still applies."
           : selected === "exits"
@@ -26,9 +28,9 @@ export function createClaimBatch({ signal, compact = false } = {}) {
     if (!ok || signal?.aborted) return;
     busy = true; start.disabled = true;
     try {
-      const result = await api.post("/admin/claims/claim_all_pending", { mode: selected }, { signal });
+      const result = await api.post("/admin/claims/claim_all_" + (spent ? "spent" : "pending"), { mode: selected }, { signal });
       if (result.error) throw new Error(result.error);
-      toast("Batch started. Watch progress in Generator.", "ok");
+      toast(spent ? `Claiming for ${result.queued} account(s).` : "Batch started. Watch progress in Generator.", "ok");
     } catch (e) { if (e.name !== "AbortError") toast(e.message, "err"); }
     finally { busy = false; await refresh(); }
   } });
@@ -54,7 +56,7 @@ export function createClaimBatch({ signal, compact = false } = {}) {
   async function refresh() {
     try { paint(await api.get("/admin/claims/claim_all_status", { signal })); }
     catch (e) { if (!signal?.aborted) status.textContent = "Batch status unavailable; refresh to retry."; }
-    await loadPending();
+    if (!spent) await loadPending();
   }
 
   // One row per saved signup without a recorded plan: claim it alone, or copy

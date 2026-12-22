@@ -898,6 +898,23 @@ async def claim_all_pending(request: Request, body: dict = Body(default={}),
     return mgr.start_claim_all(mode=mode)
 
 
+@router.post("/claims/claim_all_spent")
+async def claim_all_spent(request: Request, body: dict = Body(default={}),
+                          key: str = Depends(admin_key)) -> dict:
+    """Claim for every exhausted or dead account, one at a time. Not gated on the
+    Weekend Build window. Progress and stop are the claim_all_* routes."""
+    from .api_dash import _generator
+    from .pool import AccountState
+    mgr = _generator(request)
+    if mgr is None:
+        raise HTTPException(status_code=400, detail="generator manager unavailable")
+    emails = sorted({(a.email or "").strip().lower() for a in await get_state(request).pool.all()
+                     if a.state in (AccountState.EXHAUSTED, AccountState.DEAD)} - {""})
+    if not emails:
+        return {"error": "no exhausted or dead accounts with an email"}
+    return {**mgr.start_claim_all(mode=_claim_mode(body, "direct"), emails=emails), "queued": len(emails)}
+
+
 def _claim_mode(body: dict, default: str) -> str:
     """direct | proxy (pool, then direct) | exits (the auto-generate IP sources)."""
     mode = str(body.get("mode") or "").lower()
