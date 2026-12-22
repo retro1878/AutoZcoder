@@ -146,6 +146,8 @@ VPN_ARGS+=(
     --collect-binaries cv2 \
     --add-data "$ROOT/config.example.yaml:." \
     --add-data "$ROOT/zcode_gateway/dashboard:zcode_gateway/dashboard" \
+    --add-data "$ROOT/zcode_gateway/opencode_assets:zcode_gateway/opencode_assets" \
+    --add-data "$ROOT/zcode_gateway/opencode_shim.mjs:zcode_gateway" \
     --add-data "$MAIL_STAGE:mail-worker" \
     --add-data "$GEN_STAGE:generator" \
     --add-binary "$ROOT/$MINT_BIN:captcha-mint" \

@@ -200,3 +200,12 @@ def test_staged_binding_matches_actual_worker_and_deployer(tmp_path):
     binding = tomllib.loads((destination / "wrangler.toml").read_text())["kv_namespaces"][0]["binding"]
     assert binding == "MAIL"
     assert "env.MAIL" in (destination / "src/index.js").read_text()
+
+
+@pytest.mark.parametrize("script_name", [WINDOWS_BUILD, LINUX_BUILD])
+def test_builds_bundle_opencode_runtime_files(script_name):
+    # read from disk at runtime, so PyInstaller cannot discover them by import
+    script = (ROOT / script_name).read_text(encoding="utf-8")
+    for name in ("opencode_assets", "opencode_shim.mjs"):
+        assert (ROOT / "zcode_gateway" / name).exists()
+        assert re.search(rf"--add-data.*zcode_gateway/{re.escape(name)}", script), name

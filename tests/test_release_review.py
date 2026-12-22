@@ -4,6 +4,7 @@ Every test here failed on the unfixed checkout and uses only local stubs and
 synthetic ledger rows: no provider, account or network access."""
 import asyncio
 import json
+import sys
 import threading
 import time
 import types
@@ -616,3 +617,12 @@ def test_f06_early_error_emits_one_error_event_and_no_completion(tmp_path):
     assert [e for e, _ in events] == ["error"]
     assert events[0][1] == {"type": "error", "code": "stream_initialization_failed",
                             "message": "no plan", "param": None, "sequence_number": 0}
+
+
+def test_broken_opencode_does_not_stop_startup(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "zcode_gateway.opencode", None)   # import raises
+    cfg, _, app = _app(tmp_path)
+    cfg.opencode.enabled = True
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+        assert app.state.app_state.opencode is None

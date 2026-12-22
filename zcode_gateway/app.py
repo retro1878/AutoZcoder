@@ -146,26 +146,31 @@ async def lifespan(app: FastAPI):
                                         notifications=app.state.app_state.notifications)
         app.state.app_state.kilo_http = _httpx.AsyncClient(timeout=cfg.kilo.timeout_s)
     if cfg.opencode.enabled:
-        import httpx as _httpx
-        from .opencode import OpenCode
-        from .paths import base_dir
-        from .kilo import ExitPool
-        from .opencode_exits import VpnExitAdapter
-        # its own ledger: a chat request must never burn a signup exit for good
-        data_dir = base_dir() / "generator-data"
-        if cfg.opencode.exit_source in ("psiphon", "surfshark"):
-            # the generator's own supervised clients, reached lazily: it is
-            # built on first signup and may be shut down under us
-            exits = VpnExitAdapter(lambda: app.state.app_state.generator,
-                                   cfg.opencode.exit_source,
-                                   spend_s=cfg.opencode.exit_spent_s)
-        else:
-            exits = ExitPool(getattr(cfg.generator, "local_exits_manifest", "") or None,
-                             data_dir, ledger="opencode_exits.json")
-        app.state.app_state.opencode = OpenCode(
-            cfg.opencode, exits=exits, notifications=app.state.app_state.notifications,
-            directory=str(base_dir()))
-        app.state.app_state.opencode_http = _httpx.AsyncClient(timeout=cfg.opencode.timeout_s)
+        try:
+            import httpx as _httpx
+            from .opencode import OpenCode
+            from .paths import base_dir
+            from .kilo import ExitPool
+            from .opencode_exits import VpnExitAdapter
+            # its own ledger: a chat request must never burn a signup exit for good
+            data_dir = base_dir() / "generator-data"
+            if cfg.opencode.exit_source in ("psiphon", "surfshark"):
+                # the generator's own supervised clients, reached lazily: it is
+                # built on first signup and may be shut down under us
+                exits = VpnExitAdapter(lambda: app.state.app_state.generator,
+                                       cfg.opencode.exit_source,
+                                       spend_s=cfg.opencode.exit_spent_s)
+            else:
+                exits = ExitPool(getattr(cfg.generator, "local_exits_manifest", "") or None,
+                                 data_dir, ledger="opencode_exits.json")
+            app.state.app_state.opencode = OpenCode(
+                cfg.opencode, exits=exits, notifications=app.state.app_state.notifications,
+                directory=str(base_dir()))
+            app.state.app_state.opencode_http = _httpx.AsyncClient(timeout=cfg.opencode.timeout_s)
+        except Exception:
+            # an optional provider must never stop the gateway from starting
+            log.exception("opencode failed to load; continuing without it")
+            app.state.app_state.opencode = None
     if cfg.notify.webhook_url:
         app.state.app_state.notifications.configure_webhook(
             cfg.notify.webhook_url, cfg.notify.min_level)
