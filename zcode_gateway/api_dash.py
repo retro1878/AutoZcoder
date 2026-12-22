@@ -1147,6 +1147,7 @@ async def dash_server(request: Request, key: str = Depends(admin_key)) -> dict:
         "accounts_source": cfg.accounts.source,
         "strategy": cfg.pool.strategy,
         "version": __import__("zcode_gateway").__version__,
+        "build": __import__("zcode_gateway").BUILD,
         "zcode_tracked": cfg.upstream.fingerprint.client_version,
         "zcode_latest": getattr(state, "zcode_latest", None),
         "endpoints": {

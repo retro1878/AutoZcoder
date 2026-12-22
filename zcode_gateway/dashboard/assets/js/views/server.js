@@ -149,7 +149,7 @@ function render(root, s, reload) {
 
   const processCard = card("Process", null,
     el("div", { class: "kv" }, [
-      ...kvRow("Version", el("span", { class: "mono", text: s.version || "—" })),
+      ...kvRow("Version", el("span", { class: "mono", text: (s.version || "—") + (s.build ? " (" + s.build + ")" : "") })),
       ...kvRow("Config file", copyable(s.config_path || "—")),
       ...kvRow("Accounts folder", copyable(s.accounts_dir || "—")),
       ...kvRow("Accounts source", el("span", { class: "badge", text: s.accounts_source || "—" })),

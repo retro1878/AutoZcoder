@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import types
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -644,3 +645,10 @@ def test_claim_all_spent_queues_only_exhausted_and_dead(tmp_path, monkeypatch):
                         json={"mode": "proxy"})
         assert r.json() == {"started": True, "queued": 2}
         assert queued == {"mode": "proxy", "emails": ["dead@x.test", "exhausted@x.test"]}
+
+
+def test_archive_stamps_the_build_commit():
+    """The placeholder and the export-subst rule only work as a pair."""
+    root = Path(__file__).resolve().parent.parent
+    assert '"$Format:%h$"' in (root / "zcode_gateway/_build.py").read_text(encoding="utf-8")
+    assert "zcode_gateway/_build.py export-subst" in (root / ".gitattributes").read_text(encoding="utf-8")

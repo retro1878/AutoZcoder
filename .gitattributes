@@ -17,6 +17,9 @@
 *.ps1  text eol=crlf
 *.bat  text eol=crlf
 
+# stamps the commit into archived builds, so two builds of one version differ
+zcode_gateway/_build.py export-subst
+
 *.ico  binary
 *.png  binary
 

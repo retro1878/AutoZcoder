@@ -13,7 +13,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import __version__
+from . import BUILD, __version__
 from .api_admin import router as admin_router
 from .api_dash import vpn_relay_exits
 from .api_anthropic import router as anthropic_router
@@ -243,8 +243,8 @@ async def lifespan(app: FastAPI):
     if cfg.opencode.enabled and app.state.app_state.opencode is not None:
         tasks.append(asyncio.create_task(opencode_version_loop(), name="opencode-version"))
 
-    log.info("zcode gateway %s up — %d account(s), strategy=%s — Coded by @B3hnamR",
-             __version__, len(accounts), cfg.pool.strategy)
+    log.info("zcode gateway %s (build %s) up — %d account(s), strategy=%s — Coded by @B3hnamR",
+             __version__, BUILD or "source", len(accounts), cfg.pool.strategy)
 
     try:
         if cfg.claims.daily_enabled:
@@ -471,6 +471,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return {
             "name": "zcode-gateway",
             "version": __version__,
+            "build": BUILD,
             "dialects": {
                 "openai": ["POST /v1/chat/completions", "POST /v1/completions",
                            "GET /v1/models"],

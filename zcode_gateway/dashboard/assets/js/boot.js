@@ -132,7 +132,7 @@ async function paintVersion() {
     const os = caps.platform();
     const label = os === "linux" ? (caps.isHeadless() ? "Linux · headless" : "Linux")
                 : os === "windows" ? "Windows" : "";
-    $("#foot-version").textContent = "v" + s.version + (label ? " · " + label : "");
+    $("#foot-version").textContent = "v" + s.version + (s.build ? " (" + s.build + ")" : "") + (label ? " · " + label : "");
     $("#foot-version").title = s.host + ":" + s.port;
   } catch (_) { /* the view will report it */ }
 }
