@@ -8,6 +8,7 @@ import hashlib
 import logging
 import json
 import math
+import re
 import time
 import uuid
 
@@ -20,7 +21,7 @@ from fastapi.responses import JSONResponse
 
 from .zcode_device import account_device_mid
 from .deps import admin_key, get_state
-from .accounts_dir import resolve_account_passwords
+from .accounts_dir import parse_snapshot_text, resolve_account_passwords, split_snapshots, usable_account_password
 from .peer import peer_is_local
 from .pool import Account, load_accounts
 from .tokens import _parse_expiry, persist_pool_snapshot
@@ -29,6 +30,7 @@ from .upstream import suspended_account
 log = logging.getLogger("zcode_gateway.admin")
 
 router = APIRouter(prefix="/admin", tags=["admin"])
+SNAPSHOT_TOKEN = re.compile(r"(?m)^\s*access_token:")
 
 
 def _admin_expiry(value: Any) -> int:
@@ -195,7 +197,16 @@ async def import_jwt_account(request: Request, body: dict[str, Any] = Body(...),
         raise HTTPException(400, "Account export or JWT token is required")
     token = token.strip()
     bundle = None
-    if token.startswith("{"):
+    snapshot = not token.startswith("{") and bool(SNAPSHOT_TOKEN.search(token))
+    if snapshot:
+        if len(token) > 24576:
+            raise HTTPException(400, "Account snapshot is too large")
+        # two token lines = two accounts: merging them would mix their secrets
+        if len(SNAPSHOT_TOKEN.findall(token)) != 1:
+            raise HTTPException(400, "Paste one account snapshot at a time, or keep each file's header line")
+        bundle = parse_snapshot_text(token)
+        token = bundle.get("access_token", "")
+    elif token.startswith("{"):
         if len(token) > 24576:
             raise HTTPException(400, "Account export is too large")
         try:
@@ -230,7 +241,10 @@ async def import_jwt_account(request: Request, body: dict[str, Any] = Body(...),
         raise HTTPException(400, "JWT must contain a valid Zcode account ID and expiry") from None
     if expiry and expiry <= time.time():
         raise HTTPException(400, "JWT has expired; obtain a current token")
-    if bundle and bundle.get("account_id") != ident:
+    owner = bundle.get("account_id") if bundle else None
+    if snapshot:                 # older snapshot files may carry only the other key, or neither
+        owner = owner or bundle.get("zcode_user_id") or ident
+    if bundle and owner != ident:
         raise HTTPException(400, "Account export ID does not match its token")
     email = body.get("email") or (bundle.get("email", "") if bundle else "")
     if not isinstance(email, str) or len(email) > 254 or any(ord(c) < 32 or ord(c) == 127 for c in email):
@@ -250,6 +264,14 @@ async def import_jwt_account(request: Request, body: dict[str, Any] = Body(...),
             raise HTTPException(400, f"Invalid {field.replace('_', ' ')}")
         if value:
             optional[field] = value
+    # only the accounts folder has somewhere to keep these; they are never exported
+    saved = {}
+    for field in ("password", "refresh_cookie"):
+        value = (bundle.get(field) if bundle else "") or ""
+        if not isinstance(value, str) or len(value) > 8192 or any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise HTTPException(400, f"Invalid {field.replace('_', ' ')}")
+        if value and (field != "password" or usable_account_password(value)):
+            saved[field] = value
     if optional.get("client_id") and not optional.get("issuer"):
         optional["issuer"] = ("https://api.workos.com/user_management/"
                               + optional["client_id"])
@@ -310,6 +332,7 @@ async def import_jwt_account(request: Request, body: dict[str, Any] = Body(...),
                 if device:
                     fields["device_mid"] = device
                 fields.update(optional)
+                fields.update(saved)
                 path = await asyncio.to_thread(save_account_snapshot, folder, fields, reject_stale=True)
                 account.notes["file"] = path.name
             else:
@@ -334,16 +357,23 @@ async def import_jwt_account(request: Request, body: dict[str, Any] = Body(...),
 @router.post("/accounts/import-accounts")
 async def import_accounts(request: Request, bundle: dict = Body(...),
                           key: str = Depends(admin_key)) -> JSONResponse:
-    entries = bundle.get("accounts")
-    if (bundle.get("format") != "autozcoder-accounts" or type(bundle.get("version")) is not int
-            or bundle["version"] != 1 or not isinstance(entries, list) or not entries
-            or any(not isinstance(entry, dict) for entry in entries)):
-        raise HTTPException(400, "Invalid AutoZCoder account bundle")
+    text = bundle.get("snapshots")
+    if isinstance(text, str):
+        entries = split_snapshots(text)
+        if not entries:
+            raise HTTPException(400, "No account snapshots found")
+    else:
+        entries = bundle.get("accounts")
+        if (bundle.get("format") != "autozcoder-accounts" or type(bundle.get("version")) is not int
+                or bundle["version"] != 1 or not isinstance(entries, list) or not entries
+                or any(not isinstance(entry, dict) for entry in entries)):
+            raise HTTPException(400, "Invalid AutoZCoder account bundle")
+        entries = [json.dumps(entry) for entry in entries]
     imported = updated = 0
     failures = []
     for index, entry in enumerate(entries, start=1):
         try:
-            result = await import_jwt_account(request, {"token": json.dumps(entry)}, key)
+            result = await import_jwt_account(request, {"token": entry}, key)
         except HTTPException as exc:
             failures.append({"entry": index, "status": exc.status_code})
         else:

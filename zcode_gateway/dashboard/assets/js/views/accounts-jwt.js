@@ -54,7 +54,7 @@ export function importJwt(onImported) {
   const token = el("textarea", {
     class: "textarea input--mono", rows: 5, id: "jwt-import-token", required: true,
     autocomplete: "off", spellcheck: false, autocapitalize: "none",
-     placeholder: "Paste an account export, account bundle, or CLI JWT", style: { overflowWrap: "anywhere", WebkitTextSecurity: "disc" },
+     placeholder: "Paste an account export, bundle, account .txt file, or CLI JWT", style: { overflowWrap: "anywhere", WebkitTextSecurity: "disc" },
   });
   const email = el("input", {
     class: "input", type: "email", id: "jwt-import-email", autocomplete: "off",
@@ -82,9 +82,10 @@ export function importJwt(onImported) {
         if (value.startsWith("{")) {
           try { bundle = JSON.parse(value); } catch (_) { /* The API reports invalid JSON. */ }
         }
-        if (bundle?.format === "autozcoder-accounts") {
+        const snapshots = (value.match(/^[ \t]*access_token:/gm) || []).length > 1 && !bundle;
+        if (bundle?.format === "autozcoder-accounts" || snapshots) {
           if (email.value.trim()) throw new Error("Clear the email label when importing multiple accounts.");
-          const result = await api.post("/admin/accounts/import-accounts", bundle);
+          const result = await api.post("/admin/accounts/import-accounts", snapshots ? { snapshots: value } : bundle);
           const failed = result.failures.length;
           if (!result.imported) throw new Error(`No accounts imported. ${failed} failed validation or could not be saved.`);
           busy = false;
@@ -111,7 +112,7 @@ export function importJwt(onImported) {
   }, [
     el("div", { class: "modal__head" }, el("h2", { id: "jwt-import-title", text: "Import account" })),
     el("div", { class: "modal__body stack" }, [
-      el("p", { text: "Paste one or more accounts copied from AutoZCoder, or a raw CLI JWT. Each token is validated with Zcode before saving. An existing account with the same ID is updated." }),
+      el("p", { text: "Paste one or more accounts copied from AutoZCoder, the contents of accounts .txt files, or a raw CLI JWT. Each token is validated with Zcode before saving. An existing account with the same ID is updated." }),
       el("div", { class: "field" }, [el("label", { class: "field__label", for: token.id, text: "Account export, bundle, or JWT" }), token]),
       el("div", { class: "field" }, [el("label", { class: "field__label", for: email.id, text: "Email label (optional)" }), email,
         el("p", { class: "field__help", text: "Normally included in an account export. Optional override for a raw JWT; this label is not a verified identity." })]),

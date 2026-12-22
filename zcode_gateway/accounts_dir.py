@@ -103,15 +103,23 @@ def snapshot_path(directory: str | Path, name: str) -> Path:
 
 def parse_snapshot(path: Path) -> dict[str, str]:
     """Parse one snapshot file into a flat key -> value dict."""
-    fields: dict[str, str] = {}
-    credential_conflict = False
     try:
         with snapshot_transaction(path.parent) as folder:
             path = snapshot_path(folder, path.name)
             text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError, ValueError):
-        return fields
+        return {}
+    return parse_snapshot_text(text)
 
+
+def split_snapshots(text: str) -> list[str]:
+    """Pasted snapshot files back to back, split on each file's header line."""
+    return [part for part in re.split(r"(?m)^(?=# Zcode account snapshot)", text) if part.strip()]
+
+
+def parse_snapshot_text(text: str) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    credential_conflict = False
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):

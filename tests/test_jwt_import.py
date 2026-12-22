@@ -431,3 +431,39 @@ def test_copy_account_password_conflicting_snapshot_becomes_unavailable_on_click
         assert response.status_code == 404
         assert "Dummy-" not in response.text
         assert client.get("/admin/accounts", headers=HEADERS).json()["accounts"][0]["has_password"] is False
+
+
+def _snapshot(ident, password):
+    return ("# Zcode account snapshot\n"
+            f"account_id:       {ident}\n"
+            "email:            owner@example.test\n"
+            f"password:         {password}\n"
+            "refresh_cookie:   sid=abc; other=def\n"
+            f"access_token:     {jwt(sub=ident)}\n")
+
+
+def test_snapshot_files_import_keeping_their_own_secrets(tmp_path, monkeypatch):
+    other = "11111111-2222-3333-4444-555555555555"
+    cfg = config(tmp_path)
+    with TestClient(create_app(cfg)) as client:
+        provider(monkeypatch, lambda _: httpx.Response(200, json={"code": 0, "data": {"plans": [], "balances": []}}))
+        one = client.post("/admin/accounts/import-account", headers=HEADERS,
+                          json={"token": _snapshot(IDENT, "First-Secret-1!")})
+        assert one.status_code == 200, one.text
+        assert "First-Secret-1!" not in one.text
+        both = _snapshot(IDENT, "First-Secret-1!") + "\n" + _snapshot(other, "Second-Secret-2!")
+        many = client.post("/admin/accounts/import-accounts", headers=HEADERS, json={"snapshots": both})
+        assert many.json() == {"imported": 2, "updated": 1, "failures": []}
+        saved = {f["account_id"]: f for f in map(parse_snapshot, Path(cfg.accounts.dir).glob("*.txt"))}
+        assert {i: f["password"] for i, f in saved.items()} == {IDENT: "First-Secret-1!", other: "Second-Secret-2!"}
+        assert saved[other]["refresh_cookie"] == "sid=abc; other=def"
+        assert "Secret" not in client.get("/admin/accounts/export", headers=HEADERS).text
+
+
+def test_headerless_concatenated_snapshots_are_refused(tmp_path, monkeypatch):
+    text = "".join(_snapshot(IDENT, "First-Secret-1!").split("\n", 1)[1] for _ in range(2))
+    with TestClient(create_app(config(tmp_path))) as client:
+        provider(monkeypatch, lambda _: pytest.fail("reached provider"))
+        result = client.post("/admin/accounts/import-account", headers=HEADERS, json={"token": text})
+        assert result.status_code == 400
+        assert not list(tmp_path.rglob("*.txt"))
