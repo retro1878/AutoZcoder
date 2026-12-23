@@ -248,12 +248,19 @@ class VpnExitAdapter:
     def counts(self) -> dict:
         with self._lock:
             now = time.time()
-            total = self.available()
-            # count what _live() would hand out: a spent key whose address has
-            # left the pool is not a spent exit (Psiphon re-assigns egress)
-            live_now = {x.exit_ip or x.region for x in (self.pool.ready() if self.pool else [])}
-            spent = sum(1 for ip, t in self._spent.items() if t > now and ip in live_now)
+            # the same filter _live() applies, so counts() and pick() can never
+            # disagree (round 3, Gemini Carbon: a dead SOCKS port read as ready,
+            # and ready then blocked the fresh-session retry in the route)
+            live = [x for x in (self.pool.ready() if self.pool else [])
+                    if _socks_accepting(x.port)]
+            total = len(live)
+            spent = sum(1 for x in live if self._spent.get(x.exit_ip or x.region, 0) > now)
             return {"total": total, "ready": max(0, total - spent), "spent": spent, "down": 0}
+
+    def other_ready(self, ip: str) -> int:
+        """How many live exits besides `ip` could answer right now."""
+        with self._lock:
+            return sum(1 for v in self._live(time.time()) if v.ip != ip)
 
     def close(self) -> None:
         with self._lock:

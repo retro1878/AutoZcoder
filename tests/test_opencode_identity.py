@@ -809,7 +809,7 @@ def test_concurrent_refusals_share_one_updater_call():
         return await asyncio.gather(a, b)
 
     first, second = asyncio.run(run())
-    assert (first, second) == (True, False) and len(calls) == 1
+    assert (first, second) == (True, True) and len(calls) == 1   # both wait on the one ask
 
 
 def test_note_success_does_not_spend_the_exit_that_answered(tmp_path):
@@ -880,7 +880,9 @@ def test_an_exit_that_goes_down_after_refusing_is_no_longer_evidence(tmp_path):
 
 def test_a_refusal_from_the_same_address_twice_then_another_is_one_fault(tmp_path, monkeypatch):
     """Kilo's S5: A@0, A@10, B@61. A's first hold expired, so A is spent; B is
-    the only live refusal. Must not be declared a fault over a spent exit."""
+    still held (its own hold from t=10 is 51 s old, inside the window, and A's
+    first hold settles). Not a fault: A spent (1), B held until its own window
+    closes."""
     import zcode_gateway.opencode as ocmod
     pool = _pool(tmp_path, 2)
     oc = OpenCode(OpenCodeConfig(rotate_exits=True), exits=pool, notifications=_Bell(), directory="/srv/app")
@@ -891,7 +893,7 @@ def test_a_refusal_from_the_same_address_twice_then_another_is_one_fault(tmp_pat
     oc.note_limit("10.0.0.1", 3600)
     clock["t"] += 51
     oc.note_limit("10.0.0.2", 3600)
-    # A is spent (its hold expired), B is held on its own: not a fault
+    # A's first hold expired (1 spend); B is held alongside A's second hold: no fault
     assert pool.counts()["spent"] == 1 and not oc._was_shape_fault
 
 
@@ -1156,3 +1158,280 @@ async def test_with_two_exits_a_request_falls_back_once_and_then_records(tmp_pat
     assert len(sent) <= 4
     # the guard saw both addresses refuse on the full body within the minute
     assert oc._was_shape_fault and pool.counts()["spent"] == 0
+
+
+# ---- round 3 (six reviews, all reproduced on the box) ----------------------- #
+
+def _app(tmp_path, oc):
+    """A real app around one OpenCode object, so the route gets Starlette's
+    own async request.is_disconnected, as production does."""
+    from zcode_gateway.app import create_app
+    from zcode_gateway.config import load_config
+    conf = tmp_path / "config.yaml"
+    conf.write_text("server:\n  host: 127.0.0.1\n", encoding="utf-8")
+    cfg = load_config(conf)
+    cfg.update.enabled = False
+    cfg.pool.balance_poll_seconds = 0
+    cfg.accounts.source = "pool_file"
+    cfg.accounts.pool_file = str(tmp_path / "empty.json")
+    (tmp_path / "empty.json").write_text('{"accounts": []}', encoding="utf-8")
+    cfg.store.sqlite_path = str(tmp_path / "g.db")
+    cfg.logging.capture_dir = str(tmp_path / "logs")
+    app = create_app(cfg)
+    return app
+
+
+_CHAT = {"model": "opencode/mimo-v2.6-flash-free", "stream": False,
+         "messages": [{"role": "user", "content": "hi"}]}
+
+
+def test_a_connected_caller_through_the_real_app_gets_200_not_499(tmp_path):
+    """Round 3, all six reviewers: the disconnect check called Starlette's
+    async request.is_disconnected without await, and a coroutine object is
+    always truthy, so every real request answered 499 before sending."""
+    from fastapi.testclient import TestClient
+    oc = _oc()
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    oc.fall_back_shape(); oc.note_success(None, "full")        # locked: one send
+    calls = []
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        calls.append(1)
+        return 200, _sse("ok"), 0
+
+    oc.post = fake_post
+    app = _app(tmp_path, oc)
+    with TestClient(app) as c:
+        # app_state exists only once the lifespan has started
+        app.state.app_state.opencode = oc
+        app.state.app_state.opencode_http = None
+        cfg = app.state.app_state.cfg
+        r = c.post("/v1/chat/completions", json=dict(_CHAT),
+                   headers={"Authorization": f"Bearer {cfg.server.admin_key}"})
+    assert r.status_code == 200, r.text
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_async_disconnect_poller_is_awaited():
+    """The direct form of the same bug, with an async callable returning False."""
+    oc = _oc()
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    oc.fall_back_shape(); oc.note_success(None, "full")
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        return 200, _sse("ok"), 0
+
+    async def connected():
+        return False
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    r = await _opencode_chat(_State(oc), dict(_CHAT), connected)
+    assert r.status_code == 200
+
+
+def _vpn_adapter(n):
+    """The live exit source: the psiphon adapter over a fake pool."""
+    import tests.test_opencode_exits as ex
+    gen = ex.Gen(ex.FakePool([ex._exit(f"R{i}", f"9.9.9.{i}") for i in range(1, n + 1)]))
+    return ex._adapter(lambda: gen, "psiphon")
+
+
+@pytest.mark.asyncio
+async def test_on_the_vpn_adapter_a_lean_refusal_still_gets_the_full_body():
+    """Round 3, five reviewers: `tried` was per exit, so an exit that refused
+    the lean body was never offered the full one. With one Psiphon exit the
+    full body was never sent at all, on any request, ever."""
+    pool = _vpn_adapter(1)
+    oc = OpenCode(OpenCodeConfig(enabled=True, rotate_exits=True), exits=pool, directory="/srv/app")
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    shapes = []
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        shapes.append(_shape_of(body))
+        return (429, _json_err(), 4000) if _shape_of(body) == "lean" else (200, _sse("ok"), 0)
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    r = await _opencode_chat(_State(oc), dict(_CHAT), None)
+    assert r.status_code == 200
+    assert shapes == ["lean", "full"]                     # the same exit, the other body
+
+
+@pytest.mark.asyncio
+async def test_on_the_vpn_adapter_with_two_exits_all_429_declares_the_fault():
+    pool = _vpn_adapter(2)
+    oc = OpenCode(OpenCodeConfig(enabled=True, rotate_exits=True), exits=pool, directory="/srv/app")
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    sent = []
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        sent.append((port, _shape_of(body)))
+        return 429, _json_err(), 4000
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    r = await _opencode_chat(_State(oc), dict(_CHAT), None)
+    assert r.status_code == 429
+    # each exit gets lean, then full; then every pair is refused and it stops
+    # A-lean, B-full, A-full: then every (exit, shape) pair is refused and the
+    # request stops; the guard saw both exits refuse the full body
+    assert sorted(s for _, s in sent) == ["full", "full", "lean"]
+    assert len(sent) == 3 and oc._was_shape_fault
+
+
+def test_counts_agree_with_pick_when_a_socks_port_is_dead():
+    """Round 3, four reviewers: counts() counted a tunnel whose SOCKS port is
+    not accepting, so `ready` read higher than what pick() can hand out."""
+    import tests.test_opencode_exits as ex
+    dead = ex.FakeExit("GB", 0, "1.2.3.4")                # never listen(): no SOCKS port
+    dead.port = 1                                         # nothing listens on 1
+    live = ex._exit("DE", "5.6.7.8")
+    pool = ex.FakePool([dead, live])
+    a = ex._adapter(lambda: ex.Gen(pool), "psiphon")
+    assert a.counts() == {"total": 1, "ready": 1, "spent": 0, "down": 0}
+    assert a.pick().ip == "5.6.7.8"
+
+
+def test_counts_agree_with_pick_when_two_tunnels_share_a_spent_egress():
+    import tests.test_opencode_exits as ex
+    pool = ex.FakePool([ex._exit("GB", "9.9.9.9", ), ex._exit("DE", "9.9.9.9")])
+    a = ex._adapter(lambda: ex.Gen(pool), "psiphon")
+    a.note_spent("9.9.9.9", 600)
+    assert a.pick() is None
+    assert a.counts()["ready"] == 0                       # was 1: no retry_after for the client
+
+
+def test_an_expired_hold_does_not_inflate_the_next_window(tmp_path, monkeypatch):
+    """Gemini Carbon B5.1: .1@0, .2@70, .3@71. .1's hold aged out, so it is not
+    askable when the window opens at 70; counting it kept the fault from firing."""
+    import zcode_gateway.opencode as ocmod
+    pool = _pool(tmp_path, 3)
+    oc = OpenCode(OpenCodeConfig(rotate_exits=True), exits=pool, notifications=_Bell(), directory="/srv/app")
+    oc.fall_back_shape(); oc.note_success("10.0.0.1", "full"); oc._refusals.clear()
+    clock = {"t": 1_000_000.0}
+    monkeypatch.setattr(ocmod.time, "time", lambda: clock["t"])
+    oc.note_limit("10.0.0.1", 3600)
+    clock["t"] += 70
+    oc.note_limit("10.0.0.2", 3600)
+    clock["t"] += 1
+    oc.note_limit("10.0.0.3", 3600)
+    assert oc._was_shape_fault                       # .2 and .3 refused one second apart
+    assert pool.counts()["spent"] == 1               # only .1, as an ordinary spend
+
+
+def test_an_exit_that_goes_down_leaves_the_window(tmp_path):
+    """Gemini Carbon B5.2 / Sonnet B5: A@0, C downed, B@2. Every exit that can
+    answer has refused; the down exit must not keep the denominator at 3."""
+    pool = _pool(tmp_path, 3)
+    oc = OpenCode(OpenCodeConfig(rotate_exits=True), exits=pool, notifications=_Bell(), directory="/srv/app")
+    oc.fall_back_shape(); oc.note_success("10.0.0.1", "full"); oc._refusals.clear()
+    oc.note_limit("10.0.0.1", 3600)
+    oc.note_down("10.0.0.3")
+    oc.note_limit("10.0.0.2", 3600)
+    assert oc._was_shape_fault
+    assert pool.counts()["spent"] == 0 and pool.counts()["down"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_during_another_requests_updater_call_waits_for_the_answer():
+    """Round 3, four reviewers: the second caller got False at once and
+    recorded a spend the first caller's answer was about to prevent."""
+    import asyncio
+    oc = _oc()
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    oc.fall_back_shape(); oc.note_success(None, "full")        # locked, direct mode
+    oc._version_at = time.time() - module.REFUSAL_REFRESH_S - 1
+    gate = asyncio.Event()
+
+    class Slow:
+        async def get(self, *a, **k):
+            await gate.wait()
+            return _Http("2.6.8")
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        return (200, _sse("ok"), 0) if headers["user-agent"].endswith("/2.6.8/cli") else (429, _json_err(), 4000)
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+
+    async def run():
+        http = Slow()
+        a = asyncio.ensure_future(_opencode_chat(_State(oc).with_http(http), dict(_CHAT), None))
+        await asyncio.sleep(0.01)
+        b = asyncio.ensure_future(_opencode_chat(_State(oc).with_http(http), dict(_CHAT), None))
+        await asyncio.sleep(0.01)
+        gate.set()
+        return await asyncio.gather(a, b)
+
+    ra, rb = await run()
+    assert (ra.status_code, rb.status_code) == (200, 200)      # both retried with the new UA
+    assert oc.limited() == 0                                  # nothing was spent
+
+
+@pytest.mark.asyncio
+async def test_direct_mode_records_on_the_last_turn_after_a_version_change_and_a_fallback():
+    """Round 3, three reviewers: version change + fallback used two turns and
+    the third ended on a continue, so nothing was recorded and there was no
+    retry_after."""
+    oc = _oc()
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    oc._version_at = time.time() - module.REFUSAL_REFRESH_S - 1
+    sent = []
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        sent.append((_shape_of(body), headers["user-agent"][-11:]))
+        return 429, _json_err(), 4000
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    r = await _opencode_chat(_State(oc).with_http(_Http("2.6.8")), dict(_CHAT), None)
+    assert r.status_code == 429
+    assert [s for s, _ in sent] == ["lean", "lean", "full"]    # new UA, then the fallback
+    assert oc.limited() > 0                                   # recorded on the last turn
+
+
+@pytest.mark.asyncio
+async def test_a_lock_that_lands_mid_request_wins_over_the_requests_own_shape(tmp_path):
+    """DeepSeek Flash round 3, bug 4: a request prepared lean keeps sending
+    lean after another request has locked full, although full is known to work."""
+    pool = _pool(tmp_path, 3)
+    oc = OpenCode(OpenCodeConfig(enabled=True, rotate_exits=True), exits=pool, directory="/srv/app")
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    shapes = []
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        shapes.append(_shape_of(body))
+        if len(shapes) == 1:
+            oc.note_success("10.0.0.9", "full")           # another request locks full meanwhile
+        return (200, _sse("ok"), 0) if _shape_of(body) == "full" else (429, _json_err(), 4000)
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    r = await _opencode_chat(_State(oc), dict(_CHAT), None)
+    assert r.status_code == 200
+    assert shapes == ["lean", "full"]                     # it followed the lock, not its own shape
+
+
+def test_tried_is_per_exit_and_shape():
+    """The unit behind the adapter fix: prepare() is told which (exit, shape)
+    pairs are exhausted, and only those are withheld for that shape."""
+    from types import SimpleNamespace
+    seen = []
+
+    class Pool:
+        configured = True
+        def pick(self, tried=None):
+            seen.append(tried)
+            return SimpleNamespace(ip="A", port=1)
+        def note_spent(self, ip, pause_s=None): pass
+        def note_down(self, ip): pass
+        def note_ok(self, ip): pass
+        def next_free_in(self): return 0
+        def counts(self): return {"total": 1, "ready": 1, "spent": 0, "down": 0}
+
+    oc = OpenCode(OpenCodeConfig(enabled=True, rotate_exits=True), exits=Pool())
+    oc.prepare("opencode/x", _body(), "full", {("A", "lean")})
+    oc.prepare("opencode/x", _body(), "lean", {("A", "lean")})
+    assert seen == [None, {"A"}]                          # A is withheld for lean only

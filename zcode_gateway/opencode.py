@@ -20,6 +20,7 @@ and a chat request must never burn one.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -221,6 +222,7 @@ class OpenCode:
         self._version_at = 0.0
         self._refresh_failed_at = 0.0               # when the updater last failed
         self._refreshing = False                    # an ask is in flight
+        self._refresh_task = None                   # the in-flight ask, shared with waiters
         self._models: list[dict] = []
         self._fetched_at = 0.0
         self._limited_until = 0.0
@@ -337,14 +339,20 @@ class OpenCode:
         if time.time() - self._version_at < REFUSAL_REFRESH_S:
             return False
         if self._refreshing:
-            return False                              # another request is asking
+            # Another request is asking the same thing. Wait for ITS answer:
+            # returning False here would tell the caller "no new version",
+            # and it would record a spend or give up on a stale identity that
+            # the answer was about to replace (round 3, four reviewers).
+            return await self._refresh_task
         self._refreshing = True
+        self._refresh_task = asyncio.ensure_future(self.refresh_version(http, force=True))
         try:
-            return await self.refresh_version(http, force=True)
+            return await self._refresh_task
         except Exception:
             return False                             # the cadence loop retries later
         finally:
             self._refreshing = False
+            self._refresh_task = None
 
     # ---- catalog ----------------------------------------------------------- #
     @property
@@ -417,33 +425,47 @@ class OpenCode:
             # request is what changed, and spending them would park good exits
             # for an hour behind a body-shape regression.
             now = time.time()
+            # Contrast for this refusal: did ANOTHER address refuse recently
+            # (a hold that is still pending, or a refusal from the last
+            # window)? That is the evidence a shape fault needs. It is read
+            # from the refusals, not from the pool's readiness: an exit whose
+            # hold has just been settled is spent and so "not ready", but its
+            # refusal is still what makes this one comparable.
+            others_held = {ip for ip, _, _ in self._pending if ip != exit_ip}
+            others_refused = {ip for ip, t in self._refusals.items()
+                              if ip != exit_ip and now - t <= 90}
+            contrast = len(others_held | others_refused)
             # Keep only refusals that are still evidence: inside the window,
             # and from an address that is still ready. An address this object
             # spent or downed since (settle, note_down) is removed there, and
             # one the pool dropped on its own is caught by the ready count.
             self._refusals = {ip: t for ip, t in self._refusals.items() if now - t <= 60}
-            fresh = exit_ip not in self._refusals
-            # How many addresses could answer when THIS window opened, read
-            # before anything is settled: a held exit still counts (it is
-            # spent only once its hold is committed), an exit spent earlier or
-            # down does not. Snapshotted on the window's first refusal, because
-            # settling later shrinks `ready` and would turn the last refusal
-            # into "the only address".
+            # A window opens on a refusal with no live refusals before it.
+            # Expired holds are settled first, so they are not counted as
+            # askable (round 3: an exit whose hold had just aged out kept the
+            # denominator one too high and a real fault fell short). Mid-window
+            # the snapshot is kept: settling two holds must not turn the third
+            # refusal into "the only address".
             if not self._refusals:
+                self._settle()                      # expired holds first: they are not askable
                 self._window_asked = self.exits.counts()["ready"]
-            asked = max(self._window_asked, len(self._refusals) + (1 if fresh else 0))
-            self._settle()
             self._refusals[exit_ip] = now
-            if asked < 2:
+            asked = max(self._window_asked, len(self._refusals))
+            if contrast < 1 and self._other_ready(exit_ip) < 1:
                 # One exit gives no contrast, so a shape fault cannot be told
                 # from a spent address here. The route covers the shape case on
-                # its own: its first refusal switches body shape before this is
-                # ever reached. So this is an ordinary spend.
+                # its own: its first refusal switches body shape before this
+                # is ever reached. So this is an ordinary spend.
+                self._refusals.pop(exit_ip, None)   # a lone refusal is not evidence
                 self._spend(exit_ip, pause)
                 return
+            self._settle()                          # holds older than the window are ordinary spends
             self._pending.append((exit_ip, pause, now))
             # every address that could answer refused inside one minute
-            if len(self._refusals) >= asked:
+            # A fault needs at least two addresses refusing in one window: a
+            # window that has just opened has one refusal and nothing to
+            # compare it with, whatever `ready` has shrunk to.
+            if len(self._refusals) >= 2 and len(self._refusals) >= asked:
                 if not self._was_shape_fault:
                     self._was_shape_fault = True
                     self._emit("opencode_shape_fault", "error",
@@ -453,6 +475,7 @@ class OpenCode:
                 self._pending.clear()               # the holds are released, not spent
                 self._window_asked = 0              # the window is decided
                 return
+
         else:
             self._limited_until = time.time() + pause
             if not self._was_all_spent:
@@ -460,6 +483,16 @@ class OpenCode:
                 self._emit("opencode_allowance", "error",
                            "OpenCode's free allowance for this address is spent; "
                            f"next retry in {int(pause + 59) // 60} min")
+
+    def _other_ready(self, exit_ip: str) -> int:
+        """How many exits besides `exit_ip` could answer now. Pools that can
+        say so exactly do (kilo.ExitPool, VpnExitAdapter); any other pool is
+        read through counts()."""
+        other = getattr(self.exits, "other_ready", None)
+        if other is not None:
+            return other(exit_ip)
+        counts = self.exits.counts()
+        return max(0, counts.get("ready", 0) - 1)
 
     def _spend(self, exit_ip: str, pause: int) -> None:
         """Commit one refusal as a spent address, and say so when that was the last."""
@@ -479,6 +512,10 @@ class OpenCode:
             self._refusals.pop(exit_ip, None)
             for held in [x for x in self._pending if x[0] == exit_ip]:
                 self._pending.remove(held)
+            # the exit leaves the window's askable set: a down exit cannot
+            # refuse again, so keeping it in the denominator would make every
+            # remaining refusal fall short of "all ready exits refused"
+            self._window_asked = max(0, self._window_asked - 1)
         if self.exits is not None:
             self.exits.note_down(exit_ip)
 
@@ -640,12 +677,17 @@ class OpenCode:
         # concurrent request cannot lock a shape that was never answered.
         out["_shape"] = shape
         if self.rotate:
-            # an exit already refused in this request is not offered again.
-            # `tried` is passed only to pools that accept it (VpnExitAdapter);
-            # kilo's manifest pool rotates on its own LRU instead.
+            # An exit that already refused THIS SHAPE in this request is not
+            # offered again for it. `tried` holds (address, shape) pairs, so an
+            # exit that refused the lean body is still offered for the full one
+            # (round 3, five reviewers: a per-exit set blocked the fallback on
+            # the live adapter). Only pools that accept the set are given it
+            # (VpnExitAdapter); kilo's manifest pool rotates on its own LRU.
+            refused = {ip for ip, s in (tried or ()) if s == shape}
             try:
-                exit_ = self.exits.pick(tried) if tried else self.exits.pick()
+                exit_ = self.exits.pick(refused) if refused else self.exits.pick()
             except TypeError:
+                # an older pool whose pick() takes no argument
                 exit_ = self.exits.pick()
         else:
             exit_ = None
