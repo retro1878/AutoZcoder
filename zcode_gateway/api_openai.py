@@ -94,7 +94,6 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
     # rotation the other exits are the retry.
     tries = 4 if oc.rotate else 3
     last: tuple[int, str, str] | None = None
-    retried429 = False                       # a fresh-session retry was spent on a shape flip
     retried_transient = False                # the fresh-session retry on the SAME shape
     shape_to_send: str | None = None           # the route's choice for this turn
     # (address, shape) pairs this request has given up on: the exit refused
@@ -187,7 +186,6 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
                     # the body or a stale UA, not the address: the next turn sends
                     # the other shape (or the new version) on a fresh session, and
                     # nothing is spent for it.
-                    retried429 = True
                     # only a SHAPE refusal changes the shape; a new version is
                     # sent in the shape that was refused
                     shape_to_send = ("full" if shape_sent == "lean" else "lean") if flip else shape_sent
@@ -227,7 +225,6 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
                 version_changed = await oc.refresh_after_refusal(state.opencode_http)
                 flip = oc.fall_back_from(shape_sent) if not version_changed else False
                 if (version_changed or flip) and not last_turn:
-                    retried429 = True
                     shape_to_send = ("full" if shape_sent == "lean" else "lean") if flip else shape_sent
                     if flip:
                         request_shape = "full"
