@@ -213,7 +213,9 @@ async def test_route_retries_a_transient_429_on_a_fresh_session_and_succeeds():
     sent = []
 
     async def fake_post(url, headers, body, port, cancelled=None):
-        sent.append((headers["x-opencode-session"], oc._shape))
+        # the shape SENT is in the body (the route names it per turn; the
+        # object does not choose until a shape is answered)
+        sent.append((headers["x-opencode-session"], json.loads(body).get("_shape") or len(json.loads(body)["tools"])))
         if len(sent) == 1:
             return 429, _json_err(), 4000
         return 200, _sse("ok"), 0
@@ -223,13 +225,19 @@ async def test_route_retries_a_transient_429_on_a_fresh_session_and_succeeds():
     resp = await _opencode_chat(_State(oc), _body().copy() | {"stream": False}, None)
     assert resp.status_code == 200
     assert len(sent) == 2 and sent[0][0] != sent[1][0]        # a new session on the retry
-    assert sent[0][1] == "lean" and sent[1][1] == "full"      # the other body shape too
+    assert sent[1][1] == 12                                   # the retry carried the full body's 12 tools
     assert oc.limited() == 0                                  # nothing was recorded as spent
     assert oc._shape == "full" and oc._shape_locked           # the answered shape is kept
 
 
 def _json_err():
     return json.dumps({"type": "error", "error": {"type": "FreeUsageLimitError", "message": "Free usage limit reached."}})
+
+
+def _shape_of(body: str) -> str:
+    """The shape a request was SENT in, read from its body: the route pops the
+    `_shape` marker before the wire, so the tool count is the honest signal."""
+    return "lean" if len(json.loads(body)["tools"]) == 1 else "full"
 
 
 @pytest.mark.asyncio
@@ -239,14 +247,15 @@ async def test_route_reports_the_allowance_after_a_real_second_429():
     calls = []
 
     async def fake_post(url, headers, body, port, cancelled=None):
-        calls.append(1)
+        calls.append(_shape_of(body))
         return 429, _json_err(), 4000
 
     oc.post = fake_post
     from zcode_gateway.api_openai import _opencode_chat
     resp = await _opencode_chat(_State(oc), _body().copy(), None)
     assert resp.status_code == 429
-    assert len(calls) == 2                                    # lean, then full: no more
+    # lean, the full fallback, and the full body once more on a fresh session
+    assert calls == ["lean", "full", "full"]
     assert oc.limited() > 0                                   # and now it is spent
 
 
@@ -258,7 +267,7 @@ async def test_route_does_not_flip_the_shape_once_one_has_been_answered():
     calls = []
 
     async def fake_post(url, headers, body, port, cancelled=None):
-        calls.append(oc._shape)
+        calls.append(_shape_of(body))
         return 429, _json_err(), 4000
 
     oc.post = fake_post
@@ -329,26 +338,26 @@ class _OneExitPool:
 
 @pytest.mark.asyncio
 async def test_rotation_with_one_exit_and_a_shape_fault_spends_once_and_stops():
-    """One ready exit, nothing locked, every try refused. Lean, then the full
-    shape on a fresh session (the fallback IS this request's second attempt, so
-    the transient-429 retry is not owed on top of it), then the exit is spent
-    and nothing more is sent."""
+    """One ready exit (so "the next exit" is the same address), nothing locked,
+    every try refused: lean, the full fallback, the full body once more on a
+    fresh session, then the exit is spent and nothing more is sent."""
     pool = _OneExitPool()
     oc = OpenCode(OpenCodeConfig(enabled=True, rotate_exits=True), exits=pool)
     oc._models = [{"id": "mimo-v2.6-flash-free"}]
     calls = []
 
     async def fake_post(url, headers, body, port, cancelled=None):
-        calls.append(headers["x-opencode-session"])
+        calls.append((headers["x-opencode-session"], _shape_of(body)))
         return 429, _json_err(), 4000
 
     oc.post = fake_post
     from zcode_gateway.api_openai import _opencode_chat
     resp = await _opencode_chat(_State(oc), _body().copy(), None)
     assert resp.status_code == 429
-    assert len(calls) == 2 and len(set(calls)) == 2    # lean, then full on a new session
+    assert [s for _, s in calls] == ["lean", "full", "full"]
+    assert len({sid for sid, _ in calls}) == 3         # each on its own session
     assert pool.spent == ["10.0.0.1"]                  # recorded once, at the end
-    assert pool.picked == 2                            # after the spend, nothing else is sent
+    assert pool.picked == 3                            # one pick per send; after the spend, none
     assert oc.limited() > 0                            # so the 429 carries a retry_after
 
 
@@ -360,8 +369,8 @@ async def test_a_403_in_the_lean_shape_tries_the_full_shape_before_failing():
     shapes = []
 
     async def fake_post(url, headers, body, port, cancelled=None):
-        shapes.append(oc._shape)
-        if oc._shape == "lean":
+        shapes.append(_shape_of(body))
+        if _shape_of(body) == "lean":
             err = {"type": "error", "error": {"type": "FreeTierError", "message": "not the client"}}
             return 403, json.dumps(err), 0
         return 200, _sse("ok"), 0
@@ -370,7 +379,7 @@ async def test_a_403_in_the_lean_shape_tries_the_full_shape_before_failing():
     from zcode_gateway.api_openai import _opencode_chat
     resp = await _opencode_chat(_State(oc), _body().copy() | {"stream": False}, None)
     assert resp.status_code == 200
-    assert shapes == ["lean", "full"] and oc._shape_locked
+    assert shapes == ["lean", "full"] and oc._shape_locked and oc._shape == "full"
 
 
 def test_header_order_pins_authorization_before_the_user_agent():
@@ -635,13 +644,13 @@ def test_the_shape_guard_still_needs_every_ready_address(tmp_path):
 
 
 def test_two_concurrent_lean_requests_each_get_their_fallback():
-    """A flips the object; B was sent lean before that. B's refusal must still
-    be allowed to fall back (it used to find the object already on full)."""
+    """Two requests both sent lean: each refusal is allowed its own fallback,
+    because the decision is per request (the sent shape), not the object's."""
     oc = _oc()
-    oc.fall_back_from("lean")                 # request A
-    assert oc._shape == "full"
-    assert oc.fall_back_from("lean") is True  # request B: sent lean, refused -> its fallback is due
+    assert oc.fall_back_from("lean") is True  # request A: sent lean, refused -> fallback due
+    assert oc.fall_back_from("lean") is True  # request B: sent lean too -> its fallback is due as well
     assert oc.fall_back_from("full") is False # B's retry was sent full: nothing further
+    assert oc._shape == "lean"                 # the object still has not chosen
 
 
 @pytest.mark.asyncio
@@ -836,7 +845,7 @@ def test_a_version_change_does_not_flip_the_shape():
     shapes = []
 
     async def fake_post(url, headers, body, port, cancelled=None):
-        shapes.append(oc._shape)
+        shapes.append((_shape_of(body), headers["user-agent"]))
         return (429, _json_err(), 4000) if len(shapes) == 1 else (200, _sse("ok"), 0)
 
     oc.post = fake_post
@@ -844,7 +853,9 @@ def test_a_version_change_does_not_flip_the_shape():
     import asyncio
     resp = asyncio.run(_opencode_chat(_State(oc).with_http(_Http("2.6.8")), _body().copy() | {"stream": False}, None))
     assert resp.status_code == 200
-    assert shapes == ["lean", "lean"] and oc._shape == "lean"     # retried with the new UA only
+    # retried with the new UA, in the SAME shape: the body was never the problem
+    assert [s for s, _ in shapes] == ["lean", "lean"]
+    assert shapes[1][1].endswith("/2.6.8/cli") and oc._shape == "lean" and oc._shape_locked
 
 
 def _pool(tmp_path, n=4):
@@ -975,3 +986,93 @@ async def test_an_identity_403_still_breaks_after_one_try():
     from zcode_gateway.api_openai import _opencode_chat
     resp = await _opencode_chat(_State(oc), _body().copy(), None)
     assert resp.status_code == 403 and pool.calls == 1
+
+
+# ---- Sonnet 5.6 round 2, B1: the one-way shape fallback --------------------- #
+
+def test_the_object_does_not_choose_a_shape_until_one_is_answered():
+    """Both shapes refused on a spent address used to leave _shape = "full" for
+    the life of the process; if the gate only takes lean it never recovered."""
+    oc = _oc()
+    assert oc.fall_back_from("lean") is True        # the route retries in full
+    assert oc._shape == "lean"                      # and the object still does not choose
+    assert oc.fall_back_from("full") is False       # the fallback is one-way: lean -> full
+    oc.note_success(None, "full")
+    assert oc._shape == "full" and oc._shape_locked
+    assert oc.fall_back_from("lean") is False       # locked: no more fallbacks
+    oc2 = _oc()
+    oc2.note_success(None, "lean")                  # the other answered shape
+    assert oc2._shape == "lean" and oc2._shape_locked
+
+
+def test_prepare_takes_the_shape_the_route_names():
+    oc = _oc()
+    _, lean, _ = oc.prepare("opencode/mimo-v2.6-flash-free", _body(), "lean")
+    _, full, _ = oc.prepare("opencode/mimo-v2.6-flash-free", _body(), "full")
+    assert lean["_shape"] == "lean" and len(lean["tools"]) == 1
+    assert full["_shape"] == "full" and len(full["tools"]) == 12
+    assert oc._shape == "lean"                      # prepare never chooses for the object
+
+
+@pytest.mark.asyncio
+async def test_a_request_tries_lean_then_full_then_a_fresh_session_before_recording():
+    """Direct mode, nothing locked, every answer a 429: three sends, then spend."""
+    oc = _oc()
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    sent = []
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        b = json.loads(body)
+        sent.append((b["_shape"] if "_shape" in b else len(b["tools"]), headers["x-opencode-session"]))
+        return 429, _json_err(), 4000
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    resp = await _opencode_chat(_State(oc), _body().copy(), None)
+    assert resp.status_code == 429
+    assert [n for n, _ in sent] == [1, 12, 12]      # lean, full, full again
+    assert len({s for _, s in sent}) == 3           # each on its own session
+    assert oc.limited() > 0 and oc._shape == "lean" # recorded, and the object still unchosen
+
+
+@pytest.mark.asyncio
+async def test_lean_is_tried_again_on_the_next_request_after_both_were_refused():
+    """The sequence that stranded the process: a spent address refuses both
+    shapes; after the pause the next request starts from lean again."""
+    oc = _oc()
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    tools = []
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        tools.append(len(json.loads(body)["tools"]))
+        if len(tools) <= 3:
+            return 429, _json_err(), 4000
+        return 200, _sse("ok"), 0
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    first = await _opencode_chat(_State(oc), _body().copy(), None)
+    assert first.status_code == 429
+    oc._limited_until = 0                           # the pause expires
+    second = await _opencode_chat(_State(oc), _body().copy() | {"stream": False}, None)
+    assert second.status_code == 200
+    assert tools == [1, 12, 12, 1]                  # the new request opens with lean, and it works
+    assert oc._shape == "lean" and oc._shape_locked
+
+
+@pytest.mark.asyncio
+async def test_a_false_429_on_the_full_body_still_gets_its_fresh_session_retry():
+    """Round 2, three reviewers: the fallback used to consume the transient
+    retry, so one false 429 on full parked the only address for an hour."""
+    oc = _oc()
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    n = []
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        n.append(1)
+        return (200, _sse("ok"), 0) if len(n) == 3 else (429, _json_err(), 4000)
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    resp = await _opencode_chat(_State(oc), _body().copy() | {"stream": False}, None)
+    assert resp.status_code == 200 and len(n) == 3 and oc.limited() == 0

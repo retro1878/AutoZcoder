@@ -483,23 +483,26 @@ class OpenCode:
             self.exits.note_down(exit_ip)
 
     def fall_back_shape(self) -> bool:
-        """After a refusal in the lean shape, with no shape answered yet: move to
-        the captured desktop body. True when the move was made. Until one
-        shape has been answered 200, a 429/403 means "wrong shape" as likely as
-        "spent address" (the tier answers both with the same error), so the
-        route retries on the other shape before it records anything."""
-        return self.fall_back_from(self._shape)
-
-    def fall_back_from(self, sent: str) -> bool:
-        """The same move, decided by the shape a particular REQUEST was sent
-        with rather than the object's current one. prepare() runs before the
-        shim's lock, so under concurrency the object may already have been
-        flipped by another request while this one was still sent lean; the sent
-        shape is what makes this request's own fallback due (review finding)."""
-        if self._shape_locked or sent != "lean":
+        """Move the OBJECT onto the full body, once, while no shape has been
+        answered. The route itself does not use this (it names the shape per
+        turn through fall_back_from / prepare); it is for callers with no
+        request in flight that want the desktop body sent from now on, and it
+        is what makes a second call False: the object has already moved."""
+        if self._shape_locked or self._shape == "full":
             return False
         self._shape = "full"
         return True
+
+    def fall_back_from(self, sent: str) -> bool:
+        """Whether THIS request, sent in shape `sent`, should now be sent once
+        more in the other shape. Until a shape has been answered 200 the object
+        does not choose: every request tries lean and then full on its own, so
+        a refusal of both on a spent address never strands the process on one
+        shape (review finding, raised in both rounds). `self._shape` is set by
+        note_success alone."""
+        # the one-way move is lean -> full: the captured desktop body is the
+        # fallback, never the other way round
+        return not self._shape_locked and sent == "lean"
 
     def note_success(self, exit_ip: str | None = None, shape: str | None = None) -> None:
         # lock the shape that was SENT and answered, which under concurrency
@@ -585,7 +588,7 @@ class OpenCode:
         return json.loads(json.dumps([_READ_TOOL]))
 
     # ---- request preparation ---------------------------------------------- #
-    def prepare(self, model: str, body: dict) -> tuple[str, dict, Any]:
+    def prepare(self, model: str, body: dict, shape: str | None = None) -> tuple[str, dict, Any]:
         """(upstream model, upstream body, exit). Never writes into the caller's
         body: a retry builds from the original again, so a shape fallback sends
         the real other shape and tool names are not hashed twice."""
@@ -606,7 +609,14 @@ class OpenCode:
                 fn["parameters"] = {"type": "object", "properties": {}}
         # Which tools to send: the lean shape's one named `read`, or the full
         # desktop capture (see self._shape).
-        lean = self._shape == "lean"
+        # The route names the shape for each turn (lean first, then full as the
+        # fallback, then the same shape on a fresh session). Without a name,
+        # the object's own is used: the answered shape once locked, else
+        # whatever it holds while unlocked ("lean", or "full" after
+        # fall_back_shape() moved it).
+        if shape not in ("lean", "full"):
+            shape = self._shape
+        lean = shape == "lean"
         out["tools"] = (self.read_tool() if lean else self.core_tools()) + tools
         msgs = list(out.get("messages") or [])
         # The agent's own prompt, then the env block: one system message. In
@@ -627,7 +637,7 @@ class OpenCode:
         # the shape THIS body was built with, carried out of band (a `_` key is
         # never sent upstream). The route hands it back to note_success, so a
         # concurrent request cannot lock a shape that was never answered.
-        out["_shape"] = self._shape
+        out["_shape"] = shape
         exit_ = self.exits.pick() if self.rotate else None
         return upstream_model, out, exit_
 
