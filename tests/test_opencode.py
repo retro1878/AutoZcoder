@@ -84,8 +84,8 @@ def test_headers_carry_the_client_identity_and_a_fresh_session_pair():
     assert a["authorization"] == "Bearer public"          # keyless
     ses = a["x-opencode-session"]
     assert ses == a["x-session-affinity"] == a["x-session-id"]
-    # the shape OpenCode's request builder accepts (model-request.ts: ^ses_[0-9a-f]{64}$)
-    assert re.fullmatch(r"ses_[0-9a-f]{64}", ses)
+    # the shape OpenCode mints: "ses_" + descending() (schema/src/session-id.ts)
+    assert re.fullmatch(r"ses_[0-9a-f]{12}[0-9A-Za-z]{14}", ses)
     assert a["x-opencode-session-id"] == ses
     assert a["x-opencode-project"] == oc.project
     assert "b3" in a and a["traceparent"].startswith("00-")

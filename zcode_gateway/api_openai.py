@@ -95,6 +95,7 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
     retried429 = False
     for _ in range(tries):
         upstream_model, upstream, exit_ = oc.prepare(model, body)
+        shape_sent = upstream.pop("_shape", None)   # out of band, never sent upstream
         if oc.rotate and exit_ is None:
             wait = oc.limited()
             last = (429, "free_allowance_reached",
@@ -137,7 +138,7 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
             oc._record(upstream_model, exit_.ip if exit_ else None, status, ms, "http")
             last = (mapped, code, message)
             if mapped == 429 and code == "free_allowance_reached":
-                oc.note_refusal()
+                await oc.refresh_after_refusal(state.opencode_http)
                 if oc.fall_back_shape():
                     # No shape has been answered 200 yet, so this refusal may be
                     # the body, not the address: the next turn sends the other
@@ -165,7 +166,7 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
                 # 403 is the identity being refused (a stale version, or the
                 # body shape while none is locked): re-ask the version, and in
                 # the lean shape try the captured desktop body before giving up.
-                oc.note_refusal()
+                await oc.refresh_after_refusal(state.opencode_http)
                 if oc.fall_back_shape():
                     retried429 = True
                     continue
@@ -177,7 +178,7 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
                 continue
             break
         oc._record(upstream_model, exit_.ip if exit_ else None, 200, ms, "http")
-        oc.note_success(exit_.ip if exit_ else None)
+        oc.note_success(exit_.ip if exit_ else None, shape_sent)
         if wants_stream:
             from .opencode import sse_frames
             return StreamingResponse(sse_frames(text), media_type="text/event-stream",

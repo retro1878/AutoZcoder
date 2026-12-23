@@ -81,6 +81,11 @@ _STATED = [re.compile(r"<cwd>\s*((?:~?/|[A-Za-z]:[\\/]|\\\\)[^\s`'\"<>]*)\s*</cw
            re.compile(r"working directory(?: is)?:?\s+`?((?:~?/|[A-Za-z]:[\\/]|\\\\)[^\s`'\"<>]*)", re.I)]
 _FREE_SUFFIX = re.compile(r"-free$", re.I)
 
+# OpenCode's ids (identifier.ts): 12 hex of a millisecond timestamp plus a
+# per-ms counter, then 14 random base62.
+ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+_STAMP = {"ms": 0, "n": 0}
+
 
 def _price(cost: dict, side: str) -> float | None:
     """The catalog nests prices under `cost.text.<side>.price` (and the same for
@@ -135,11 +140,22 @@ async def sse_frames(text: str):
 
 
 def opencode_id(prefix: str, descending: bool) -> str:
-    """A session id the way OpenCode's own request builder accepts one: the
-    prefix plus 64 hex (``model-request.ts`` matches ``^ses_[0-9a-f]{64}$``
-    for the cache key, 2.6.7). `descending` is kept for older callers and
-    no longer changes the shape."""
-    return f"{prefix}_{secrets.token_hex(32)}"
+    """An id the way OpenCode makes one: ``"ses_" + descending()`` (schema/src/
+    session-id.ts), i.e. 12 hex of a millisecond timestamp plus a per-ms
+    counter, bit-inverted so newer sorts first, then 14 random base62 — 30
+    characters in all (identifier.ts: ``length = 26``). The ``^ses_[0-9a-f]{64}$``
+    test in model-request.ts only strips the prefix from a cache key when an
+    id happens to have that shape; it is not the id's format."""
+    now = int(time.time() * 1000)
+    if now != _STAMP["ms"]:
+        _STAMP["ms"] = now
+        _STAMP["n"] = 0
+    _STAMP["n"] += 1
+    value = (now * 0x1000 + _STAMP["n"]) & 0xFFFFFFFFFFFF
+    if descending:
+        value = ~value & 0xFFFFFFFFFFFF
+    tail = "".join(ALPHABET[b % 62] for b in secrets.token_bytes(14))
+    return f"{prefix}_{value:012x}{tail}"
 
 
 def project_id(directory: str) -> str:
@@ -284,12 +300,18 @@ class OpenCode:
         if re.fullmatch(r"\d+\.\d+\.\d+", found):
             self.version = found
 
-    def note_refusal(self) -> None:
-        """A 403/429 was answered: let the next catalog read re-ask the version
-        sooner than the hourly-alike cadence, since a new release may have
-        changed the identity."""
-        if time.time() - self._version_at > REFUSAL_REFRESH_S:
-            self._version_at = 0.0
+    async def refresh_after_refusal(self, http) -> None:
+        """A 403/429 was answered: re-ask the updater for the version now, since
+        a new release may have changed the identity. At most once per
+        REFUSAL_REFRESH_S, and only when there is an http client to ask with.
+        (An earlier version only reset a timestamp, which nothing read: the
+        version loop sleeps UPDATE_EVERY_S regardless.)"""
+        if http is None or time.time() - self._version_at < REFUSAL_REFRESH_S:
+            return
+        try:
+            await self.refresh_version(http, force=True)
+        except Exception:
+            pass                                   # the cadence loop retries later
 
     # ---- catalog ----------------------------------------------------------- #
     @property
@@ -409,8 +431,11 @@ class OpenCode:
         self._shape = "full"
         return True
 
-    def note_success(self, exit_ip: str | None = None) -> None:
-        self._shape_locked = True                 # this shape was answered: keep it
+    def note_success(self, exit_ip: str | None = None, shape: str | None = None) -> None:
+        # lock the shape that was SENT and answered, which under concurrency
+        # need not be the object's current one
+        self._shape = shape or self._shape
+        self._shape_locked = True
         self._limited_until = 0.0
         self._refusals.clear()
         # an answer came through, so the held refusals were real spent addresses
@@ -436,9 +461,16 @@ class OpenCode:
 
     # ---- identity ---------------------------------------------------------- #
     def headers(self, session: str | None = None) -> dict[str, str]:
-        """One request's headers, in the order OpenCode's request builder sets
-        them (model-request.ts, 2.6.7): the session headers, then User-Agent,
-        project and client."""
+        """One request's headers, in the order OpenCode's own code adds them
+        (2.6.7): the session headers (model-request.ts), then User-Agent,
+        project and client (the provider hook), then authorization
+        (ai/src/route/send.ts applies auth last over the request headers), and
+        content-type last of all (protocols/shared.ts). `x-session-id` is
+        spelled lower-case as in the captured desktop request; HTTP header
+        names are case-insensitive."""
+        # shortcut: this order is read from the source that builds the request,
+        # not from a wire capture of the CLI. <when to upgrade: capture the real
+        # CLI's byte order once and align>
         session = session or opencode_id("ses", False)
         trace = secrets.token_hex(16)
         span = secrets.token_hex(8)
@@ -447,13 +479,13 @@ class OpenCode:
             "x-session-affinity": session,
             "x-session-id": session,
             "x-opencode-session": session,
-            "authorization": "Bearer " + (self.cfg.api_key or "public"),
-            "content-type": "application/json",
             "user-agent": self.ua,
             "x-opencode-project": self.project,
             "x-opencode-client": "cli",
+            "authorization": "Bearer " + (self.cfg.api_key or "public"),
             "b3": f"{trace}-{span}-1-{secrets.token_hex(8)}",
             "traceparent": f"00-{trace}-{span}-01",
+            "content-type": "application/json",
         }
         return h
 
@@ -478,9 +510,13 @@ class OpenCode:
 
     # ---- request preparation ---------------------------------------------- #
     def prepare(self, model: str, body: dict) -> tuple[str, dict, Any]:
-        """(upstream model, upstream body, exit)."""
+        """(upstream model, upstream body, exit). Never writes into the caller's
+        body: a retry builds from the original again, so a shape fallback sends
+        the real other shape and tool names are not hashed twice."""
         upstream_model = self.upstream_id(model)
         out = {k: v for k, v in body.items() if not k.startswith("_")}
+        out["messages"] = json.loads(json.dumps(out.get("messages") or []))
+        out["tools"] = json.loads(json.dumps(out.get("tools") or []))
         out["model"] = upstream_model
         out["stream"] = True                     # the tier wants a stream, always
         out["stream_options"] = {**(out.get("stream_options") or {}), "include_usage": True}
@@ -512,6 +548,10 @@ class OpenCode:
             else:
                 msgs.insert(0, {"role": "system", "content": content})
         out["messages"] = msgs
+        # the shape THIS body was built with, carried out of band (a `_` key is
+        # never sent upstream). The route hands it back to note_success, so a
+        # concurrent request cannot lock a shape that was never answered.
+        out["_shape"] = self._shape
         exit_ = self.exits.pick() if self.rotate else None
         return upstream_model, out, exit_
 

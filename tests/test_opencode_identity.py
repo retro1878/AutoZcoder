@@ -18,21 +18,35 @@ def _oc(**cfg):
 
 # ---- session id and headers ------------------------------------------------ #
 
-def test_session_id_is_ses_plus_64_hex():
-    """OpenCode's request builder matches ^ses_[0-9a-f]{64}$ for the cache key
-    (packages/core/src/session/model-request.ts, 2.6.7)."""
+def test_session_id_is_opencode_s_own_30_character_id():
+    """``"ses_" + descending()`` (packages/schema/src/session-id.ts): 12 hex
+    of an inverted timestamp+counter, then 14 base62 — 26 characters after the
+    prefix (identifier.ts: ``length = 26``). The ``^ses_[0-9a-f]{64}$`` test in
+    model-request.ts only strips a cache key's prefix; it is not the format."""
     sid = opencode_id("ses", False)
-    assert re.fullmatch(r"ses_[0-9a-f]{64}", sid)
+    assert re.fullmatch(r"ses_[0-9a-f]{12}[0-9A-Za-z]{14}", sid), sid
+    assert len(sid) == 30
     assert opencode_id("ses", True) != sid
+
+
+def test_descending_ids_sort_newest_first():
+    """`descending` is why the counter is bit-inverted: newer sorts first."""
+    a, b = opencode_id("ses", True), opencode_id("ses", True)
+    time.sleep(0.002)
+    c = opencode_id("ses", True)
+    assert c < b <= a and len({a, b, c}) == 3
 
 
 def test_session_headers_all_carry_the_same_id_in_the_builders_order():
     h = _oc().headers()
     ids = {h[k] for k in ("x-opencode-session-id", "x-session-affinity", "x-session-id", "x-opencode-session")}
-    assert len(ids) == 1 and re.fullmatch(r"ses_[0-9a-f]{64}", ids.pop())
-    # the session headers come first, then User-Agent, project, client
+    assert len(ids) == 1 and len(ids.pop()) == 30
+    # the session headers come first, then User-Agent, project, client,
+    # then authorization (send.ts applies auth last), content-type last
     keys = list(h)
     assert keys.index("x-opencode-session") < keys.index("user-agent") < keys.index("x-opencode-client")
+    assert keys.index("x-opencode-client") < keys.index("authorization")
+    assert keys[-1] == "content-type"
 
 
 def test_each_request_gets_a_fresh_session():
@@ -55,21 +69,34 @@ class _Http:
         return {"version": self.version}
 
 
-def test_version_refreshes_again_after_a_refusal():
+def test_a_refusal_re_asks_the_updater_once_past_the_window():
+    """The earlier note_refusal() only reset a timestamp that nothing read, so
+    this drives the method the route calls and asserts the updater was asked."""
     import asyncio
     oc = _oc()
     http = _Http("2.6.7")
     asyncio.run(oc.refresh_version(http))
     assert oc.version == "2.6.7" and http.calls == 1
-    asyncio.run(oc.refresh_version(http))
-    assert http.calls == 1                         # the cadence holds: not re-asked
-    oc.note_refusal()
-    asyncio.run(oc.refresh_version(http))
-    assert http.calls == 1                         # a refusal just now is still inside the window
+    asyncio.run(oc.refresh_after_refusal(http))
+    assert http.calls == 1                         # just asked: inside the window, not again
     oc._version_at = time.time() - module.REFUSAL_REFRESH_S - 1
-    oc.note_refusal()
-    asyncio.run(oc.refresh_version(http))
-    assert http.calls == 2                         # past the window: re-asked
+    http.version = "2.6.8"
+    asyncio.run(oc.refresh_after_refusal(http))
+    assert http.calls == 2 and oc.version == "2.6.8"   # re-asked, and the version followed
+
+
+def test_the_refresh_after_a_refusal_tolerates_a_missing_client_and_an_error():
+    import asyncio
+    oc = _oc()
+    asyncio.run(oc.refresh_after_refusal(None))         # no http client: nothing to ask with
+    assert oc.version == module.CLIENT_VERSION
+
+    class Broken:
+        async def get(self, *a, **k):
+            raise OSError("down")
+
+    asyncio.run(oc.refresh_after_refusal(Broken()))     # a failure keeps the last version
+    assert oc.version == module.CLIENT_VERSION
 
 
 def test_a_stale_version_is_replaced_by_the_updaters_answer():
@@ -153,6 +180,10 @@ class _State:
         self.opencode = oc
         self.opencode_http = None
         self.cfg = None
+
+    def with_http(self, http):
+        self.opencode_http = http
+        return self
 
 
 class _Resp:
@@ -340,8 +371,136 @@ async def test_a_403_in_the_lean_shape_tries_the_full_shape_before_failing():
 
 
 def test_header_order_pins_authorization_before_the_user_agent():
-    """Review test gap 3.1."""
+    """The order OpenCode's own code adds headers: session headers
+    (model-request.ts), then user-agent/project/client (the provider hook),
+    then authorization (route/send.ts applies auth last), content-type last
+    (protocols/shared.ts)."""
     keys = list(_oc().headers())
-    assert keys.index("x-opencode-session") < keys.index("authorization") < keys.index("user-agent")
-    assert keys.index("content-type") < keys.index("user-agent")
+    assert keys.index("x-opencode-session") < keys.index("user-agent") < keys.index("authorization")
+    assert keys.index("authorization") < keys.index("content-type")
+    assert keys[-1] == "content-type"
     assert keys.index("user-agent") < keys.index("x-opencode-project") < keys.index("x-opencode-client")
+
+
+# ---- second review (2026-12-23): bugs that escaped the first tests -------- #
+
+def _agent_body():
+    """A real agent's request: a system prompt with no <env>, and a tool."""
+    return {"model": "opencode/mimo-v2.6-flash-free",
+            "messages": [{"role": "system", "content": "You are terse."},
+                         {"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "Bash", "parameters": {"type": "object"}}}]}
+
+
+def test_prepare_never_writes_into_the_callers_body():
+    """prepare() shallow-copied the body, so a retry found the env block already
+    in the client's system message and hashed the tool name a second time."""
+    body = _agent_body()
+    snapshot = json.dumps(body, sort_keys=True)
+    oc = _oc()
+    oc.prepare("opencode/mimo-v2.6-flash-free", body)
+    assert json.dumps(body, sort_keys=True) == snapshot
+    oc.fall_back_shape()
+    oc.prepare("opencode/mimo-v2.6-flash-free", body)
+    assert json.dumps(body, sort_keys=True) == snapshot
+
+
+def test_the_fallback_retry_sends_the_real_full_shape():
+    oc = _oc()
+    body = _agent_body()
+    _, first, _ = oc.prepare("opencode/mimo-v2.6-flash-free", body)
+    oc.fall_back_shape()
+    _, second, _ = oc.prepare("opencode/mimo-v2.6-flash-free", body)
+    assert first["_shape"] == "lean" and second["_shape"] == "full"
+    # the second body is the desktop capture, not a hybrid
+    assert second["messages"][0]["content"].startswith(module.OPENCODE_SYSTEM)
+    assert "\n\nYou are terse.\n\n" in second["messages"][0]["content"]
+    assert len(second["tools"]) == 13                   # OpenCode's twelve + the agent's one
+    assert first["tools"][0]["function"]["name"] == "read"
+    # the agent's tool is renamed once, not once per attempt
+    a = first["tools"][1]["function"]["name"]
+    assert a == second["tools"][12]["function"]["name"] and a.startswith("fn_")
+    assert a == oc.tool_name("Bash")                  # hashed from the ORIGINAL name both times
+
+
+def test_refused_tool_words_are_renamed_once_not_hashed_on_the_retry():
+    body = _agent_body()
+    body["tools"][0]["function"]["name"] = "ReportFindings"
+    oc = _oc()
+    _, first, _ = oc.prepare("opencode/mimo-v2.6-flash-free", body)
+    oc.fall_back_shape()
+    _, second, _ = oc.prepare("opencode/mimo-v2.6-flash-free", body)
+    assert first["tools"][1]["function"]["name"] == second["tools"][12]["function"]["name"] == "findings_report"
+
+
+def test_the_shape_marker_never_reaches_the_wire():
+    """`_shape` rides in the body for the route to read; the route pops it
+    before serializing. Pin both halves."""
+    oc = _oc()
+    _, out, _ = oc.prepare("opencode/mimo-v2.6-flash-free", _body())
+    assert out["_shape"] == "lean"
+    sent = []
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        sent.append(json.loads(body))
+        return 200, _sse("ok"), 0
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    import asyncio
+    resp = asyncio.run(_opencode_chat(_State(oc), _body().copy() | {"stream": False}, None))
+    assert resp.status_code == 200 and len(sent) == 1
+    assert "_shape" not in sent[0]
+
+
+def test_the_lock_records_the_shape_that_was_sent_not_the_current_one():
+    """Two requests prepared lean; one flips to full; the other's lean request
+    is answered 200. The answered shape (lean) is the one that must be locked."""
+    oc = _oc()
+    _, a, _ = oc.prepare("opencode/mimo-v2.6-flash-free", _body())
+    _, b, _ = oc.prepare("opencode/mimo-v2.6-flash-free", _body())
+    assert a["_shape"] == b["_shape"] == "lean"
+    oc.fall_back_shape()                               # request A's refusal flips the object
+    oc.note_success(None, b["_shape"])                 # request B's lean request is answered
+    assert oc._shape == "lean" and oc._shape_locked
+    assert oc.fall_back_shape() is False
+
+
+def test_a_route_request_after_a_fallback_429_sends_the_desktop_prompt():
+    """End to end through the route: the second post carries OPENCODE_SYSTEM."""
+    oc = _oc()
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    bodies = []
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        bodies.append(json.loads(body))
+        if len(bodies) == 1:
+            return 429, _json_err(), 4000
+        return 200, _sse("ok"), 0
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    import asyncio
+    resp = asyncio.run(_opencode_chat(_State(oc), _agent_body() | {"stream": False}, None))
+    assert resp.status_code == 200 and len(bodies) == 2
+    assert not bodies[0]["messages"][0]["content"].startswith(module.OPENCODE_SYSTEM)
+    assert bodies[1]["messages"][0]["content"].startswith(module.OPENCODE_SYSTEM)
+    assert len(bodies[1]["tools"]) == 13
+
+
+def test_a_refusal_in_the_route_reaches_the_updater():
+    """The old test called refresh_version by hand. This drives the route."""
+    oc = _oc()
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    oc._version_at = time.time() - module.REFUSAL_REFRESH_S - 1
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        return 429, _json_err(), 4000
+
+    oc.post = fake_post
+    http = _Http("2.6.8")
+    from zcode_gateway.api_openai import _opencode_chat
+    import asyncio
+    asyncio.run(_opencode_chat(_State(oc).with_http(http), _body().copy(), None))
+    assert http.calls == 1 and oc.version == "2.6.8"
