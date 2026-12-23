@@ -1124,3 +1124,35 @@ async def test_a_caller_who_hangs_up_between_retries_is_not_sent_again():
     resp = await _opencode_chat(_State(oc).with_http(_Http("2.6.8")), _body().copy(),
                                 lambda: not alive["on"])
     assert resp.status_code == 499 and len(calls) == 1 and oc.limited() == 0
+
+
+# ---- found by my own probe while writing the round-3 handoff ---------------- #
+
+@pytest.mark.asyncio
+async def test_with_two_exits_a_request_falls_back_once_and_then_records(tmp_path):
+    """The fallback is a one-way move per REQUEST. The route used to forget it
+    had fallen back, so with two exits a request sent A-lean, B-full, A-lean,
+    B-full, used all four turns and recorded nothing: a 429 with no retry_after
+    and the guard never seeing a full-shape refusal on A."""
+    from zcode_gateway.kilo import ExitPool
+    manifest = tmp_path / "selected.json"
+    manifest.write_text(json.dumps([{"exit_ip": f"10.0.0.{i}", "port": 20000 + i} for i in (1, 2)]),
+                        encoding="utf-8")
+    pool = ExitPool(manifest, tmp_path, ledger="opencode_exits.json")
+    oc = OpenCode(OpenCodeConfig(enabled=True, rotate_exits=True), exits=pool, directory="/srv/app")
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    sent = []
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        sent.append((port, _shape_of(body)))
+        return 429, _json_err(), 4000
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    resp = await _opencode_chat(_State(oc), _body().copy(), None)
+    assert resp.status_code == 429
+    shapes = [s for _, s in sent]
+    assert shapes == ["lean"] + ["full"] * (len(sent) - 1)     # lean once, then full only
+    assert len(sent) <= 4
+    # the guard saw both addresses refuse on the full body within the minute
+    assert oc._was_shape_fault and pool.counts()["spent"] == 0

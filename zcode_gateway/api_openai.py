@@ -97,11 +97,14 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
     retried_transient = False                # the fresh-session retry on the SAME shape
     shape_to_send: str | None = None           # the route's choice for this turn
     tried: set = set()                         # exits this request already refused on
+    # This request's shape: lean until it falls back, then full for the rest of
+    # the request. It only moves forward. (Without this, a later default turn
+    # went back to lean, so with two exits a request could send A-lean, B-full,
+    # A-lean, B-full, use every turn and record nothing.)
+    request_shape: str = oc._shape if oc._shape_locked else "lean"
     for _ in range(tries):
         if shape_to_send is None:
-            # the route decides per turn: lean while no shape is answered, the
-            # answered shape once one is
-            shape_to_send = oc._shape if oc._shape_locked else "lean"
+            shape_to_send = request_shape
         # A caller who hung up during the previous turn (an updater call can
         # take 15 s) must not be sent another request: nobody is left to read
         # it, and it would spend the allowance of an exit for nothing.
@@ -167,6 +170,8 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
                     # only a SHAPE refusal changes the shape; a new version is
                     # sent in the shape that was refused
                     shape_to_send = ("full" if shape_sent == "lean" else "lean") if flip else shape_sent
+                    if flip:
+                        request_shape = "full"
                     if exit_ and not flip:
                         tried.discard(exit_.ip)          # a new version: same exit, same shape
                     continue
@@ -203,6 +208,8 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
                 if version_changed or flip:
                     retried429 = True
                     shape_to_send = ("full" if shape_sent == "lean" else "lean") if flip else shape_sent
+                    if flip:
+                        request_shape = "full"
                     if exit_ and not flip:
                         tried.discard(exit_.ip)
                     continue
