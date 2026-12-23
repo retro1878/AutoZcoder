@@ -217,10 +217,15 @@ class VpnExitAdapter:
             out.append(_view(x, bridge.port))
         return out
 
-    def pick(self):
+    def pick(self, tried=None):
+        """The first live exit whose address was not tried in this request.
+        `tried` is a set of addresses (View.ip); it keeps a request that was
+        refused on one exit from being sent to that same exit again, which is
+        what happened while this always returned live[0]."""
+        tried = tried or set()
         with self._lock:
             now = time.time()
-            live = self._live(now)
+            live = [v for v in self._live(now) if v.ip not in tried]
             return live[0] if live else None
 
     def note_spent(self, key: str, pause_s: int | None = None) -> None:
@@ -244,7 +249,10 @@ class VpnExitAdapter:
         with self._lock:
             now = time.time()
             total = self.available()
-            spent = sum(1 for t in self._spent.values() if t > now)
+            # count what _live() would hand out: a spent key whose address has
+            # left the pool is not a spent exit (Psiphon re-assigns egress)
+            live_now = {x.exit_ip or x.region for x in (self.pool.ready() if self.pool else [])}
+            spent = sum(1 for ip, t in self._spent.items() if t > now and ip in live_now)
             return {"total": total, "ready": max(0, total - spent), "spent": spent, "down": 0}
 
     def close(self) -> None:

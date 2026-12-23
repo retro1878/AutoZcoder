@@ -588,7 +588,8 @@ class OpenCode:
         return json.loads(json.dumps([_READ_TOOL]))
 
     # ---- request preparation ---------------------------------------------- #
-    def prepare(self, model: str, body: dict, shape: str | None = None) -> tuple[str, dict, Any]:
+    def prepare(self, model: str, body: dict, shape: str | None = None,
+                tried: set | None = None) -> tuple[str, dict, Any]:
         """(upstream model, upstream body, exit). Never writes into the caller's
         body: a retry builds from the original again, so a shape fallback sends
         the real other shape and tool names are not hashed twice."""
@@ -638,7 +639,16 @@ class OpenCode:
         # never sent upstream). The route hands it back to note_success, so a
         # concurrent request cannot lock a shape that was never answered.
         out["_shape"] = shape
-        exit_ = self.exits.pick() if self.rotate else None
+        if self.rotate:
+            # an exit already refused in this request is not offered again.
+            # `tried` is passed only to pools that accept it (VpnExitAdapter);
+            # kilo's manifest pool rotates on its own LRU instead.
+            try:
+                exit_ = self.exits.pick(tried) if tried else self.exits.pick()
+            except TypeError:
+                exit_ = self.exits.pick()
+        else:
+            exit_ = None
         return upstream_model, out, exit_
 
     # ---- transport --------------------------------------------------------- #

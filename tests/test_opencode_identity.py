@@ -1076,3 +1076,51 @@ async def test_a_false_429_on_the_full_body_still_gets_its_fresh_session_retry()
     from zcode_gateway.api_openai import _opencode_chat
     resp = await _opencode_chat(_State(oc), _body().copy() | {"stream": False}, None)
     assert resp.status_code == 200 and len(n) == 3 and oc.limited() == 0
+
+
+# ---- Claude Haiku 5.5, round 2: the live-path rotation repro --------------- #
+
+@pytest.mark.asyncio
+async def test_a_request_refused_on_every_exit_never_asks_one_exit_twice():
+    """Haiku's box repro: three psiphon exits, every try refused. Before, the
+    same exit was asked four times (`asked 1 exit(s) in 4 tries`)."""
+    import tests.test_opencode_exits as ex
+    gen = ex.Gen(ex.FakePool([ex._exit("GB", "1.2.3.4"), ex._exit("DE", "5.6.7.8"),
+                              ex._exit("FR", "9.9.9.9")]))
+    pool = ex._adapter(lambda: gen, "psiphon")
+    oc = OpenCode(OpenCodeConfig(enabled=True, rotate_exits=True), exits=pool, directory="/srv/app")
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    oc.fall_back_shape(); oc.note_success(None, "full")          # locked: no shape flip in the way
+    ips = []
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        ips.append(port)
+        return 429, _json_err(), 4000
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    resp = await _opencode_chat(_State(oc), _body().copy(), None)
+    assert resp.status_code == 429
+    assert len(ips) == len(set(ips)) == 3            # each exit asked once; then none left
+
+
+@pytest.mark.asyncio
+async def test_a_caller_who_hangs_up_between_retries_is_not_sent_again():
+    """Haiku #3: cancellation was polled only inside post(), so a caller who
+    went away during the 15 s updater call still got another request."""
+    oc = _oc()
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    oc._version_at = time.time() - module.REFUSAL_REFRESH_S - 1
+    calls = []
+    alive = {"on": True}
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        calls.append(1)
+        alive["on"] = False                          # the caller hangs up during this turn
+        return 429, _json_err(), 4000
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    resp = await _opencode_chat(_State(oc).with_http(_Http("2.6.8")), _body().copy(),
+                                lambda: not alive["on"])
+    assert resp.status_code == 499 and len(calls) == 1 and oc.limited() == 0

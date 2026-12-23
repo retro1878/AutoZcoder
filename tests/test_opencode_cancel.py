@@ -172,8 +172,11 @@ def test_the_route_records_client_cancel_and_does_not_spend_the_exit(tmp_path):
     # nobody is left to read a body; the route answers 499 and returns quietly
     assert r.status_code == 499
     recent = oc.status()["recent"]
-    assert len(recent) == 1
-    assert recent[0]["kind"] == "client_cancel" and recent[0]["status"] == 499
+    # Two ways this can go, both right: the disconnect was caught before any
+    # send (no ledger row at all), or the request was already in Bun and was
+    # aborted there (one client_cancel row). Never a real request row.
+    assert len(recent) <= 1
+    assert all(r["kind"] == "client_cancel" and r["status"] == 499 for r in recent)
     # a cancelled call is nobody's fault: the exit is neither held, spent nor downed
     assert oc._pending == [] and oc._refusals == {}          # refusals are keyed by address
     assert pool.counts()["spent"] == 0 and pool.next_free_in() == 0

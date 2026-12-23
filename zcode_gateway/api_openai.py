@@ -96,14 +96,24 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
     retried429 = False                       # a fresh-session retry was spent on a shape flip
     retried_transient = False                # the fresh-session retry on the SAME shape
     shape_to_send: str | None = None           # the route's choice for this turn
+    tried: set = set()                         # exits this request already refused on
     for _ in range(tries):
         if shape_to_send is None:
             # the route decides per turn: lean while no shape is answered, the
             # answered shape once one is
             shape_to_send = oc._shape if oc._shape_locked else "lean"
-        upstream_model, upstream, exit_ = oc.prepare(model, body, shape_to_send)
+        # A caller who hung up during the previous turn (an updater call can
+        # take 15 s) must not be sent another request: nobody is left to read
+        # it, and it would spend the allowance of an exit for nothing.
+        if is_disconnected is not None and is_disconnected():
+            return Response(status_code=499)
+        upstream_model, upstream, exit_ = oc.prepare(model, body, shape_to_send, tried)
         shape_sent = upstream.pop("_shape", None)   # out of band, never sent upstream
         shape_to_send = None                     # a plain next turn uses the default again
+        if exit_:
+            # from now on this request moves to another exit, unless the next
+            # turn is a retry that is MEANT to reuse this one (discarded below)
+            tried.add(exit_.ip)
         if oc.rotate and exit_ is None:
             wait = oc.limited()
             last = (429, "free_allowance_reached",
@@ -157,6 +167,8 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
                     # only a SHAPE refusal changes the shape; a new version is
                     # sent in the shape that was refused
                     shape_to_send = ("full" if shape_sent == "lean" else "lean") if flip else shape_sent
+                    if exit_ and not flip:
+                        tried.discard(exit_.ip)          # a new version: same exit, same shape
                     continue
                 if not retried_transient and not (oc.rotate and oc.exits.counts()["ready"] > 1):
                     # Only when no OTHER address can be moved to: direct mode, or
@@ -171,6 +183,8 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
                     # exit the next exit is the better retry.
                     retried_transient = True
                     shape_to_send = shape_sent           # the same shape, a new session
+                    if exit_:
+                        tried.discard(exit_.ip)          # same exit, new session
                     continue
                 oc.note_limit(exit_.ip if exit_ else None, retry_after)
                 if oc.rotate:
@@ -189,6 +203,8 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
                 if version_changed or flip:
                     retried429 = True
                     shape_to_send = ("full" if shape_sent == "lean" else "lean") if flip else shape_sent
+                    if exit_ and not flip:
+                        tried.discard(exit_.ip)
                     continue
             if exit_ and mapped in (403, 451, 502, 503, 504) and oc.rotate:
                 if identity_403:
