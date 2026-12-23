@@ -131,6 +131,7 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
                 return Response(status_code=499)
         upstream_model, upstream, exit_ = oc.prepare(model, body, shape_to_send, tried)
         shape_sent = upstream.pop("_shape", None)   # out of band, never sent upstream
+        bridge_names = set(upstream.pop("_bridge", None) or [])
         shape_to_send = None                     # a plain next turn uses the default again
         if oc.rotate and exit_ is None:
             # with a pool that honours `tried`, None can also mean "every exit
@@ -248,13 +249,16 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
         oc.note_success(exit_.ip if exit_ else None, shape_sent)
         if wants_stream:
             from .opencode import sse_frames
-            return StreamingResponse(sse_frames(text), media_type="text/event-stream",
-                                     headers=SSE_HEADERS)
+            from .opencode_tools import rewrite_stream
+            return StreamingResponse(sse_frames(rewrite_stream(text, bridge_names, bool(bridge_names))),
+                                     media_type="text/event-stream", headers=SSE_HEADERS)
         stream_err = extract_stream_error(text)
         if stream_err and not stream_had_content(text):
             return _error_response(502, stream_err["code"], stream_err["message"])
+        from .opencode_tools import rewrite_stream
         return JSONResponse(aggregate_openai_stream(
-            text, upstream_model, f"chatcmpl-{uuid.uuid4().hex[:24]}"))
+            rewrite_stream(text, bridge_names, bool(bridge_names)),
+            upstream_model, f"chatcmpl-{uuid.uuid4().hex[:24]}"))
     status, code, message = last or (502, "opencode_unavailable", "OpenCode unavailable")
     extra = {"retry_after": oc.limited()} if oc.limited() else None
     return _error_response(status, code, message, extra)

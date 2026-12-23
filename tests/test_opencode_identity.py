@@ -427,22 +427,28 @@ def test_the_fallback_retry_sends_the_real_full_shape():
     # the second body is the desktop capture, not a hybrid
     assert second["messages"][0]["content"].startswith(module.OPENCODE_SYSTEM)
     assert "\n\nYou are terse.\n\n" in second["messages"][0]["content"]
-    assert len(second["tools"]) == 13                   # OpenCode's twelve + the agent's one
+    # the agent's one tool is gone from the array: it rides in the prompt now
+    assert len(second["tools"]) == 12                   # OpenCode's twelve
     assert first["tools"][0]["function"]["name"] == "read"
-    # the agent's tool is renamed once, not once per attempt
-    a = first["tools"][1]["function"]["name"]
-    assert a == second["tools"][12]["function"]["name"] and a.startswith("fn_")
-    assert a == oc.tool_name("Bash")                  # hashed from the ORIGINAL name both times
+    # the agent's tool is described in the prompt, by its real name
+    assert "\n### Bash" in second["messages"][0]["content"]
 
 
 def test_refused_tool_words_are_renamed_once_not_hashed_on_the_retry():
+    """With the bridge ON the client's tools are not sent at all; the refused
+    WORDS matter only with the bridge off, where the old rename is kept."""
     body = _agent_body()
     body["tools"][0]["function"]["name"] = "ReportFindings"
     oc = _oc()
-    _, first, _ = oc.prepare("opencode/mimo-v2.6-flash-free", body)
+    oc.cfg.tool_bridge = False
     oc.fall_back_shape()
+    _, first, _ = oc.prepare("opencode/mimo-v2.6-flash-free", body)
     _, second, _ = oc.prepare("opencode/mimo-v2.6-flash-free", body)
-    assert first["tools"][1]["function"]["name"] == second["tools"][12]["function"]["name"] == "findings_report"
+    # the same body twice gives the same rename, never a hash of a hash; the
+    # agent's tool sits after OpenCode's twelve, so it is found by name
+    assert first["tools"] == second["tools"]
+    names = [t["function"]["name"] for t in first["tools"]]
+    assert names.count("findings_report") == 1 and names.index("findings_report") == 12
 
 
 def test_the_shape_marker_never_reaches_the_wire():
@@ -498,7 +504,8 @@ def test_a_route_request_after_a_fallback_429_sends_the_desktop_prompt():
     assert resp.status_code == 200 and len(bodies) == 2
     assert not bodies[0]["messages"][0]["content"].startswith(module.OPENCODE_SYSTEM)
     assert bodies[1]["messages"][0]["content"].startswith(module.OPENCODE_SYSTEM)
-    assert len(bodies[1]["tools"]) == 13
+    assert len(bodies[1]["tools"]) == 12              # OpenCode's twelve; the agent's ride in the prompt
+    assert "### Bash" in bodies[1]["messages"][0]["content"]
 
 
 def test_a_refusal_in_the_route_reaches_the_updater():

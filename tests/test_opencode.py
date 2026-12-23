@@ -163,14 +163,16 @@ def test_the_asset_is_never_mutated_by_a_request():
     before = json.dumps(OPENCODE_TOOLS, sort_keys=True)
     _, out, _ = oc.prepare("opencode/big-pickle",
                            _body(tools=[{"type": "function", "function": {"name": "edit"}}]))
-    # the agent's own "edit" is renamed and sits beside OpenCode's, not over it
+    # the agent's own "edit" never enters the array (the bridge carries it), so
+    # OpenCode's "edit" is the only one, and the asset is untouched
     names = [t["function"]["name"] for t in out["tools"]]
-    assert names.count("edit") == 1 and any(n.startswith("fn_") for n in names)
+    assert names.count("edit") == 1 and not any(n.startswith("fn_") for n in names)
     assert json.dumps(OPENCODE_TOOLS, sort_keys=True) == before
 
 
-def test_an_empty_tool_schema_is_filled_and_a_foreign_name_hashed():
+def test_with_the_bridge_off_a_foreign_name_is_hashed_and_its_schema_filled():
     oc = _oc()
+    oc.cfg.tool_bridge = False
     _, out, _ = oc.prepare("opencode/big-pickle",
                            _body(tools=[{"type": "function", "function": {"name": "Bash"}}]))
     own = [t["function"] for t in out["tools"] if t["function"]["name"].startswith("fn_")][0]

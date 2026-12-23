@@ -32,6 +32,8 @@ from typing import Any
 
 from .config import OpenCodeConfig
 from .opencode_shim import Shim
+from .opencode_tools import (ToolCallParser, build_instructions, extract_tools,
+                             parse_tool_choice, render_history)
 
 _ASSETS = Path(__file__).with_name("opencode_assets")
 
@@ -638,7 +640,15 @@ class OpenCode:
         out["stream"] = True                     # the tier wants a stream, always
         out["stream_options"] = {**(out.get("stream_options") or {}), "include_usage": True}
         out.setdefault("max_completion_tokens", 32000)
-        tools = [t for t in (out.get("tools") or []) if isinstance(t, dict)]
+        client_tools = [t for t in (out.get("tools") or []) if isinstance(t, dict)]
+        # The client's own tools never reach the tier as native tools: it
+        # refuses some names outright and the model's calls used to come back
+        # renamed. With the bridge (the default) they are described in the
+        # system prompt and calls are parsed back with the client's real
+        # names; without it they go under renamed forms, as before.
+        bridge_specs = extract_tools(client_tools) if self.cfg.tool_bridge else []
+        bridge_choice = out.get("tool_choice")
+        tools = [] if self.cfg.tool_bridge else list(client_tools)
         for t in tools:
             fn = t.get("function") or {}
             if fn.get("name"):
@@ -671,7 +681,15 @@ class OpenCode:
                 first["content"] = content
             else:
                 msgs.insert(0, {"role": "system", "content": content})
-        out["messages"] = msgs
+        # The bridge's instructions ride on the system message, appended after
+        # everything else has been assembled there.
+        instructions = build_instructions(bridge_specs, bridge_choice)
+        if instructions and msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
+            msgs[0]["content"] = _text_of(msgs[0].get("content")) + "\n" + instructions
+        out["messages"] = render_history(msgs, {s.name for s in bridge_specs})
+        # the names the client offered, out of band: the route parses the
+        # reply with them (a `_` key is never sent upstream)
+        out["_bridge"] = [s.name for s in bridge_specs] or None
         # the shape THIS body was built with, carried out of band (a `_` key is
         # never sent upstream). The route hands it back to note_success, so a
         # concurrent request cannot lock a shape that was never answered.

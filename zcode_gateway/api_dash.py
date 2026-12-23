@@ -78,6 +78,7 @@ _EDITABLE = {
     "kilo.api_key": str, "kilo.base_url": str,
     "opencode.enabled": bool, "opencode.rotate_exits": bool, "opencode.exit_source": str,
     "opencode.exit_spent_s": int,
+    "opencode.tool_bridge": bool,
     "opencode.api_key": str, "opencode.base_url": str,
     "desktop.close_to_tray": bool, "desktop.minimize_to_tray": bool,
 }
@@ -557,6 +558,8 @@ async def dash_settings_put(request: Request, body: dict = Body(...),
         state.cfg.opencode.rotate_exits = validated.opencode.rotate_exits
         state.cfg.opencode.exit_source = validated.opencode.exit_source
         state.cfg.opencode.exit_spent_s = validated.opencode.exit_spent_s
+        # read on every request inside prepare(), so it applies at once
+        state.cfg.opencode.tool_bridge = validated.opencode.tool_bridge
         state.cfg.opencode.api_key = validated.opencode.api_key
         state.cfg.opencode.base_url = validated.opencode.base_url
     if any(k.startswith("opencode.") for k in values) and getattr(state, "opencode", None) is not None:
