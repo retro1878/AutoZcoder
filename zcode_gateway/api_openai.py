@@ -144,9 +144,11 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
                     # shape on a fresh session, and nothing is spent for it.
                     retried429 = True
                     continue
-                if not retried429 and not (oc.rotate and oc.exits.counts()["ready"] > 1):
-                    # Only when there is no other address to move to: with exits
-                    # to spare, the next exit is the better retry.
+                if not retried429 and not (oc.rotate and oc.exits.counts()["ready"] >= 1):
+                    # Only with no exit to move to (direct mode, or every exit
+                    # spent/down): under rotation the next exit is the better
+                    # retry, and with a single exit "the next exit" is the same
+                    # address, so the ordinary spend at note_limit is right there.
                     # The 429 is not a reliable "spent" signal. Measured by the
                     # opencode-free-bridge on 2026-11-09: 1 of 12 identical
                     # requests answered 429 with a ~6 h Retry-After, and the same
@@ -160,7 +162,13 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
                     continue                  # the next exit has its own allowance
                 break
             if mapped == 403:
+                # 403 is the identity being refused (a stale version, or the
+                # body shape while none is locked): re-ask the version, and in
+                # the lean shape try the captured desktop body before giving up.
                 oc.note_refusal()
+                if oc.fall_back_shape():
+                    retried429 = True
+                    continue
             if exit_ and mapped in (403, 451, 502, 503, 504) and oc.rotate:
                 # 403 is the identity being refused, not the exit: the exit
                 # stays usable, so only down it on a transport-ish status

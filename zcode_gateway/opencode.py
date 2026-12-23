@@ -363,7 +363,11 @@ class OpenCode:
             now = time.time()
             total = self.exits.counts()["total"]
             if total < 2:
-                self._spend(exit_ip, pause)          # no second address to compare against
+                # One exit gives no contrast, so a shape fault cannot be told
+                # from a spent address here. The route covers the shape case on
+                # its own: its first refusal switches body shape before this is
+                # ever reached. So this is an ordinary spend.
+                self._spend(exit_ip, pause)
                 return
             self._refusals.append(now)
             self._pending.append((exit_ip, pause, now))

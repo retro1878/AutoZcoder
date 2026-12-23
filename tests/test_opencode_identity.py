@@ -235,3 +235,113 @@ async def test_route_does_not_flip_the_shape_once_one_has_been_answered():
     resp = await _opencode_chat(_State(oc), _body().copy(), None)
     assert resp.status_code == 429
     assert calls == ["lean", "lean"]                          # retried on the locked shape only
+
+
+# ---- review findings (2026-12-23) ------------------------------------------- #
+
+def test_lean_shape_keeps_the_agents_system_prompt_when_it_has_no_env_block():
+    """Review finding 2 claimed the lean shape drops the agent's prompt. It does
+    not: `own` is the agent's prompt and it precedes the env block."""
+    body = _body()
+    body["messages"][0]["content"] = "You are a terse assistant. Always answer in French."
+    _, out, _ = _oc().prepare("opencode/mimo-v2.6-flash-free", body)
+    system = out["messages"][0]["content"]
+    assert system.startswith("You are a terse assistant. Always answer in French.")
+    assert "<env>" in system and "Working directory:" in system
+    assert len([m for m in out["messages"] if m["role"] == "system"]) == 1
+
+
+def test_the_full_shape_keeps_it_too_in_front_of_opencode_s():
+    oc = _oc()
+    assert oc.fall_back_shape()
+    body = _body()
+    body["messages"][0]["content"] = "Answer in French."
+    _, out, _ = oc.prepare("opencode/mimo-v2.6-flash-free", body)
+    system = out["messages"][0]["content"]
+    assert system.startswith(module.OPENCODE_SYSTEM)
+    assert "\n\nAnswer in French.\n\n" in system                # kept, after OpenCode's words
+
+
+from types import SimpleNamespace
+
+
+class _OneExitPool:
+    """Rotation on with a single ready exit: 'the next exit' is the same address."""
+    def __init__(self):
+        self.spent = []
+        self.picked = 0
+        self.configured = True
+
+    def pick(self):
+        # a real pool (kilo.ExitPool.pick) offers no exit once it is spent
+        if self.spent:
+            return None
+        self.picked += 1
+        return SimpleNamespace(ip="10.0.0.1", port=20001)
+
+    def note_spent(self, ip, pause_s=None):
+        self.spent.append(ip)
+
+    def note_down(self, ip):
+        pass
+
+    def note_ok(self, ip):
+        pass
+
+    def next_free_in(self):
+        return 0 if not self.spent else 300
+
+    def counts(self):
+        ready = 0 if self.spent else 1
+        return {"total": 1, "ready": ready, "spent": len(self.spent), "down": 0}
+
+
+@pytest.mark.asyncio
+async def test_under_rotation_with_one_exit_a_429_is_spent_not_retried_on_the_same_address():
+    """Review finding 3: the retry used to run on the same address."""
+    pool = _OneExitPool()
+    oc = OpenCode(OpenCodeConfig(enabled=True, rotate_exits=True), exits=pool)
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    calls = []
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        calls.append(headers["x-opencode-session"])
+        return 429, _json_err(), 4000
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    resp = await _opencode_chat(_State(oc), _body().copy(), None)
+    assert resp.status_code == 429
+    assert len(calls) == 2                         # lean, then the full shape once
+    assert len(set(calls)) == 2                    # each on its own session, never a third try
+    assert pool.spent == ["10.0.0.1"]              # and the refusal was recorded
+    assert pool.picked == 2                        # after the spend, nothing else is sent
+
+
+@pytest.mark.asyncio
+async def test_a_403_in_the_lean_shape_tries_the_full_shape_before_failing():
+    """Review finding 4: a wrong identity is answered as 403 too."""
+    oc = _oc()
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    shapes = []
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        shapes.append(oc._shape)
+        if oc._shape == "lean":
+            err = {"type": "error", "error": {"type": "FreeTierError", "message": "not the client"}}
+            return 403, json.dumps(err), 0
+        return 200, _sse("ok"), 0
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    resp = await _opencode_chat(_State(oc), _body().copy() | {"stream": False}, None)
+    assert resp.status_code == 200
+    assert shapes == ["lean", "full"] and oc._shape_locked
+
+
+def test_header_order_pins_authorization_before_the_user_agent():
+    """Review test gap 3.1."""
+    keys = list(_oc().headers())
+    assert keys.index("x-opencode-session") < keys.index("authorization") < keys.index("user-agent")
+    assert keys.index("content-type") < keys.index("user-agent")
+    assert keys.index("user-agent") < keys.index("x-opencode-project") < keys.index("x-opencode-client")
