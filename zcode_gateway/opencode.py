@@ -219,6 +219,8 @@ class OpenCode:
         self.directory = directory or "/root"
         self.version = CLIENT_VERSION
         self._version_at = 0.0
+        self._refresh_failed_at = 0.0               # when the updater last failed
+        self._refreshing = False                    # an ask is in flight
         self._models: list[dict] = []
         self._fetched_at = 0.0
         self._limited_until = 0.0
@@ -236,6 +238,9 @@ class OpenCode:
         # entry per ADDRESS: the guard asks "did every address that could answer
         # refuse?", so a repeat of one address must not count as another.
         self._refusals: dict[str, float] = {}
+        # how many exits could answer when the current refusal window opened;
+        # 0 = no window yet
+        self._window_asked = 0
         self._was_shape_fault = False
         # one project id for the process: the tier reads it as one project
         self.project = project_id(self.directory)
@@ -294,19 +299,22 @@ class OpenCode:
     async def refresh_version(self, http, force: bool = False) -> bool:
         """Ask OpenCode's own updater; keep the current value when it fails.
         Asked every UPDATE_EVERY_S, or sooner after a refusal (``force``).
-        Returns True when the version changed. The timestamp is stamped only
-        once the updater has ANSWERED: a failed call must not lock the
-        refusal refresh out for REFUSAL_REFRESH_S while the version is stale."""
+        Returns True when the version changed. A failed call leaves the
+        cadence timestamp alone and marks the failure time instead, so a
+        refusal soon after is neither locked out for ten minutes nor free to
+        re-ask on every request (see refresh_after_refusal)."""
         if not force and time.time() - self._version_at < UPDATE_EVERY_S:
             return False
+        if time.time() - self._refresh_failed_at < FAILED_REFRESH_S:
+            return False                              # the updater was just down
         try:
             r = await http.get(UPDATE_URL, timeout=15)
             found = str(r.json().get("version") or "")
         except Exception:
-            self._version_at = time.time() - UPDATE_EVERY_S + FAILED_REFRESH_S
-            return False                              # retried after a short backoff
+            self._refresh_failed_at = time.time()
+            return False
         if not re.fullmatch(r"\d+\.\d+\.\d+", found):
-            self._version_at = time.time() - UPDATE_EVERY_S + FAILED_REFRESH_S
+            self._refresh_failed_at = time.time()
             return False
         self._version_at = time.time()
         changed = found != self.version
@@ -319,14 +327,24 @@ class OpenCode:
         REFUSAL_REFRESH_S, and only when there is an http client to ask with.
         Returns True when the version changed, so the route can send once more
         with the new User-Agent before it records anything.
-        (An earlier version only reset a timestamp, which nothing read: the
-        version loop sleeps UPDATE_EVERY_S regardless.)"""
-        if http is None or time.time() - self._version_at < REFUSAL_REFRESH_S:
+        After a FAILED ask it waits FAILED_REFRESH_S, not ten minutes and not
+        nothing: one timestamp cannot serve both windows, so the failure has
+        its own. A call already in flight is shared, not repeated."""
+        if http is None:
             return False
+        if time.time() - self._refresh_failed_at < FAILED_REFRESH_S:
+            return False
+        if time.time() - self._version_at < REFUSAL_REFRESH_S:
+            return False
+        if self._refreshing:
+            return False                              # another request is asking
+        self._refreshing = True
         try:
             return await self.refresh_version(http, force=True)
         except Exception:
             return False                             # the cadence loop retries later
+        finally:
+            self._refreshing = False
 
     # ---- catalog ----------------------------------------------------------- #
     @property
@@ -385,6 +403,7 @@ class OpenCode:
         for ip, p, t in [x for x in self._pending if now - x[2] > 60]:
             self._pending.remove((ip, p, t))
             self._spend(ip, p)
+            self._refusals.pop(ip, None)      # spent: no longer evidence
 
     def note_limit(self, exit_ip: str | None = None, retry_after_s: int | None = None) -> None:
         """Spend the exit. The tier sends `retry-after` (~3600-4300 s, a rolling
@@ -398,13 +417,23 @@ class OpenCode:
             # request is what changed, and spending them would park good exits
             # for an hour behind a body-shape regression.
             now = time.time()
-            # Count BEFORE settling. `ready` is the exits that can answer now; it
-            # already includes one whose refusal is only HELD, and it leaves out
-            # an exit spent earlier (cannot be picked, so not evidence) or down
-            # (never asked). Settling first would shrink it: two refusals whose
-            # holds just expired turn a third refusal into "the only address",
-            # spent on the spot instead of held for its own window.
-            asked = self.exits.counts()["ready"]
+            # Keep only refusals that are still evidence: inside the window,
+            # and from an address that is still ready. An address this object
+            # spent or downed since (settle, note_down) is removed there, and
+            # one the pool dropped on its own is caught by the ready count.
+            self._refusals = {ip: t for ip, t in self._refusals.items() if now - t <= 60}
+            fresh = exit_ip not in self._refusals
+            # How many addresses could answer when THIS window opened, read
+            # before anything is settled: a held exit still counts (it is
+            # spent only once its hold is committed), an exit spent earlier or
+            # down does not. Snapshotted on the window's first refusal, because
+            # settling later shrinks `ready` and would turn the last refusal
+            # into "the only address".
+            if not self._refusals:
+                self._window_asked = self.exits.counts()["ready"]
+            asked = max(self._window_asked, len(self._refusals) + (1 if fresh else 0))
+            self._settle()
+            self._refusals[exit_ip] = now
             if asked < 2:
                 # One exit gives no contrast, so a shape fault cannot be told
                 # from a spent address here. The route covers the shape case on
@@ -412,10 +441,8 @@ class OpenCode:
                 # ever reached. So this is an ordinary spend.
                 self._spend(exit_ip, pause)
                 return
-            self._settle()
-            self._refusals = {ip: t for ip, t in self._refusals.items() if now - t <= 60}
-            self._refusals[exit_ip] = now
             self._pending.append((exit_ip, pause, now))
+            # every address that could answer refused inside one minute
             if len(self._refusals) >= asked:
                 if not self._was_shape_fault:
                     self._was_shape_fault = True
@@ -424,6 +451,7 @@ class OpenCode:
                                "that is the request shape, not the exits (likeness or TLS). "
                                "Exits are not being spent; check the captured assets.")
                 self._pending.clear()               # the holds are released, not spent
+                self._window_asked = 0              # the window is decided
                 return
         else:
             self._limited_until = time.time() + pause
@@ -436,11 +464,23 @@ class OpenCode:
     def _spend(self, exit_ip: str, pause: int) -> None:
         """Commit one refusal as a spent address, and say so when that was the last."""
         self.exits.note_spent(exit_ip, pause)
+        self._refusals.pop(exit_ip, None)
         if self.exits.counts()["ready"] == 0 and not self._was_all_spent:
             self._was_all_spent = True
             self._emit("opencode_allowance", "error",
                        "OpenCode's free allowance is spent on every exit; "
                        f"next retry in {self.exits.next_free_in() // 60} min")
+
+    def note_down(self, exit_ip: str | None) -> None:
+        """The exit failed to connect. It also stops being evidence for the
+        shape-fault guard: an address that cannot answer any more says nothing
+        about whether the request is at fault."""
+        if exit_ip:
+            self._refusals.pop(exit_ip, None)
+            for held in [x for x in self._pending if x[0] == exit_ip]:
+                self._pending.remove(held)
+        if self.exits is not None:
+            self.exits.note_down(exit_ip)
 
     def fall_back_shape(self) -> bool:
         """After a refusal in the lean shape, with no shape answered yet: move to
@@ -464,13 +504,17 @@ class OpenCode:
     def note_success(self, exit_ip: str | None = None, shape: str | None = None) -> None:
         # lock the shape that was SENT and answered, which under concurrency
         # need not be the object's current one
-        self._shape = shape or self._shape
-        self._shape_locked = True
+        if not self._shape_locked:
+            # one lock: a later success on the other shape (both answered) does
+            # not re-point the object (review finding)
+            self._shape = shape or self._shape
+            self._shape_locked = True
         self._limited_until = 0.0
         self._refusals.clear()
         # an answer came through, so the held refusals were real spent addresses
         for ip, p, _ in self._pending:
-            self._spend(ip, p)
+            if ip != exit_ip:               # the exit that answered is not spent
+                self._spend(ip, p)
         self._pending.clear()
         if self._was_shape_fault:
             self._was_shape_fault = False

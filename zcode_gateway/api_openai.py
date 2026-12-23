@@ -122,7 +122,7 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
             ms = int((time.monotonic() - started) * 1000)
             oc._record(upstream_model, exit_.ip if exit_ else None, 0, ms, "connect")
             if exit_:
-                oc.exits.note_down(exit_.ip)
+                oc.note_down(exit_.ip)
                 last = (502, "opencode_unavailable", f"OpenCode unreachable: {type(exc).__name__}")
                 continue
             return _error_response(502, "opencode_unavailable",
@@ -139,7 +139,7 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
             last = (mapped, code, message)
             if mapped == 429 and code == "free_allowance_reached":
                 version_changed = await oc.refresh_after_refusal(state.opencode_http)
-                if oc.fall_back_from(shape_sent) or version_changed:
+                if version_changed or oc.fall_back_from(shape_sent):
                     # No shape has been answered 200 yet, so this refusal may be
                     # the body or a stale UA, not the address: the next turn sends
                     # the other shape (or the new version) on a fresh session, and
@@ -163,24 +163,26 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
                 if oc.rotate:
                     continue                  # the next exit has its own allowance
                 break
-            if mapped == 403:
+            # Only a FreeTierError is the identity being refused. Any other 403
+            # (a WAF or proxy page on one exit) is per-exit, like a 502.
+            identity_403 = mapped == 403 and code == "opencode_identity_refused"
+            version_changed = False
+            if identity_403:
                 # 403 is the identity being refused (a stale version, or the
                 # body shape while none is locked): re-ask the version, and in
                 # the lean shape try the captured desktop body before giving up.
                 version_changed = await oc.refresh_after_refusal(state.opencode_http)
-                if oc.fall_back_from(shape_sent) or version_changed:
+                if version_changed or oc.fall_back_from(shape_sent):
                     retried429 = True
                     continue
             if exit_ and mapped in (403, 451, 502, 503, 504) and oc.rotate:
-                # 403 is the identity being refused, not the exit: the exit
-                # stays usable, so only down it on a transport-ish status
-                if mapped == 403 and not version_changed:
-                    # a 403 that neither a shape flip nor a version change can
-                    # answer is definitive for THIS identity: sending the same
-                    # identity at the other exits wastes their allowances
+                if identity_403:
+                    # an identity 403 that neither a shape flip nor a version
+                    # change can answer is definitive for THIS identity: sending
+                    # the same identity at the other exits wastes their allowances
                     break
-                if mapped != 403:
-                    oc.exits.note_down(exit_.ip)
+                # transport-ish status, or a non-identity 403: this exit is bad
+                oc.note_down(exit_.ip)
                 continue
             break
         oc._record(upstream_model, exit_.ip if exit_ else None, 200, ms, "http")

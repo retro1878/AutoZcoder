@@ -573,8 +573,9 @@ def test_headers_mint_descending_ids_as_the_real_client_does():
 
 
 def test_a_failed_updater_call_does_not_lock_the_refusal_refresh_out():
-    """_version_at used to be stamped before the request, so one failure at boot
-    blocked refresh_after_refusal for ten minutes with a stale version."""
+    """One failure at boot must not block refresh_after_refusal for ten minutes
+    (the cadence timestamp is no longer stamped by a failure), but it must also
+    not make every refusal re-ask at once: the backoff is FAILED_REFRESH_S."""
     import asyncio
     oc = _oc()
 
@@ -583,9 +584,10 @@ def test_a_failed_updater_call_does_not_lock_the_refusal_refresh_out():
             raise OSError("down")
 
     asyncio.run(oc.refresh_version(Down()))
-    # a failure leaves the next refusal refresh due in FAILED_REFRESH_S, not 10 min
-    assert time.time() - oc._version_at >= module.UPDATE_EVERY_S - module.FAILED_REFRESH_S
+    assert oc._version_at == 0.0 and oc._refresh_failed_at > 0
     http = _Http("2.6.8")
+    assert asyncio.run(oc.refresh_after_refusal(http)) is False     # inside the backoff
+    oc._refresh_failed_at = time.time() - module.FAILED_REFRESH_S - 1
     assert asyncio.run(oc.refresh_after_refusal(http)) is True and oc.version == "2.6.8"
 
 
@@ -719,3 +721,257 @@ async def test_rotation_with_one_exit_retries_a_transient_429_on_a_fresh_session
     assert resp.status_code == 200
     assert len(sessions) == 2 and sessions[0] != sessions[1]
     assert pool.spent == [] and oc.limited() == 0
+
+
+# ---- round 2 (13 reviews, 2026-12-23): bugs that escaped round 1 ------------ #
+
+def test_a_failed_updater_ask_backs_off_instead_of_re_asked_on_every_refusal():
+    """Six reviewers: one timestamp served a 10-minute window and a 30-second
+    backoff, so after a failure every refusal re-asked the updater at once."""
+    import asyncio
+    oc = _oc()
+    calls = []
+
+    class Flaky:
+        def __init__(self):
+            self.up = False
+
+        async def get(self, *a, **k):
+            calls.append(1)
+            if not self.up:
+                raise OSError("down")
+            return _Http("2.6.8")
+
+    http = Flaky()
+    oc._version_at = time.time() - module.REFUSAL_REFRESH_S - 1
+    assert asyncio.run(oc.refresh_after_refusal(http)) is False
+    assert len(calls) == 1
+    asyncio.run(oc.refresh_after_refusal(http))          # 0 s later
+    asyncio.run(oc.refresh_after_refusal(http))          # again
+    assert len(calls) == 1                              # held back by FAILED_REFRESH_S
+    oc._refresh_failed_at = time.time() - module.FAILED_REFRESH_S - 1
+    http.up = True
+    assert asyncio.run(oc.refresh_after_refusal(http)) is True and oc.version == "2.6.8"
+    assert len(calls) == 2
+
+
+def test_a_failed_ask_does_not_lock_the_refusal_refresh_out_for_ten_minutes():
+    """The other half of the same bug (Gemini round 1): the cadence timestamp
+    must not be stamped by a failure."""
+    import asyncio
+    oc = _oc()
+
+    class Down:
+        async def get(self, *a, **k):
+            raise OSError("down")
+
+    asyncio.run(oc.refresh_version(Down()))
+    assert oc._version_at == 0.0                        # not stamped by the failure
+    assert oc._refresh_failed_at > 0
+
+
+def test_a_malformed_version_is_a_failure_not_a_change():
+    import asyncio
+    oc = _oc()
+    http = _Http("2.7.0-rc.1")
+    assert asyncio.run(oc.refresh_version(http, force=True)) is False
+    assert oc.version == module.CLIENT_VERSION and oc._refresh_failed_at > 0
+
+
+def test_concurrent_refusals_share_one_updater_call():
+    import asyncio
+    oc = _oc()
+    oc._version_at = time.time() - module.REFUSAL_REFRESH_S - 1
+    calls = []
+    gate = asyncio.Event()
+
+    class Slow:
+        async def get(self, *a, **k):
+            calls.append(1)
+            await gate.wait()
+            return _Http("2.6.8")
+
+    async def run():
+        slow = Slow()
+        a = asyncio.ensure_future(oc.refresh_after_refusal(slow))
+        await asyncio.sleep(0.01)
+        b = asyncio.ensure_future(oc.refresh_after_refusal(slow))
+        gate.set()
+        return await asyncio.gather(a, b)
+
+    first, second = asyncio.run(run())
+    assert (first, second) == (True, False) and len(calls) == 1
+
+
+def test_note_success_does_not_spend_the_exit_that_answered(tmp_path):
+    """An exit can be held (a false 429) and then answer 200. Spending the hold
+    anyway parked an exit that had just worked for an hour."""
+    from zcode_gateway.kilo import ExitPool
+    manifest = tmp_path / "selected.json"
+    manifest.write_text(json.dumps([{"exit_ip": f"10.0.0.{i}", "port": 20000 + i} for i in (1, 2, 3)]),
+                        encoding="utf-8")
+    pool = ExitPool(manifest, tmp_path, ledger="opencode_exits.json")
+    oc = OpenCode(OpenCodeConfig(rotate_exits=True), exits=pool, notifications=_Bell(), directory="/srv/app")
+    oc.note_limit("10.0.0.1", 3600)                      # held
+    oc.note_limit("10.0.0.2", 3600)                      # held
+    oc.note_success("10.0.0.1", "full")                  # .1 then answered
+    assert pool.counts()["spent"] == 1                   # only .2
+    assert oc.exits.counts()["ready"] == 2
+
+
+def test_the_first_answered_shape_stays_locked():
+    """Two shapes answered under concurrency: the first lock is kept."""
+    oc = _oc()
+    oc.note_success(None, "lean")
+    oc.note_success(None, "full")
+    assert oc._shape == "lean" and oc._shape_locked
+
+
+def test_a_version_change_does_not_flip_the_shape():
+    """`fall_back_from` ran before `version_changed` was looked at, so a stale
+    UA alone could lock the full body."""
+    oc = _oc()
+    oc._version_at = time.time() - module.REFUSAL_REFRESH_S - 1
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    shapes = []
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        shapes.append(oc._shape)
+        return (429, _json_err(), 4000) if len(shapes) == 1 else (200, _sse("ok"), 0)
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    import asyncio
+    resp = asyncio.run(_opencode_chat(_State(oc).with_http(_Http("2.6.8")), _body().copy() | {"stream": False}, None))
+    assert resp.status_code == 200
+    assert shapes == ["lean", "lean"] and oc._shape == "lean"     # retried with the new UA only
+
+
+def _pool(tmp_path, n=4):
+    from zcode_gateway.kilo import ExitPool
+    manifest = tmp_path / "selected.json"
+    manifest.write_text(json.dumps([{"exit_ip": f"10.0.0.{i}", "port": 20000 + i} for i in range(1, n + 1)]),
+                        encoding="utf-8")
+    return ExitPool(manifest, tmp_path, ledger="opencode_exits.json")
+
+
+def test_an_exit_that_goes_down_after_refusing_is_no_longer_evidence(tmp_path):
+    """DeepSeek Flash round 2, reproduced with a real ExitPool: A refuses and
+    is held, then goes down; B refuses; the guard called that 'all refused'."""
+    pool = _pool(tmp_path, 3)
+    oc = OpenCode(OpenCodeConfig(rotate_exits=True), exits=pool, notifications=_Bell(), directory="/srv/app")
+    oc.note_limit("10.0.0.1", 3600)                      # A held
+    oc.note_down("10.0.0.1")                             # A then failed to connect
+    oc.note_limit("10.0.0.2", 3600)                      # B refuses; C never did
+    assert not oc._was_shape_fault
+    assert pool.counts()["down"] == 1
+
+
+def test_a_refusal_from_the_same_address_twice_then_another_is_one_fault(tmp_path, monkeypatch):
+    """Kilo's S5: A@0, A@10, B@61. A's first hold expired, so A is spent; B is
+    the only live refusal. Must not be declared a fault over a spent exit."""
+    import zcode_gateway.opencode as ocmod
+    pool = _pool(tmp_path, 2)
+    oc = OpenCode(OpenCodeConfig(rotate_exits=True), exits=pool, notifications=_Bell(), directory="/srv/app")
+    clock = {"t": 1_000_000.0}
+    monkeypatch.setattr(ocmod.time, "time", lambda: clock["t"])
+    oc.note_limit("10.0.0.1", 3600)
+    clock["t"] += 10
+    oc.note_limit("10.0.0.1", 3600)
+    clock["t"] += 51
+    oc.note_limit("10.0.0.2", 3600)
+    # A is spent (its hold expired), B is held on its own: not a fault
+    assert pool.counts()["spent"] == 1 and not oc._was_shape_fault
+
+
+def test_a_settle_between_refusals_does_not_shrink_the_window(tmp_path, monkeypatch):
+    """Gemini Carbon B3.1: .1@0, .2@50, then oc.limited() settles .1, then .3@100
+    was judged against a `ready` of 2 and called a fault."""
+    import zcode_gateway.opencode as ocmod
+    pool = _pool(tmp_path, 3)
+    oc = OpenCode(OpenCodeConfig(rotate_exits=True), exits=pool, notifications=_Bell(), directory="/srv/app")
+    clock = {"t": 1_000_000.0}
+    monkeypatch.setattr(ocmod.time, "time", lambda: clock["t"])
+    oc.note_limit("10.0.0.1", 3600)
+    clock["t"] += 50
+    oc.note_limit("10.0.0.2", 3600)
+    clock["t"] += 50
+    oc.limited()                                         # settles .1
+    oc.note_limit("10.0.0.3", 3600)
+    assert not oc._was_shape_fault                       # .1 refused 100 s ago: not "all at once"
+    assert pool.counts()["spent"] == 1                   # .1 only
+
+
+@pytest.mark.asyncio
+async def test_a_waf_403_on_one_exit_downs_it_and_moves_on(tmp_path):
+    """Five reviewers: any 403 was treated as the identity being refused, so a
+    Cloudflare page on one exit ended the request and never downed the exit."""
+    pool = _pool(tmp_path, 3)
+    oc = OpenCode(OpenCodeConfig(enabled=True, rotate_exits=True), exits=pool)
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    oc.fall_back_shape(); oc.note_success(None, "full")     # locked
+    ports = []
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        ports.append(port)
+        if len(ports) == 1:
+            return 403, "<html><body>error code: 1020</body></html>", 0     # a WAF page
+        return 200, _sse("ok"), 0
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    resp = await _opencode_chat(_State(oc), _body().copy() | {"stream": False}, None)
+    assert resp.status_code == 200 and len(ports) == 2
+    assert pool.counts()["down"] == 1                   # the WAF exit is downed
+
+
+@pytest.mark.asyncio
+async def test_a_waf_403_in_the_lean_shape_does_not_flip_the_shape(tmp_path):
+    pool = _pool(tmp_path, 3)
+    oc = OpenCode(OpenCodeConfig(enabled=True, rotate_exits=True), exits=pool)
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    ports = []
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        ports.append(port)
+        if len(ports) == 1:
+            return 403, "<html>Forbidden</html>", 0
+        return 200, _sse("ok"), 0
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    resp = await _opencode_chat(_State(oc), _body().copy() | {"stream": False}, None)
+    assert resp.status_code == 200
+    assert oc._shape == "lean" and oc._shape_locked      # a Cloudflare page did not choose the body
+
+
+@pytest.mark.asyncio
+async def test_an_identity_403_still_breaks_after_one_try():
+    """The genuine FreeTierError keeps the round-1 behaviour."""
+    from types import SimpleNamespace
+
+    class _Four:
+        configured = True
+        def __init__(self): self.calls = 0
+        def pick(self):
+            self.calls += 1
+            return SimpleNamespace(ip=f"10.0.0.{self.calls}", port=20000 + self.calls)
+        def note_spent(self, ip, pause_s=None): pass
+        def note_down(self, ip): pass
+        def note_ok(self, ip): pass
+        def next_free_in(self): return 0
+        def counts(self): return {"total": 4, "ready": 4, "spent": 0, "down": 0}
+
+    pool = _Four()
+    oc = OpenCode(OpenCodeConfig(enabled=True, rotate_exits=True), exits=pool)
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    oc.fall_back_shape(); oc.note_success(None, "full")
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        err = {"type": "error", "error": {"type": "FreeTierError", "message": "no"}}
+        return 403, json.dumps(err), 0
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    resp = await _opencode_chat(_State(oc), _body().copy(), None)
+    assert resp.status_code == 403 and pool.calls == 1
