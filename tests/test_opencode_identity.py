@@ -504,3 +504,52 @@ def test_a_refusal_in_the_route_reaches_the_updater():
     import asyncio
     asyncio.run(_opencode_chat(_State(oc).with_http(http), _body().copy(), None))
     assert http.calls == 1 and oc.version == "2.6.8"
+
+
+# ---- a pre-existing bug the second review found (reproduced before fixing) -- #
+
+def test_repeated_refusals_of_the_one_ready_exit_are_a_spend_not_a_shape_fault(tmp_path):
+    """Rotation with two exits, one down. The only ready exit refuses three
+    times. Before: the guard counted refusals (3) against total (2), declared a
+    shape fault, released the hold, and the exit stayed ready with limited()==0
+    so every later request was sent to a spent address with no retry_after."""
+    from zcode_gateway.kilo import ExitPool
+    manifest = tmp_path / "selected.json"
+    manifest.write_text(json.dumps([{"exit_ip": "10.0.0.1", "port": 20001},
+                                    {"exit_ip": "10.0.0.2", "port": 20002}]), encoding="utf-8")
+    pool = ExitPool(manifest, tmp_path, ledger="opencode_exits.json")
+    bell = _Bell()
+    oc = OpenCode(OpenCodeConfig(rotate_exits=True), exits=pool, notifications=bell, directory="/srv/app")
+    oc.fall_back_shape(); oc.note_success("10.0.0.1", "full")      # a shape is locked: no shape flip now
+    pool.note_down("10.0.0.2")                                       # total 2, ready 1
+    for _ in range(3):
+        oc.note_limit("10.0.0.1", 3600)
+    assert not oc._was_shape_fault                                   # not a shape fault
+    assert not [e for e in bell.events if e[0] == "opencode_shape_fault"]
+    assert pool.counts()["spent"] == 1                               # the address is spent
+    assert oc.limited() > 0                                          # and the route can report a retry_after
+
+
+def test_a_down_exit_does_not_count_toward_all_refused(tmp_path):
+    """Two ready exits and one down: a shape fault needs BOTH ready addresses."""
+    from zcode_gateway.kilo import ExitPool
+    manifest = tmp_path / "selected.json"
+    manifest.write_text(json.dumps([{"exit_ip": f"10.0.0.{i}", "port": 20000 + i} for i in (1, 2, 3)]),
+                        encoding="utf-8")
+    pool = ExitPool(manifest, tmp_path, ledger="opencode_exits.json")
+    bell = _Bell()
+    oc = OpenCode(OpenCodeConfig(rotate_exits=True), exits=pool, notifications=bell, directory="/srv/app")
+    pool.note_down("10.0.0.3")
+    oc.note_limit("10.0.0.1", 3600)
+    oc.note_limit("10.0.0.1", 3600)             # the same address again: still only one refused
+    assert not oc._was_shape_fault
+    oc.note_limit("10.0.0.2", 3600)             # now every address that could answer has refused
+    assert oc._was_shape_fault and pool.counts()["spent"] == 0
+
+
+class _Bell:
+    def __init__(self):
+        self.events = []
+
+    def emit(self, category, message, level="info"):
+        self.events.append((category, level, message))

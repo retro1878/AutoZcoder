@@ -230,7 +230,10 @@ class OpenCode:
         # once, until it is known whether the OTHER exits refuse in the same
         # minute (a request-shape fault) or not (an ordinary spent address)
         self._pending: list[tuple[str, int, float]] = []
-        self._refusals: deque[float] = deque(maxlen=64)
+        # exit address -> when it last refused, inside the current minute. One
+        # entry per ADDRESS: the guard asks "did every address that could answer
+        # refuse?", so a repeat of one address must not count as another.
+        self._refusals: dict[str, float] = {}
         self._was_shape_fault = False
         # one project id for the process: the tier reads it as one project
         self.project = project_id(self.directory)
@@ -383,22 +386,26 @@ class OpenCode:
             # request is what changed, and spending them would park good exits
             # for an hour behind a body-shape regression.
             now = time.time()
-            total = self.exits.counts()["total"]
-            if total < 2:
+            counts = self.exits.counts()
+            # Only exits that could have answered count: a down exit was never
+            # asked, so it cannot be evidence that "the request" is at fault.
+            asked = counts["ready"] + counts["spent"]
+            if asked < 2:
                 # One exit gives no contrast, so a shape fault cannot be told
                 # from a spent address here. The route covers the shape case on
                 # its own: its first refusal switches body shape before this is
                 # ever reached. So this is an ordinary spend.
                 self._spend(exit_ip, pause)
                 return
-            self._refusals.append(now)
+            self._refusals = {ip: t for ip, t in self._refusals.items() if now - t <= 60}
+            self._refusals[exit_ip] = now
             self._pending.append((exit_ip, pause, now))
             self._settle()
-            if sum(1 for t in self._refusals if now - t <= 60) >= total:
+            if len(self._refusals) >= asked:
                 if not self._was_shape_fault:
                     self._was_shape_fault = True
                     self._emit("opencode_shape_fault", "error",
-                               f"all {total} OpenCode exits refused within one minute: "
+                               f"all {asked} ready OpenCode exits refused within one minute: "
                                "that is the request shape, not the exits (likeness or TLS). "
                                "Exits are not being spent; check the captured assets.")
                 self._pending.clear()               # the holds are released, not spent

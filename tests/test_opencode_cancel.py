@@ -9,7 +9,6 @@ import asyncio
 import json
 import threading
 import time
-from collections import deque
 
 import pytest
 
@@ -176,7 +175,7 @@ def test_the_route_records_client_cancel_and_does_not_spend_the_exit(tmp_path):
     assert len(recent) == 1
     assert recent[0]["kind"] == "client_cancel" and recent[0]["status"] == 499
     # a cancelled call is nobody's fault: the exit is neither held, spent nor downed
-    assert oc._pending == [] and oc._refusals == deque([])
+    assert oc._pending == [] and oc._refusals == {}          # refusals are keyed by address
     assert pool.counts()["spent"] == 0 and pool.next_free_in() == 0
 
 
