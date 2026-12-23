@@ -328,8 +328,11 @@ class _OneExitPool:
 
 
 @pytest.mark.asyncio
-async def test_under_rotation_with_one_exit_a_429_is_spent_not_retried_on_the_same_address():
-    """Review finding 3: the retry used to run on the same address."""
+async def test_rotation_with_one_exit_and_a_shape_fault_spends_once_and_stops():
+    """One ready exit, nothing locked, every try refused. Lean, then the full
+    shape on a fresh session (the fallback IS this request's second attempt, so
+    the transient-429 retry is not owed on top of it), then the exit is spent
+    and nothing more is sent."""
     pool = _OneExitPool()
     oc = OpenCode(OpenCodeConfig(enabled=True, rotate_exits=True), exits=pool)
     oc._models = [{"id": "mimo-v2.6-flash-free"}]
@@ -343,10 +346,10 @@ async def test_under_rotation_with_one_exit_a_429_is_spent_not_retried_on_the_sa
     from zcode_gateway.api_openai import _opencode_chat
     resp = await _opencode_chat(_State(oc), _body().copy(), None)
     assert resp.status_code == 429
-    assert len(calls) == 2                         # lean, then the full shape once
-    assert len(set(calls)) == 2                    # each on its own session, never a third try
-    assert pool.spent == ["10.0.0.1"]              # and the refusal was recorded
-    assert pool.picked == 2                        # after the spend, nothing else is sent
+    assert len(calls) == 2 and len(set(calls)) == 2    # lean, then full on a new session
+    assert pool.spent == ["10.0.0.1"]                  # recorded once, at the end
+    assert pool.picked == 2                            # after the spend, nothing else is sent
+    assert oc.limited() > 0                            # so the 429 carries a retry_after
 
 
 @pytest.mark.asyncio
@@ -553,3 +556,166 @@ class _Bell:
 
     def emit(self, category, message, level="info"):
         self.events.append((category, level, message))
+
+
+# ---- Gemini Carbon review (2026-12-23): regressions in the fix commits ----- #
+
+def test_headers_mint_descending_ids_as_the_real_client_does():
+    """The generator was restored but called with descending=False: an ascending
+    id no real client mints. Real ids end their hex part in ffd/ffe (an
+    inverted counter); an ascending one ends in 001 (docs/opencode-desktop-
+    capture-20261220.txt)."""
+    h = _oc().headers()
+    sid = h["x-opencode-session"]
+    hexpart = sid[4:16]                                      # 12 hex, then 14 base62
+    assert len(hexpart) == 12 and all(c in "0123456789abcdef" for c in hexpart)
+    assert hexpart.endswith(("ffe", "ffd")), sid             # inverted low counter bits
+
+
+def test_a_failed_updater_call_does_not_lock_the_refusal_refresh_out():
+    """_version_at used to be stamped before the request, so one failure at boot
+    blocked refresh_after_refusal for ten minutes with a stale version."""
+    import asyncio
+    oc = _oc()
+
+    class Down:
+        async def get(self, *a, **k):
+            raise OSError("down")
+
+    asyncio.run(oc.refresh_version(Down()))
+    # a failure leaves the next refusal refresh due in FAILED_REFRESH_S, not 10 min
+    assert time.time() - oc._version_at >= module.UPDATE_EVERY_S - module.FAILED_REFRESH_S
+    http = _Http("2.6.8")
+    assert asyncio.run(oc.refresh_after_refusal(http)) is True and oc.version == "2.6.8"
+
+
+def test_refresh_reports_whether_the_version_changed():
+    import asyncio
+    oc = _oc()
+    assert asyncio.run(oc.refresh_version(_Http("2.6.7"))) is True
+    assert asyncio.run(oc.refresh_version(_Http("2.6.7"), force=True)) is False   # same answer
+
+
+def test_an_exit_spent_earlier_is_not_evidence_for_the_shape_guard(tmp_path):
+    """asked = ready + spent counted exits that cannot answer any more. With
+    .1 and .2 spent half an hour ago and .3 refusing now, asked was 3, so .3 was
+    HELD instead of spent: it stayed ready, limited() was 0, and every request
+    hammered it four more times."""
+    from zcode_gateway.kilo import ExitPool
+    manifest = tmp_path / "selected.json"
+    manifest.write_text(json.dumps([{"exit_ip": f"10.0.0.{i}", "port": 20000 + i} for i in (1, 2, 3)]),
+                        encoding="utf-8")
+    pool = ExitPool(manifest, tmp_path, ledger="opencode_exits.json")
+    bell = _Bell()
+    oc = OpenCode(OpenCodeConfig(rotate_exits=True), exits=pool, notifications=bell, directory="/srv/app")
+    oc.fall_back_shape(); oc.note_success("10.0.0.1", "full")     # shape locked
+    pool.note_spent("10.0.0.1", 1800)
+    pool.note_spent("10.0.0.2", 1800)                             # ready = 1, spent = 2
+    oc.note_limit("10.0.0.3", 4000)
+    assert pool.counts()["spent"] == 3                            # .3 is spent, not held
+    assert not oc._was_shape_fault
+    assert oc.limited() > 0                                       # the route can report retry_after
+
+
+def test_the_shape_guard_still_needs_every_ready_address(tmp_path):
+    """Two ready, one spent earlier: both READY ones must refuse for a fault."""
+    from zcode_gateway.kilo import ExitPool
+    manifest = tmp_path / "selected.json"
+    manifest.write_text(json.dumps([{"exit_ip": f"10.0.0.{i}", "port": 20000 + i} for i in (1, 2, 3)]),
+                        encoding="utf-8")
+    pool = ExitPool(manifest, tmp_path, ledger="opencode_exits.json")
+    oc = OpenCode(OpenCodeConfig(rotate_exits=True), exits=pool, notifications=_Bell(), directory="/srv/app")
+    pool.note_spent("10.0.0.3", 1800)
+    oc.note_limit("10.0.0.1", 3600)
+    assert not oc._was_shape_fault
+    oc.note_limit("10.0.0.2", 3600)
+    assert oc._was_shape_fault and pool.counts()["spent"] == 1    # only the earlier spend
+
+
+def test_two_concurrent_lean_requests_each_get_their_fallback():
+    """A flips the object; B was sent lean before that. B's refusal must still
+    be allowed to fall back (it used to find the object already on full)."""
+    oc = _oc()
+    oc.fall_back_from("lean")                 # request A
+    assert oc._shape == "full"
+    assert oc.fall_back_from("lean") is True  # request B: sent lean, refused -> its fallback is due
+    assert oc.fall_back_from("full") is False # B's retry was sent full: nothing further
+
+
+@pytest.mark.asyncio
+async def test_a_new_version_after_a_refusal_is_sent_before_failing():
+    """The updater answers 2.6.8 after a 429 on a locked shape: the route used
+    to record the spend without ever sending the new User-Agent."""
+    oc = _oc()
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    oc.note_success(None, "lean")             # locked
+    oc._version_at = time.time() - module.REFUSAL_REFRESH_S - 1
+    uas = []
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        uas.append(headers["user-agent"])
+        return (429, _json_err(), 4000) if len(uas) == 1 else (200, _sse("ok"), 0)
+
+    oc.post = fake_post
+    http = _Http("2.6.8")
+    from zcode_gateway.api_openai import _opencode_chat
+    resp = await _opencode_chat(_State(oc).with_http(http), _body().copy() | {"stream": False}, None)
+    assert resp.status_code == 200
+    assert uas == [f"opencode/latest/{module.CLIENT_VERSION}/cli", "opencode/latest/2.6.8/cli"]
+    assert oc.limited() == 0                                  # nothing was spent
+
+
+@pytest.mark.asyncio
+async def test_a_definitive_403_under_rotation_is_not_repeated_at_every_exit():
+    """The same refused identity used to be sent to all four tries (and four
+    times to one IP on a single-exit pool), spending their allowances."""
+    from types import SimpleNamespace
+
+    class _FourExits:
+        configured = True
+        def __init__(self): self.calls = 0
+        def pick(self):
+            self.calls += 1
+            return SimpleNamespace(ip=f"10.0.0.{self.calls}", port=20000 + self.calls)
+        def note_spent(self, ip, pause_s=None): pass
+        def note_down(self, ip): pass
+        def note_ok(self, ip): pass
+        def next_free_in(self): return 0
+        def counts(self): return {"total": 4, "ready": 4, "spent": 0, "down": 0}
+
+    pool = _FourExits()
+    oc = OpenCode(OpenCodeConfig(enabled=True, rotate_exits=True), exits=pool)
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    oc.fall_back_shape(); oc.note_success(None, "full")         # full is locked
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        err = {"type": "error", "error": {"type": "FreeTierError", "message": "no"}}
+        return 403, json.dumps(err), 0
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    resp = await _opencode_chat(_State(oc), _body().copy(), None)
+    assert resp.status_code == 403
+    assert pool.calls == 1                                     # one try, not four
+
+
+@pytest.mark.asyncio
+async def test_rotation_with_one_exit_retries_a_transient_429_on_a_fresh_session():
+    """The measured 1-in-12 false 429: with a single ready exit the next exit
+    IS that address, so it behaves like direct mode and retries once first."""
+    pool = _OneExitPool()
+    oc = OpenCode(OpenCodeConfig(enabled=True, rotate_exits=True), exits=pool)
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+    oc.fall_back_shape(); oc.note_success(None, "full")         # locked: no shape flip in the way
+    sessions = []
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        sessions.append(headers["x-opencode-session"])
+        return (429, _json_err(), 4000) if len(sessions) == 1 else (200, _sse("ok"), 0)
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    resp = await _opencode_chat(_State(oc), _body().copy() | {"stream": False}, None)
+    assert resp.status_code == 200
+    assert len(sessions) == 2 and sessions[0] != sessions[1]
+    assert pool.spent == [] and oc.limited() == 0

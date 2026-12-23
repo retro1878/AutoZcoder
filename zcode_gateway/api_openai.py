@@ -138,24 +138,25 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
             oc._record(upstream_model, exit_.ip if exit_ else None, status, ms, "http")
             last = (mapped, code, message)
             if mapped == 429 and code == "free_allowance_reached":
-                await oc.refresh_after_refusal(state.opencode_http)
-                if oc.fall_back_shape():
+                version_changed = await oc.refresh_after_refusal(state.opencode_http)
+                if oc.fall_back_from(shape_sent) or version_changed:
                     # No shape has been answered 200 yet, so this refusal may be
-                    # the body, not the address: the next turn sends the other
-                    # shape on a fresh session, and nothing is spent for it.
+                    # the body or a stale UA, not the address: the next turn sends
+                    # the other shape (or the new version) on a fresh session, and
+                    # nothing is spent for it.
                     retried429 = True
                     continue
-                if not retried429 and not (oc.rotate and oc.exits.counts()["ready"] >= 1):
-                    # Only with no exit to move to (direct mode, or every exit
-                    # spent/down): under rotation the next exit is the better
-                    # retry, and with a single exit "the next exit" is the same
-                    # address, so the ordinary spend at note_limit is right there.
+                if not retried429 and not (oc.rotate and oc.exits.counts()["ready"] > 1):
+                    # Only when no OTHER address can be moved to: direct mode, or
+                    # rotation with a single ready exit (there "the next exit" is
+                    # the same address, so it behaves like direct mode).
                     # The 429 is not a reliable "spent" signal. Measured by the
                     # opencode-free-bridge on 2026-11-09: 1 of 12 identical
                     # requests answered 429 with a ~6 h Retry-After, and the same
                     # request on a fresh session answered 200 about 400 ms later.
-                    # So one retry on a new session comes first; a second 429
-                    # is then recorded as the address being spent.
+                    # So one retry on a new session comes first; a second 429 is
+                    # then recorded as the address being spent. With more than one
+                    # exit the next exit is the better retry.
                     retried429 = True
                     continue
                 oc.note_limit(exit_.ip if exit_ else None, retry_after)
@@ -166,13 +167,18 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
                 # 403 is the identity being refused (a stale version, or the
                 # body shape while none is locked): re-ask the version, and in
                 # the lean shape try the captured desktop body before giving up.
-                await oc.refresh_after_refusal(state.opencode_http)
-                if oc.fall_back_shape():
+                version_changed = await oc.refresh_after_refusal(state.opencode_http)
+                if oc.fall_back_from(shape_sent) or version_changed:
                     retried429 = True
                     continue
             if exit_ and mapped in (403, 451, 502, 503, 504) and oc.rotate:
                 # 403 is the identity being refused, not the exit: the exit
                 # stays usable, so only down it on a transport-ish status
+                if mapped == 403 and not version_changed:
+                    # a 403 that neither a shape flip nor a version change can
+                    # answer is definitive for THIS identity: sending the same
+                    # identity at the other exits wastes their allowances
+                    break
                 if mapped != 403:
                     oc.exits.note_down(exit_.ip)
                 continue

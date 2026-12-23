@@ -69,6 +69,8 @@ UPDATE_EVERY_S = 6 * 60 * 60
 # Re-ask the updater this soon after a refusal: a release that changed the
 # identity answers 403/429 until the version follows it.
 REFUSAL_REFRESH_S = 10 * 60
+# After the updater could not be reached: ask again this soon, not in ten minutes
+FAILED_REFRESH_S = 30
 # Names the tier refuses outright whatever their description. Sent under other
 # words of the same meaning.
 _REFUSED_SUBSTRING = ("terminal", "run_code")
@@ -289,32 +291,42 @@ class OpenCode:
         """`opencode/big-pickle` -> `big-pickle`."""
         return model[len(PREFIX):] if self.is_opencode(model) else model
 
-    async def refresh_version(self, http, force: bool = False) -> None:
+    async def refresh_version(self, http, force: bool = False) -> bool:
         """Ask OpenCode's own updater; keep the current value when it fails.
-        Asked every UPDATE_EVERY_S, or sooner after a refusal (``force``)."""
+        Asked every UPDATE_EVERY_S, or sooner after a refusal (``force``).
+        Returns True when the version changed. The timestamp is stamped only
+        once the updater has ANSWERED: a failed call must not lock the
+        refusal refresh out for REFUSAL_REFRESH_S while the version is stale."""
         if not force and time.time() - self._version_at < UPDATE_EVERY_S:
-            return
-        self._version_at = time.time()
+            return False
         try:
             r = await http.get(UPDATE_URL, timeout=15)
             found = str(r.json().get("version") or "")
         except Exception:
-            return
-        if re.fullmatch(r"\d+\.\d+\.\d+", found):
-            self.version = found
+            self._version_at = time.time() - UPDATE_EVERY_S + FAILED_REFRESH_S
+            return False                              # retried after a short backoff
+        if not re.fullmatch(r"\d+\.\d+\.\d+", found):
+            self._version_at = time.time() - UPDATE_EVERY_S + FAILED_REFRESH_S
+            return False
+        self._version_at = time.time()
+        changed = found != self.version
+        self.version = found
+        return changed
 
-    async def refresh_after_refusal(self, http) -> None:
+    async def refresh_after_refusal(self, http) -> bool:
         """A 403/429 was answered: re-ask the updater for the version now, since
         a new release may have changed the identity. At most once per
         REFUSAL_REFRESH_S, and only when there is an http client to ask with.
+        Returns True when the version changed, so the route can send once more
+        with the new User-Agent before it records anything.
         (An earlier version only reset a timestamp, which nothing read: the
         version loop sleeps UPDATE_EVERY_S regardless.)"""
         if http is None or time.time() - self._version_at < REFUSAL_REFRESH_S:
-            return
+            return False
         try:
-            await self.refresh_version(http, force=True)
+            return await self.refresh_version(http, force=True)
         except Exception:
-            pass                                   # the cadence loop retries later
+            return False                             # the cadence loop retries later
 
     # ---- catalog ----------------------------------------------------------- #
     @property
@@ -386,10 +398,13 @@ class OpenCode:
             # request is what changed, and spending them would park good exits
             # for an hour behind a body-shape regression.
             now = time.time()
-            counts = self.exits.counts()
-            # Only exits that could have answered count: a down exit was never
-            # asked, so it cannot be evidence that "the request" is at fault.
-            asked = counts["ready"] + counts["spent"]
+            # Count BEFORE settling. `ready` is the exits that can answer now; it
+            # already includes one whose refusal is only HELD, and it leaves out
+            # an exit spent earlier (cannot be picked, so not evidence) or down
+            # (never asked). Settling first would shrink it: two refusals whose
+            # holds just expired turn a third refusal into "the only address",
+            # spent on the spot instead of held for its own window.
+            asked = self.exits.counts()["ready"]
             if asked < 2:
                 # One exit gives no contrast, so a shape fault cannot be told
                 # from a spent address here. The route covers the shape case on
@@ -397,10 +412,10 @@ class OpenCode:
                 # ever reached. So this is an ordinary spend.
                 self._spend(exit_ip, pause)
                 return
+            self._settle()
             self._refusals = {ip: t for ip, t in self._refusals.items() if now - t <= 60}
             self._refusals[exit_ip] = now
             self._pending.append((exit_ip, pause, now))
-            self._settle()
             if len(self._refusals) >= asked:
                 if not self._was_shape_fault:
                     self._was_shape_fault = True
@@ -428,12 +443,20 @@ class OpenCode:
                        f"next retry in {self.exits.next_free_in() // 60} min")
 
     def fall_back_shape(self) -> bool:
-        """After a refusal in the lean shape, with no shape answered yet: move
-        to the captured desktop body. True when the move was made. Until one
+        """After a refusal in the lean shape, with no shape answered yet: move to
+        the captured desktop body. True when the move was made. Until one
         shape has been answered 200, a 429/403 means "wrong shape" as likely as
         "spent address" (the tier answers both with the same error), so the
         route retries on the other shape before it records anything."""
-        if self._shape_locked or self._shape != "lean":
+        return self.fall_back_from(self._shape)
+
+    def fall_back_from(self, sent: str) -> bool:
+        """The same move, decided by the shape a particular REQUEST was sent
+        with rather than the object's current one. prepare() runs before the
+        shim's lock, so under concurrency the object may already have been
+        flipped by another request while this one was still sent lean; the sent
+        shape is what makes this request's own fallback due (review finding)."""
+        if self._shape_locked or sent != "lean":
             return False
         self._shape = "full"
         return True
@@ -478,7 +501,9 @@ class OpenCode:
         # shortcut: this order is read from the source that builds the request,
         # not from a wire capture of the CLI. <when to upgrade: capture the real
         # CLI's byte order once and align>
-        session = session or opencode_id("ses", False)
+        # descending, as OpenCode mints a session id: the counter is bit-inverted
+        # so newer sorts first, which is why a real id's hex part ends in ffd/ffe
+        session = session or opencode_id("ses", True)
         trace = secrets.token_hex(16)
         span = secrets.token_hex(8)
         h = {
