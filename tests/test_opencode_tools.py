@@ -149,6 +149,86 @@ def test_a_stream_ending_in_done_without_a_finish_frame_gets_exactly_one():
     assert out.rstrip().endswith("data: [DONE]")            # [DONE] stays last
 
 
+# ---- found live, 2026-12-24 (handoff lanes A and B) ------------------------ #
+
+def _native(delta, fin=None):
+    return "data: " + json.dumps({"id": "gen-1", "object": "chat.completion.chunk", "created": 1,
+                                  "model": "big-pickle",
+                                  "choices": [{"index": 0, "delta": delta, "finish_reason": fin}]}) + "\n\n"
+
+
+def _calls_of(up):
+    from zcode_gateway.aggregate import aggregate_openai_stream
+    return aggregate_openai_stream(rewrite_stream(up, NAMES, True), "big-pickle", "x")["choices"][0]["message"]["tool_calls"]
+
+
+def test_a_native_tool_call_from_the_model_reaches_the_client():
+    """The live failure: big-pickle answered with a NATIVE OpenAI tool_calls
+    delta (it is tool-trained), the bridge dropped it, and the client got
+    finish_reason tool_calls with no call: 'Running ls now' and then nothing."""
+    up = (_native({"role": "assistant", "reasoning": "Let me do that."})
+          + _native({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                                    "function": {"name": "Bash", "arguments": '{"command": "ls"}'}}]})
+          + _native({}, "tool_calls") + "data: [DONE]\n\n")
+    assert _calls_of(up) == [{"id": "call_1", "type": "function",
+                              "function": {"name": "Bash", "arguments": '{"command": "ls"}'}}]
+
+
+def test_a_native_call_split_over_two_fragments_stays_one_call():
+    up = (_native({"tool_calls": [{"index": 0, "id": "c", "type": "function",
+                                   "function": {"name": "Bash", "arguments": ""}}]})
+          + _native({"tool_calls": [{"index": 0, "function": {"arguments": '{"command": "ls"}'}}]})
+          + _native({}, "tool_calls") + "data: [DONE]\n\n")
+    calls = _calls_of(up)
+    assert len(calls) == 1 and calls[0]["function"] == {"name": "Bash", "arguments": '{"command": "ls"}'}
+
+
+def test_native_and_protocol_calls_in_one_reply_never_share_an_index():
+    up = (_native({"content": '<tool_call>{"name": "Bash", "arguments": {"command": "pwd"}}</tool_call>'})
+          + _native({"tool_calls": [{"index": 0, "id": "n", "type": "function",
+                                    "function": {"name": "Bash", "arguments": '{"command": "ls"}'}}]})
+          + _native({}, "tool_calls") + "data: [DONE]\n\n")
+    assert [c["function"]["arguments"] for c in _calls_of(up)] == ['{"command": "pwd"}', '{"command": "ls"}']
+
+
+def test_a_system_prompt_that_is_not_first_is_moved_to_the_front():
+    """A client that sends its system prompt after the first user turn had the
+    <env> block and the protocol land at index 1: not the shape the tier
+    answers, and the model never saw the protocol."""
+    from zcode_gateway.opencode import HAS_ENV
+    body = {"model": "opencode/big-pickle",
+            "messages": [{"role": "user", "content": "list the files"},
+                         {"role": "system", "content": "You are an agent."},
+                         {"role": "user", "content": "now"}],
+            "tools": [{"type": "function", "function": {"name": "Bash",
+                                                        "parameters": {"type": "object", "properties": {}}}}]}
+    _, out, _ = _oc().prepare("opencode/big-pickle", body)
+    first = out["messages"][0]
+    assert first["role"] == "system"
+    assert HAS_ENV.search(first["content"]) and "# Tool calling" in first["content"]
+    assert [m["role"] for m in out["messages"]] == ["system", "user", "user"]
+
+
+def test_the_instructions_forbid_narrating_a_call():
+    text = build_instructions(extract_tools([{"type": "function", "function": {"name": "Bash"}}]), None)
+    assert "do not describe the call in plain text" in text
+    assert "exactly as they are listed" in text
+
+
+def test_tool_choice_none_sends_no_protocol_and_leaves_the_parser_disarmed():
+    """Found by lanes B and G: with tool_choice="none" the model is given no
+    protocol, so _bridge must be None or rewrite_stream would parse a tag the
+    model was never told about."""
+    body = {"model": "opencode/big-pickle",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": "none",
+            "tools": [{"type": "function", "function": {"name": "Bash",
+                                                        "parameters": {"type": "object", "properties": {}}}}]}
+    _, out, _ = _oc().prepare("opencode/big-pickle", body)
+    assert "# Tool calling" not in out["messages"][0]["content"]
+    assert out["_bridge"] is None
+
+
 # ---- the stream rewrite ---------------------------------------------------- #
 
 def test_the_upstream_stream_is_rewritten_into_openai_tool_calls():

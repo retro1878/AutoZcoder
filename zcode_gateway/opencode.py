@@ -674,6 +674,13 @@ class OpenCode:
         # is left exactly as it is.
         block = _env_block(_stated_directory(msgs) or self.directory)
         first = next((m for m in msgs if isinstance(m, dict) and m.get("role") == "system"), None)
+        if first is not None and msgs and msgs[0] is not first:
+            # OpenCode's client sends the system message first, and the gate
+            # reads the <env> block where that message sits. A client that
+            # puts its system prompt after the first user turn had the block
+            # land at index 1: not the shape the tier answers.
+            msgs.remove(first)
+            msgs.insert(0, first)
         if first is None or not HAS_ENV.search(_text_of(first.get("content"))):
             own = _text_of(first.get("content")) if first is not None else ""
             content = "\n\n".join(p for p in (() if lean else (OPENCODE_SYSTEM,)) + (own, block) if p)
@@ -681,15 +688,20 @@ class OpenCode:
                 first["content"] = content
             else:
                 msgs.insert(0, {"role": "system", "content": content})
+                first = msgs[0]                 # the message the protocol rides on
         # The bridge's instructions ride on the system message, appended after
         # everything else has been assembled there.
         instructions = build_instructions(bridge_specs, bridge_choice)
-        if instructions and msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
-            msgs[0]["content"] = _text_of(msgs[0].get("content")) + "\n" + instructions
+        # the FIRST system message, wherever it sits: a client that puts its
+        # system prompt after the first user turn was silently left without
+        # the protocol while the parser stayed armed (handoff lane B, 2026-12-24)
+        if instructions and first is not None:
+            first["content"] = _text_of(first.get("content")) + "\n" + instructions
         out["messages"] = render_history(msgs, {s.name for s in bridge_specs})
         # the names the client offered, out of band: the route parses the
-        # reply with them (a `_` key is never sent upstream)
-        out["_bridge"] = [s.name for s in bridge_specs] or None
+        # reply with them, only when the protocol was actually sent (a `_` key
+        # is never sent upstream; tool_choice="none" sends no protocol)
+        out["_bridge"] = ([s.name for s in bridge_specs] or None) if instructions else None
         # the shape THIS body was built with, carried out of band (a `_` key is
         # never sent upstream). The route hands it back to note_success, so a
         # concurrent request cannot lock a shape that was never answered.
