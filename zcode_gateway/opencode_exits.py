@@ -176,6 +176,7 @@ class VpnExitAdapter:
         self._spent: dict[str, float] = {}
         self._lock = threading.Lock()
         self._bridges: dict[tuple[str, int], _Bridge] = {}
+        self._rr = 0                          # round-robin over a region's tunnels
 
     # ---- pool reachability ---------------------------------------------- #
     @property
@@ -218,15 +219,35 @@ class VpnExitAdapter:
         return out
 
     def pick(self, tried=None):
-        """The first live exit whose address was not tried in this request.
-        `tried` is a set of addresses (View.ip); it keeps a request that was
-        refused on one exit from being sent to that same exit again, which is
-        what happened while this always returned live[0]."""
+        """The next untried location's exit: prefer a live exit whose REGION
+        was not tried in this request, so a refusal on one region moves the
+        request to the next region's tunnel at once; an already-tried
+        region is only reached as a fallback when no untried region is left.
+        `tried` is a set of addresses (View.ip); the refused addresses are
+        mapped back to their regions through the pool's exits."""
         tried = tried or set()
         with self._lock:
             now = time.time()
-            live = [v for v in self._live(now) if v.ip not in tried]
-            return live[0] if live else None
+            live = self._live(now)
+            pool = self.pool
+            exits = pool.ready() if pool is not None else []
+            # an exit whose address is not learned yet (exit_ip == "") is
+            # never pickable: there is no address to park or to key a spend on
+            known = {x.region for x in exits if x.exit_ip}
+            # a refused address taints its whole region for this request
+            refused_regions = {x.region for x in exits if (x.exit_ip or x.region) in tried}
+            cands = [v for v in live if v.ip not in tried and v.region in known]
+            free = [v for v in cands if v.region not in refused_regions]
+            seq = free if free else cands
+            if not seq:
+                return None
+            # first untried region in live order; within it, round-robin so
+            # two tunnels in one region do not always resolve to the first
+            region = seq[0].region
+            tunnels = [v for v in seq if v.region == region]
+            chosen = tunnels[self._rr % len(tunnels)]
+            self._rr += 1
+            return chosen
 
     def note_spent(self, key: str, pause_s: int | None = None) -> None:
         with self._lock:
