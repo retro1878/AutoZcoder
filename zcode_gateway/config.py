@@ -354,6 +354,12 @@ class OpenCodeConfig(BaseModel):
     #   surfshark the generator's Surfshark locations (addresses private to the account)
     exit_source: str = "zc_xray"
     exit_spent_s: int = Field(default=1800, ge=60)
+    # The client's own tools travel in the system prompt (a <tool_call>
+    # protocol) and the model's calls are parsed back into tool_calls with
+    # the client's real names. Off sends them as native tools under renamed
+    # forms, the old behaviour: calls then come back under names the client
+    # does not know. Switch off only if the live tier refuses the prompt shape.
+    tool_bridge: bool = True
 
 
 class AutoFreeFallbackConfig(BaseModel):

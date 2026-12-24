@@ -211,6 +211,14 @@ class ExitPool:
                     "spent": sum(1 for e in ex if e.spent_until > now),
                     "down": sum(1 for e in ex if e.down_until > now and e.spent_until <= now)}
 
+    def other_ready(self, ip: str) -> int:
+        """How many exits besides `ip` could answer right now."""
+        self._refresh()
+        with self._lock:
+            now = _now()
+            return sum(1 for e in self._exits.values()
+                       if e.port and e.ip != ip and e.spent_until <= now and e.down_until <= now)
+
 
 class Kilo:
     def __init__(self, cfg: KiloConfig | None = None, exits: ExitPool | None = None,

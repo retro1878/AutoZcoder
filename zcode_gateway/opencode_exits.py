@@ -217,10 +217,15 @@ class VpnExitAdapter:
             out.append(_view(x, bridge.port))
         return out
 
-    def pick(self):
+    def pick(self, tried=None):
+        """The first live exit whose address was not tried in this request.
+        `tried` is a set of addresses (View.ip); it keeps a request that was
+        refused on one exit from being sent to that same exit again, which is
+        what happened while this always returned live[0]."""
+        tried = tried or set()
         with self._lock:
             now = time.time()
-            live = self._live(now)
+            live = [v for v in self._live(now) if v.ip not in tried]
             return live[0] if live else None
 
     def note_spent(self, key: str, pause_s: int | None = None) -> None:
@@ -243,9 +248,19 @@ class VpnExitAdapter:
     def counts(self) -> dict:
         with self._lock:
             now = time.time()
-            total = self.available()
-            spent = sum(1 for t in self._spent.values() if t > now)
+            # the same filter _live() applies, so counts() and pick() can never
+            # disagree (round 3, Gemini Carbon: a dead SOCKS port read as ready,
+            # and ready then blocked the fresh-session retry in the route)
+            live = [x for x in (self.pool.ready() if self.pool else [])
+                    if _socks_accepting(x.port)]
+            total = len(live)
+            spent = sum(1 for x in live if self._spent.get(x.exit_ip or x.region, 0) > now)
             return {"total": total, "ready": max(0, total - spent), "spent": spent, "down": 0}
+
+    def other_ready(self, ip: str) -> int:
+        """How many live exits besides `ip` could answer right now."""
+        with self._lock:
+            return sum(1 for v in self._live(time.time()) if v.ip != ip)
 
     def close(self) -> None:
         with self._lock:

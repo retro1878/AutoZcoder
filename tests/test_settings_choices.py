@@ -128,6 +128,7 @@ def test_every_editable_setting_round_trips(tmp_path, monkeypatch):
         "kilo.api_key": "kil-test-key", "kilo.base_url": "https://api.kilo.example/v1",
         "opencode.enabled": True, "opencode.rotate_exits": False, "opencode.exit_source": "psiphon",
         "opencode.exit_spent_s": 900,
+        "opencode.tool_bridge": False,
         "opencode.api_key": "opn-test-key", "opencode.base_url": "https://opencode.example/v1",
         "pool.strategy": "round_robin", "pool.min_balance_micro": 2,
         "pool.refresh_lead_seconds": 90, "pool.cooldown_seconds": 12,

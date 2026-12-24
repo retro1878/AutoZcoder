@@ -199,3 +199,42 @@ def test_an_exit_marked_ready_whose_socks_port_is_not_accepting_is_skipped():
     gen = Gen(FakePool([dead]))
     a = _adapter(lambda: gen, "psiphon")
     assert a.pool.ready() and a.pick() is None
+
+
+# ---- Claude Haiku 5.5, round 2: rotation on the live path ------------------- #
+
+def test_pick_skips_exits_already_tried_in_this_request():
+    """pick() always returned live[0], so a request that was refused on one exit
+    was sent to that same exit again on every remaining try."""
+    gen = Gen(FakePool([_exit("GB", "1.2.3.4"), _exit("DE", "5.6.7.8"), _exit("FR", "9.9.9.9")]))
+    a = _adapter(lambda: gen, "psiphon")
+    asked = []
+    tried = set()
+    for _ in range(4):
+        x = a.pick(tried)
+        if x is None:
+            break
+        asked.append(x.ip)
+        tried.add(x.ip)
+    assert asked == ["1.2.3.4", "5.6.7.8", "9.9.9.9"]      # a different exit each time
+    assert a.pick(tried) is None                            # then nothing: never a repeat
+
+
+def test_pick_without_tried_still_returns_the_first_live_exit():
+    gen = Gen(FakePool([_exit("GB", "1.2.3.4"), _exit("DE", "5.6.7.8")]))
+    a = _adapter(lambda: gen, "psiphon")
+    assert a.pick().ip == "1.2.3.4"
+
+
+def test_counts_do_not_treat_a_departed_spent_address_as_a_spent_exit():
+    """Psiphon re-assigns egress; a spent key whose address left the pool is not
+    a spent exit. Before, two live tunnels and two departed spent keys read
+    ready: 0, which turned the shape guard off."""
+    pool = FakePool([_exit("GB", "1.2.3.4"), _exit("DE", "5.6.7.8")])
+    gen = Gen(pool)
+    a = _adapter(lambda: gen, "psiphon", spend_s=600)
+    a.note_spent("10.0.0.1", 600)                 # an address that has left the pool
+    a.note_spent("10.0.0.2", 600)
+    assert a.counts() == {"total": 2, "ready": 2, "spent": 0, "down": 0}
+    a.note_spent("1.2.3.4", 600)                  # a live one
+    assert a.counts() == {"total": 2, "ready": 1, "spent": 1, "down": 0}

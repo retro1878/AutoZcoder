@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import time
 import uuid
@@ -87,11 +88,56 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
         return _error_response(429, "free_allowance_reached",
                                "OpenCode's free allowance for this address is spent",
                                {"retry_after": wait})
-    tries = 4 if oc.rotate else 1
+    # Without rotation a request can take three turns before anything is
+    # recorded: the lean body, the full body (the shape fallback), and once
+    # more on a fresh session (a 429 is not a reliable "spent" signal). With
+    # rotation the other exits are the retry.
+    tries = 4 if oc.rotate else 3
     last: tuple[int, str, str] | None = None
-    for _ in range(tries):
-        upstream_model, upstream, exit_ = oc.prepare(model, body)
+    retried_transient = False                # the fresh-session retry on the SAME shape
+    shape_to_send: str | None = None           # the route's choice for this turn
+    # (address, shape) pairs this request has given up on: the exit refused
+    # that body and no retry on it is owed. An exit that refused lean is still
+    # offered for full.
+    tried: set = set()
+    # This request's shape: lean until it falls back, then full for the rest of
+    # the request. It only moves forward. (Without this, a later default turn
+    # went back to lean, so with two exits a request could send A-lean, B-full,
+    # A-lean, B-full, use every turn and record nothing.)
+    request_shape: str = oc._shape if oc._shape_locked else "lean"
+    for turn in range(tries):
+        # On the last turn nothing can be retried, so every "retry" branch
+        # below must fall through to a record instead of `continue`-ing out
+        # of the loop with nothing recorded (round 3: a version change and a
+        # shape fallback could use two turns and the third ended unresolved).
+        last_turn = turn == tries - 1
+        if shape_to_send is None:
+            # a lock that landed while this request was in flight wins: the
+            # answered shape is known to work, this request's own is not
+            if oc._shape_locked:
+                request_shape = oc._shape
+            shape_to_send = request_shape
+        # A caller who hung up during the previous turn (an updater call can
+        # take 15 s) must not be sent another request: nobody is left to read
+        # it, and it would spend the allowance of an exit for nothing.
+        if is_disconnected is not None:
+            gone = is_disconnected()
+            # Starlette's request.is_disconnected is a coroutine function; a
+            # coroutine object is always truthy, so it must be awaited
+            if inspect.isawaitable(gone):
+                gone = await gone
+            if gone:
+                return Response(status_code=499)
+        upstream_model, upstream, exit_ = oc.prepare(model, body, shape_to_send, tried)
+        shape_sent = upstream.pop("_shape", None)   # out of band, never sent upstream
+        bridge_names = set(upstream.pop("_bridge", None) or [])
+        shape_to_send = None                     # a plain next turn uses the default again
         if oc.rotate and exit_ is None:
+            # with a pool that honours `tried`, None can also mean "every exit
+            # already refused this shape in this request": keep the tier's own
+            # answer for the client instead of "no exit is ready"
+            if tried and last is not None:
+                break
             wait = oc.limited()
             last = (429, "free_allowance_reached",
                     "OpenCode's free allowance is spent on every exit" if wait
@@ -117,7 +163,7 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
             ms = int((time.monotonic() - started) * 1000)
             oc._record(upstream_model, exit_.ip if exit_ else None, 0, ms, "connect")
             if exit_:
-                oc.exits.note_down(exit_.ip)
+                oc.note_down(exit_.ip)
                 last = (502, "opencode_unavailable", f"OpenCode unreachable: {type(exc).__name__}")
                 continue
             return _error_response(502, "opencode_unavailable",
@@ -133,27 +179,83 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
             oc._record(upstream_model, exit_.ip if exit_ else None, status, ms, "http")
             last = (mapped, code, message)
             if mapped == 429 and code == "free_allowance_reached":
+                version_changed = await oc.refresh_after_refusal(state.opencode_http)
+                flip = oc.fall_back_from(shape_sent) if not version_changed else False
+                if (version_changed or flip) and not last_turn:
+                    # No shape has been answered 200 yet, so this refusal may be
+                    # the body or a stale UA, not the address: the next turn sends
+                    # the other shape (or the new version) on a fresh session, and
+                    # nothing is spent for it.
+                    # only a SHAPE refusal changes the shape; a new version is
+                    # sent in the shape that was refused
+                    shape_to_send = ("full" if shape_sent == "lean" else "lean") if flip else shape_sent
+                    if flip:
+                        request_shape = "full"
+                    if exit_ and flip:
+                        tried.add((exit_.ip, shape_sent))     # done with this exit on this shape
+                    continue
+                if not last_turn and not retried_transient and not (oc.rotate and oc.exits.counts()["ready"] > 1):
+                    # Only when no OTHER address can be moved to: direct mode, or
+                    # rotation with a single ready exit (there "the next exit" is
+                    # the same address, so it behaves like direct mode).
+                    # The 429 is not a reliable "spent" signal. Measured by the
+                    # opencode-free-bridge on 2026-11-09: 1 of 12 identical
+                    # requests answered 429 with a ~6 h Retry-After, and the same
+                    # request on a fresh session answered 200 about 400 ms later.
+                    # So one retry on a new session comes first; a second 429 is
+                    # then recorded as the address being spent. With more than one
+                    # exit the next exit is the better retry.
+                    retried_transient = True
+                    shape_to_send = shape_sent           # the same shape, a new session
+                    continue
+                if exit_:
+                    tried.add((exit_.ip, shape_sent))     # refused twice: done with it
                 oc.note_limit(exit_.ip if exit_ else None, retry_after)
                 if oc.rotate:
                     continue                  # the next exit has its own allowance
+                break
+            # Only a FreeTierError is the identity being refused. Any other 403
+            # (a WAF or proxy page on one exit) is per-exit, like a 502.
+            identity_403 = mapped == 403 and code == "opencode_identity_refused"
+            version_changed = False
+            if identity_403:
+                # 403 is the identity being refused (a stale version, or the
+                # body shape while none is locked): re-ask the version, and in
+                # the lean shape try the captured desktop body before giving up.
+                version_changed = await oc.refresh_after_refusal(state.opencode_http)
+                flip = oc.fall_back_from(shape_sent) if not version_changed else False
+                if (version_changed or flip) and not last_turn:
+                    shape_to_send = ("full" if shape_sent == "lean" else "lean") if flip else shape_sent
+                    if flip:
+                        request_shape = "full"
+                    if exit_ and flip:
+                        tried.add((exit_.ip, shape_sent))
+                    continue
             if exit_ and mapped in (403, 451, 502, 503, 504) and oc.rotate:
-                # 403 is the identity being refused, not the exit: the exit
-                # stays usable, so only down it on a transport-ish status
-                if mapped != 403:
-                    oc.exits.note_down(exit_.ip)
+                if identity_403:
+                    # an identity 403 that neither a shape flip nor a version
+                    # change can answer is definitive for THIS identity: sending
+                    # the same identity at the other exits wastes their allowances
+                    break
+                # transport-ish status, or a non-identity 403: this exit is bad
+                tried.add((exit_.ip, shape_sent))
+                oc.note_down(exit_.ip)
                 continue
             break
         oc._record(upstream_model, exit_.ip if exit_ else None, 200, ms, "http")
-        oc.note_success(exit_.ip if exit_ else None)
+        oc.note_success(exit_.ip if exit_ else None, shape_sent)
         if wants_stream:
             from .opencode import sse_frames
-            return StreamingResponse(sse_frames(text), media_type="text/event-stream",
-                                     headers=SSE_HEADERS)
+            from .opencode_tools import rewrite_stream
+            return StreamingResponse(sse_frames(rewrite_stream(text, bridge_names, bool(bridge_names))),
+                                     media_type="text/event-stream", headers=SSE_HEADERS)
         stream_err = extract_stream_error(text)
         if stream_err and not stream_had_content(text):
             return _error_response(502, stream_err["code"], stream_err["message"])
+        from .opencode_tools import rewrite_stream
         return JSONResponse(aggregate_openai_stream(
-            text, upstream_model, f"chatcmpl-{uuid.uuid4().hex[:24]}"))
+            rewrite_stream(text, bridge_names, bool(bridge_names)),
+            upstream_model, f"chatcmpl-{uuid.uuid4().hex[:24]}"))
     status, code, message = last or (502, "opencode_unavailable", "OpenCode unavailable")
     extra = {"retry_after": oc.limited()} if oc.limited() else None
     return _error_response(status, code, message, extra)

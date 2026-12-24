@@ -20,6 +20,7 @@ and a chat request must never burn one.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -31,6 +32,8 @@ from typing import Any
 
 from .config import OpenCodeConfig
 from .opencode_shim import Shim
+from .opencode_tools import (ToolCallParser, build_instructions, extract_tools,
+                             parse_tool_choice, render_history)
 
 _ASSETS = Path(__file__).with_name("opencode_assets")
 
@@ -49,17 +52,28 @@ def _load_assets() -> tuple[str, list[dict]]:
 
 OPENCODE_SYSTEM, OPENCODE_TOOLS = _load_assets()
 
+# The one tool the gate requires BY NAME (measured 2026-10-18 by the
+# opencode-free-bridge: `read` alone -> 200, the real `read` renamed -> 403,
+# any other single tool removed -> 200). The schema is not read.
+_READ_TOOL = {"type": "function", "function": {
+    "name": "read",
+    "description": "Read the contents of a file or directory.",
+    "parameters": {"type": "object",
+                   "properties": {"path": {"type": "string", "description": "File or directory to read"}},
+                   "required": ["path"]}}}
+
 PREFIX = "opencode/"
 # The UA the tier reads the version out of. Kept current from OpenCode's own
-# updater; a stale version here is a 429.
+# updater; a stale version here is a 429. 2.6.5 is only the value used until
+# the first refresh answers.
 CLIENT_VERSION = "2.6.5"
 UPDATE_URL = "https://opencode.ai/update/api/latest/cli/npm"
 UPDATE_EVERY_S = 6 * 60 * 60
-# OpenCode's ids: 12 hex of a millisecond timestamp plus a per-ms counter
-# (bit-inverted for a session, so newer sorts first), then 14 random base62.
-# The tier checks the counter is small and 403s an id that only looks similar.
-ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-_STAMP = {"ms": 0, "n": 0}
+# Re-ask the updater this soon after a refusal: a release that changed the
+# identity answers 403/429 until the version follows it.
+REFUSAL_REFRESH_S = 10 * 60
+# After the updater could not be reached: ask again this soon, not in ten minutes
+FAILED_REFRESH_S = 30
 # Names the tier refuses outright whatever their description. Sent under other
 # words of the same meaning.
 _REFUSED_SUBSTRING = ("terminal", "run_code")
@@ -71,6 +85,11 @@ HAS_ENV = re.compile(r"<env>\r?\n {2}Working directory: [^\n]*\n[\s\S]*?</env>")
 _STATED = [re.compile(r"<cwd>\s*((?:~?/|[A-Za-z]:[\\/]|\\\\)[^\s`'\"<>]*)\s*</cwd>"),
            re.compile(r"working directory(?: is)?:?\s+`?((?:~?/|[A-Za-z]:[\\/]|\\\\)[^\s`'\"<>]*)", re.I)]
 _FREE_SUFFIX = re.compile(r"-free$", re.I)
+
+# OpenCode's ids (identifier.ts): 12 hex of a millisecond timestamp plus a
+# per-ms counter, then 14 random base62.
+ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+_STAMP = {"ms": 0, "n": 0}
 
 
 def _price(cost: dict, side: str) -> float | None:
@@ -126,7 +145,12 @@ async def sse_frames(text: str):
 
 
 def opencode_id(prefix: str, descending: bool) -> str:
-    """An id the way OpenCode makes one."""
+    """An id the way OpenCode makes one: ``"ses_" + descending()`` (schema/src/
+    session-id.ts), i.e. 12 hex of a millisecond timestamp plus a per-ms
+    counter, bit-inverted so newer sorts first, then 14 random base62 — 30
+    characters in all (identifier.ts: ``length = 26``). The ``^ses_[0-9a-f]{64}$``
+    test in model-request.ts only strips the prefix from a cache key when an
+    id happens to have that shape; it is not the id's format."""
     now = int(time.time() * 1000)
     if now != _STAMP["ms"]:
         _STAMP["ms"] = now
@@ -198,6 +222,9 @@ class OpenCode:
         self.directory = directory or "/root"
         self.version = CLIENT_VERSION
         self._version_at = 0.0
+        self._refresh_failed_at = 0.0               # when the updater last failed
+        self._refreshing = False                    # an ask is in flight
+        self._refresh_task = None                   # the in-flight ask, shared with waiters
         self._models: list[dict] = []
         self._fetched_at = 0.0
         self._limited_until = 0.0
@@ -211,10 +238,24 @@ class OpenCode:
         # once, until it is known whether the OTHER exits refuse in the same
         # minute (a request-shape fault) or not (an ordinary spent address)
         self._pending: list[tuple[str, int, float]] = []
-        self._refusals: deque[float] = deque(maxlen=64)
+        # exit address -> when it last refused, inside the current minute. One
+        # entry per ADDRESS: the guard asks "did every address that could answer
+        # refuse?", so a repeat of one address must not count as another.
+        self._refusals: dict[str, float] = {}
+        # how many exits could answer when the current refusal window opened;
+        # 0 = no window yet
+        self._window_asked = 0
         self._was_shape_fault = False
         # one project id for the process: the tier reads it as one project
         self.project = project_id(self.directory)
+        # which body shape is sent: "lean" (the agent's own prompt, the env
+        # block, and one tool named `read`) or "full" (the captured desktop
+        # prompt and twelve tools). Starts lean; the first refusal moves it to
+        # full, and the first success locks the shape in.
+        # shortcut: the choice is per process, not persisted. <when to upgrade:
+        # once a live test settles which shape the gate takes, keep only that>
+        self._shape = "lean"
+        self._shape_locked = False
 
     # ---- addressing -------------------------------------------------------- #
     @property
@@ -259,18 +300,61 @@ class OpenCode:
         """`opencode/big-pickle` -> `big-pickle`."""
         return model[len(PREFIX):] if self.is_opencode(model) else model
 
-    async def refresh_version(self, http) -> None:
-        """Ask OpenCode's own updater; keep the current value when it fails."""
-        if time.time() - self._version_at < UPDATE_EVERY_S:
-            return
-        self._version_at = time.time()
+    async def refresh_version(self, http, force: bool = False) -> bool:
+        """Ask OpenCode's own updater; keep the current value when it fails.
+        Asked every UPDATE_EVERY_S, or sooner after a refusal (``force``).
+        Returns True when the version changed. A failed call leaves the
+        cadence timestamp alone and marks the failure time instead, so a
+        refusal soon after is neither locked out for ten minutes nor free to
+        re-ask on every request (see refresh_after_refusal)."""
+        if not force and time.time() - self._version_at < UPDATE_EVERY_S:
+            return False
+        if time.time() - self._refresh_failed_at < FAILED_REFRESH_S:
+            return False                              # the updater was just down
         try:
             r = await http.get(UPDATE_URL, timeout=15)
             found = str(r.json().get("version") or "")
         except Exception:
-            return
-        if re.fullmatch(r"\d+\.\d+\.\d+", found):
-            self.version = found
+            self._refresh_failed_at = time.time()
+            return False
+        if not re.fullmatch(r"\d+\.\d+\.\d+", found):
+            self._refresh_failed_at = time.time()
+            return False
+        self._version_at = time.time()
+        changed = found != self.version
+        self.version = found
+        return changed
+
+    async def refresh_after_refusal(self, http) -> bool:
+        """A 403/429 was answered: re-ask the updater for the version now, since
+        a new release may have changed the identity. At most once per
+        REFUSAL_REFRESH_S, and only when there is an http client to ask with.
+        Returns True when the version changed, so the route can send once more
+        with the new User-Agent before it records anything.
+        After a FAILED ask it waits FAILED_REFRESH_S, not ten minutes and not
+        nothing: one timestamp cannot serve both windows, so the failure has
+        its own. A call already in flight is shared, not repeated."""
+        if http is None:
+            return False
+        if time.time() - self._refresh_failed_at < FAILED_REFRESH_S:
+            return False
+        if time.time() - self._version_at < REFUSAL_REFRESH_S:
+            return False
+        if self._refreshing:
+            # Another request is asking the same thing. Wait for ITS answer:
+            # returning False here would tell the caller "no new version",
+            # and it would record a spend or give up on a stale identity that
+            # the answer was about to replace (round 3, four reviewers).
+            return await self._refresh_task
+        self._refreshing = True
+        self._refresh_task = asyncio.ensure_future(self.refresh_version(http, force=True))
+        try:
+            return await self._refresh_task
+        except Exception:
+            return False                             # the cadence loop retries later
+        finally:
+            self._refreshing = False
+            self._refresh_task = None
 
     # ---- catalog ----------------------------------------------------------- #
     @property
@@ -329,6 +413,7 @@ class OpenCode:
         for ip, p, t in [x for x in self._pending if now - x[2] > 60]:
             self._pending.remove((ip, p, t))
             self._spend(ip, p)
+            self._refusals.pop(ip, None)      # spent: no longer evidence
 
     def note_limit(self, exit_ip: str | None = None, retry_after_s: int | None = None) -> None:
         """Spend the exit. The tier sends `retry-after` (~3600-4300 s, a rolling
@@ -342,22 +427,57 @@ class OpenCode:
             # request is what changed, and spending them would park good exits
             # for an hour behind a body-shape regression.
             now = time.time()
-            total = self.exits.counts()["total"]
-            if total < 2:
-                self._spend(exit_ip, pause)          # no second address to compare against
+            # Contrast for this refusal: did ANOTHER address refuse recently
+            # (a hold that is still pending, or a refusal from the last
+            # window)? That is the evidence a shape fault needs. It is read
+            # from the refusals, not from the pool's readiness: an exit whose
+            # hold has just been settled is spent and so "not ready", but its
+            # refusal is still what makes this one comparable.
+            others_held = {ip for ip, _, _ in self._pending if ip != exit_ip}
+            others_refused = {ip for ip, t in self._refusals.items()
+                              if ip != exit_ip and now - t <= 90}
+            contrast = len(others_held | others_refused)
+            # Keep only refusals that are still evidence: inside the window,
+            # and from an address that is still ready. An address this object
+            # spent or downed since (settle, note_down) is removed there, and
+            # one the pool dropped on its own is caught by the ready count.
+            self._refusals = {ip: t for ip, t in self._refusals.items() if now - t <= 60}
+            # A window opens on a refusal with no live refusals before it.
+            # Expired holds are settled first, so they are not counted as
+            # askable (round 3: an exit whose hold had just aged out kept the
+            # denominator one too high and a real fault fell short). Mid-window
+            # the snapshot is kept: settling two holds must not turn the third
+            # refusal into "the only address".
+            if not self._refusals:
+                self._settle()                      # expired holds first: they are not askable
+                self._window_asked = self.exits.counts()["ready"]
+            self._refusals[exit_ip] = now
+            asked = max(self._window_asked, len(self._refusals))
+            if contrast < 1 and self._other_ready(exit_ip) < 1:
+                # One exit gives no contrast, so a shape fault cannot be told
+                # from a spent address here. The route covers the shape case on
+                # its own: its first refusal switches body shape before this
+                # is ever reached. So this is an ordinary spend.
+                self._refusals.pop(exit_ip, None)   # a lone refusal is not evidence
+                self._spend(exit_ip, pause)
                 return
-            self._refusals.append(now)
+            self._settle()                          # holds older than the window are ordinary spends
             self._pending.append((exit_ip, pause, now))
-            self._settle()
-            if sum(1 for t in self._refusals if now - t <= 60) >= total:
+            # every address that could answer refused inside one minute
+            # A fault needs at least two addresses refusing in one window: a
+            # window that has just opened has one refusal and nothing to
+            # compare it with, whatever `ready` has shrunk to.
+            if len(self._refusals) >= 2 and len(self._refusals) >= asked:
                 if not self._was_shape_fault:
                     self._was_shape_fault = True
                     self._emit("opencode_shape_fault", "error",
-                               f"all {total} OpenCode exits refused within one minute: "
+                               f"all {asked} ready OpenCode exits refused within one minute: "
                                "that is the request shape, not the exits (likeness or TLS). "
                                "Exits are not being spent; check the captured assets.")
                 self._pending.clear()               # the holds are released, not spent
+                self._window_asked = 0              # the window is decided
                 return
+
         else:
             self._limited_until = time.time() + pause
             if not self._was_all_spent:
@@ -366,21 +486,77 @@ class OpenCode:
                            "OpenCode's free allowance for this address is spent; "
                            f"next retry in {int(pause + 59) // 60} min")
 
+    def _other_ready(self, exit_ip: str) -> int:
+        """How many exits besides `exit_ip` could answer now. Pools that can
+        say so exactly do (kilo.ExitPool, VpnExitAdapter); any other pool is
+        read through counts()."""
+        other = getattr(self.exits, "other_ready", None)
+        if other is not None:
+            return other(exit_ip)
+        counts = self.exits.counts()
+        return max(0, counts.get("ready", 0) - 1)
+
     def _spend(self, exit_ip: str, pause: int) -> None:
         """Commit one refusal as a spent address, and say so when that was the last."""
         self.exits.note_spent(exit_ip, pause)
+        self._refusals.pop(exit_ip, None)
         if self.exits.counts()["ready"] == 0 and not self._was_all_spent:
             self._was_all_spent = True
             self._emit("opencode_allowance", "error",
                        "OpenCode's free allowance is spent on every exit; "
                        f"next retry in {self.exits.next_free_in() // 60} min")
 
-    def note_success(self, exit_ip: str | None = None) -> None:
+    def note_down(self, exit_ip: str | None) -> None:
+        """The exit failed to connect. It also stops being evidence for the
+        shape-fault guard: an address that cannot answer any more says nothing
+        about whether the request is at fault."""
+        if exit_ip:
+            self._refusals.pop(exit_ip, None)
+            for held in [x for x in self._pending if x[0] == exit_ip]:
+                self._pending.remove(held)
+            # the exit leaves the window's askable set: a down exit cannot
+            # refuse again, so keeping it in the denominator would make every
+            # remaining refusal fall short of "all ready exits refused"
+            self._window_asked = max(0, self._window_asked - 1)
+        if self.exits is not None:
+            self.exits.note_down(exit_ip)
+
+    def fall_back_shape(self) -> bool:
+        """Move the OBJECT onto the full body, once, while no shape has been
+        answered. The route itself does not use this (it names the shape per
+        turn through fall_back_from / prepare); it is for callers with no
+        request in flight that want the desktop body sent from now on, and it
+        is what makes a second call False: the object has already moved."""
+        if self._shape_locked or self._shape == "full":
+            return False
+        self._shape = "full"
+        return True
+
+    def fall_back_from(self, sent: str) -> bool:
+        """Whether THIS request, sent in shape `sent`, should now be sent once
+        more in the other shape. Until a shape has been answered 200 the object
+        does not choose: every request tries lean and then full on its own, so
+        a refusal of both on a spent address never strands the process on one
+        shape (review finding, raised in both rounds). `self._shape` is set by
+        note_success alone."""
+        # the one-way move is lean -> full: the captured desktop body is the
+        # fallback, never the other way round
+        return not self._shape_locked and sent == "lean"
+
+    def note_success(self, exit_ip: str | None = None, shape: str | None = None) -> None:
+        # lock the shape that was SENT and answered, which under concurrency
+        # need not be the object's current one
+        if not self._shape_locked:
+            # one lock: a later success on the other shape (both answered) does
+            # not re-point the object (review finding)
+            self._shape = shape or self._shape
+            self._shape_locked = True
         self._limited_until = 0.0
         self._refusals.clear()
         # an answer came through, so the held refusals were real spent addresses
         for ip, p, _ in self._pending:
-            self._spend(ip, p)
+            if ip != exit_ip:               # the exit that answered is not spent
+                self._spend(ip, p)
         self._pending.clear()
         if self._was_shape_fault:
             self._was_shape_fault = False
@@ -401,22 +577,33 @@ class OpenCode:
 
     # ---- identity ---------------------------------------------------------- #
     def headers(self, session: str | None = None) -> dict[str, str]:
-        """One request's headers, in OpenCode's own order and spelled its way."""
+        """One request's headers, in the order OpenCode's own code adds them
+        (2.6.7): the session headers (model-request.ts), then User-Agent,
+        project and client (the provider hook), then authorization
+        (ai/src/route/send.ts applies auth last over the request headers), and
+        content-type last of all (protocols/shared.ts). `x-session-id` is
+        spelled lower-case as in the captured desktop request; HTTP header
+        names are case-insensitive."""
+        # shortcut: this order is read from the source that builds the request,
+        # not from a wire capture of the CLI. <when to upgrade: capture the real
+        # CLI's byte order once and align>
+        # descending, as OpenCode mints a session id: the counter is bit-inverted
+        # so newer sorts first, which is why a real id's hex part ends in ffd/ffe
         session = session or opencode_id("ses", True)
         trace = secrets.token_hex(16)
         span = secrets.token_hex(8)
         h = {
-            "authorization": "Bearer " + (self.cfg.api_key or "public"),
-            "content-type": "application/json",
-            "user-agent": self.ua,
-            "b3": f"{trace}-{span}-1-{secrets.token_hex(8)}",
-            "traceparent": f"00-{trace}-{span}-01",
-            "x-opencode-client": "cli",
-            "x-opencode-project": self.project,
-            "x-opencode-session": session,
             "x-opencode-session-id": session,
             "x-session-affinity": session,
             "x-session-id": session,
+            "x-opencode-session": session,
+            "user-agent": self.ua,
+            "x-opencode-project": self.project,
+            "x-opencode-client": "cli",
+            "authorization": "Bearer " + (self.cfg.api_key or "public"),
+            "b3": f"{trace}-{span}-1-{secrets.token_hex(8)}",
+            "traceparent": f"00-{trace}-{span}-01",
+            "content-type": "application/json",
         }
         return h
 
@@ -434,38 +621,94 @@ class OpenCode:
         forms, and the original asset must never be mutated."""
         return json.loads(json.dumps(OPENCODE_TOOLS))
 
+    @staticmethod
+    def read_tool() -> list[dict]:
+        """The lean shape's one tool, copied per request like core_tools()."""
+        return json.loads(json.dumps([_READ_TOOL]))
+
     # ---- request preparation ---------------------------------------------- #
-    def prepare(self, model: str, body: dict) -> tuple[str, dict, Any]:
-        """(upstream model, upstream body, exit)."""
+    def prepare(self, model: str, body: dict, shape: str | None = None,
+                tried: set | None = None) -> tuple[str, dict, Any]:
+        """(upstream model, upstream body, exit). Never writes into the caller's
+        body: a retry builds from the original again, so a shape fallback sends
+        the real other shape and tool names are not hashed twice."""
         upstream_model = self.upstream_id(model)
         out = {k: v for k, v in body.items() if not k.startswith("_")}
+        out["messages"] = json.loads(json.dumps(out.get("messages") or []))
+        out["tools"] = json.loads(json.dumps(out.get("tools") or []))
         out["model"] = upstream_model
         out["stream"] = True                     # the tier wants a stream, always
         out["stream_options"] = {**(out.get("stream_options") or {}), "include_usage": True}
         out.setdefault("max_completion_tokens", 32000)
-        tools = [t for t in (out.get("tools") or []) if isinstance(t, dict)]
+        client_tools = [t for t in (out.get("tools") or []) if isinstance(t, dict)]
+        # The client's own tools never reach the tier as native tools: it
+        # refuses some names outright and the model's calls used to come back
+        # renamed. With the bridge (the default) they are described in the
+        # system prompt and calls are parsed back with the client's real
+        # names; without it they go under renamed forms, as before.
+        bridge_specs = extract_tools(client_tools) if self.cfg.tool_bridge else []
+        bridge_choice = out.get("tool_choice")
+        tools = [] if self.cfg.tool_bridge else list(client_tools)
         for t in tools:
             fn = t.get("function") or {}
             if fn.get("name"):
                 fn["name"] = self.tool_name(fn["name"])
             if not fn.get("parameters"):
                 fn["parameters"] = {"type": "object", "properties": {}}
-        out["tools"] = self.core_tools() + tools
+        # Which tools to send: the lean shape's one named `read`, or the full
+        # desktop capture (see self._shape).
+        # The route names the shape for each turn (lean first, then full as the
+        # fallback, then the same shape on a fresh session). Without a name,
+        # the object's own is used: the answered shape once locked, else
+        # whatever it holds while unlocked ("lean", or "full" after
+        # fall_back_shape() moved it).
+        if shape not in ("lean", "full"):
+            shape = self._shape
+        lean = shape == "lean"
+        out["tools"] = (self.read_tool() if lean else self.core_tools()) + tools
         msgs = list(out.get("messages") or [])
-        # OpenCode's prompt first, then the agent's own, then the env block:
-        # one system message, as the desktop sends it. An agent prompt that
-        # already carries an <env> block is left exactly as it is.
+        # The agent's own prompt, then the env block: one system message. In
+        # the lean shape that is the whole system prompt (measured 2026-10-25:
+        # the trigger is an <env> block with a `Working directory:` line, not
+        # prompt length). An agent prompt that already carries an <env> block
+        # is left exactly as it is.
         block = _env_block(_stated_directory(msgs) or self.directory)
         first = next((m for m in msgs if isinstance(m, dict) and m.get("role") == "system"), None)
         if first is None or not HAS_ENV.search(_text_of(first.get("content"))):
             own = _text_of(first.get("content")) if first is not None else ""
-            content = "\n\n".join(p for p in (OPENCODE_SYSTEM, own, block) if p)
+            content = "\n\n".join(p for p in (() if lean else (OPENCODE_SYSTEM,)) + (own, block) if p)
             if first is not None:
                 first["content"] = content
             else:
                 msgs.insert(0, {"role": "system", "content": content})
-        out["messages"] = msgs
-        exit_ = self.exits.pick() if self.rotate else None
+        # The bridge's instructions ride on the system message, appended after
+        # everything else has been assembled there.
+        instructions = build_instructions(bridge_specs, bridge_choice)
+        if instructions and msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
+            msgs[0]["content"] = _text_of(msgs[0].get("content")) + "\n" + instructions
+        out["messages"] = render_history(msgs, {s.name for s in bridge_specs})
+        # the names the client offered, out of band: the route parses the
+        # reply with them (a `_` key is never sent upstream)
+        out["_bridge"] = [s.name for s in bridge_specs] or None
+        # the shape THIS body was built with, carried out of band (a `_` key is
+        # never sent upstream). The route hands it back to note_success, so a
+        # concurrent request cannot lock a shape that was never answered.
+        out["_shape"] = shape
+        if self.rotate:
+            # An exit that already refused THIS SHAPE in this request is not
+            # offered again for it. `tried` holds (address, shape) pairs, so an
+            # exit that refused the lean body is still offered for the full one
+            # (round 3, five reviewers: a per-exit set blocked the fallback on
+            # the live adapter). Only pools that accept the set are given it
+            # (VpnExitAdapter); kilo's manifest pool rotates on its own LRU.
+            refused = {ip for ip, s in (tried or ()) if s == shape}
+            try:
+                exit_ = self.exits.pick(refused) if refused else self.exits.pick()
+            except TypeError:
+                # an older pool whose pick() takes no argument
+                exit_ = self.exits.pick()
+        else:
+            exit_ = None
         return upstream_model, out, exit_
 
     # ---- transport --------------------------------------------------------- #
@@ -500,6 +743,7 @@ class OpenCode:
                 "rotate_exits": bool(self.cfg.rotate_exits),
                 "limited_for_s": self.limited(), "exits": ex, "source": self.source,
                 "shape_fault": self._was_shape_fault,
+                "shape": self._shape,
                 "holds": len(self._pending),
                 "models": [{"id": PREFIX + m["id"]} for m in self._models],
                 "recent": list(self._recent)[-50:]}

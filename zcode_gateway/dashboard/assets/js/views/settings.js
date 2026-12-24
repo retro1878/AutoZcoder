@@ -47,6 +47,8 @@ const SECTIONS = [
       "Only used when rotating. Needs a restart. The scraped pool is refused by OpenCode; the generator's own tunnels are the ones worth trying."],
     ["opencode.exit_spent_s", "int", "An exit rests after OpenCode's limit",
       "How long an exit that answered 429 is left alone before it is tried again, unless the server names a longer wait.", { unit: "s", min: 60 }],
+    ["opencode.tool_bridge", "bool", "Pass the client's tools through the prompt",
+      "The free tier reads tools by name, so your client's own tools are described in the system prompt and the model's calls come back under the names your client gave. Off sends them renamed, and the calls then come back under names your client does not know. Applies immediately. Turn off only if requests with tools start being refused."],
     ["opencode.api_key", "text", "OpenCode API key",
       "Optional. Leave blank for the free tier, which needs no key.", { secret: true }],
     ["opencode.base_url", "text", "OpenCode inference URL",
