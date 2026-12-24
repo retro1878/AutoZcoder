@@ -179,6 +179,8 @@ class VpnExitAdapter:
         self._renew_hook = None             # injected scheduler; defaults to pool.renew
         self._renew_in_flight = 0           # cap: at most one background renew at a time
         self._renew_next = 0.0              # global min interval between renews (seconds)
+        self._rr = 0                        # round-robin over a region's tunnels
+        self._refused_region: dict[str, str] = {}   # address -> the region it was refused in
 
     def set_renew_hook(self, hook) -> None:
         """Testing seam: replace the background renew callable."""
@@ -225,15 +227,52 @@ class VpnExitAdapter:
         return out
 
     def pick(self, tried=None):
-        """The first live exit whose address was not tried in this request.
-        `tried` is a set of addresses (View.ip); it keeps a request that was
-        refused on one exit from being sent to that same exit again, which is
-        what happened while this always returned live[0]."""
+        """The next untried location's exit: prefer a live exit whose REGION
+        was not tried in this request, so a refusal on one region moves the
+        request to the next region's tunnel at once; an already-tried
+        region is only reached as a fallback when no untried region is left.
+        `tried` is a set of addresses (View.ip); the refused addresses are
+        mapped back to their regions through the pool's exits."""
         tried = tried or set()
         with self._lock:
             now = time.time()
-            live = [v for v in self._live(now) if v.ip not in tried]
-            return live[0] if live else None
+            live = self._live(now)
+            pool = self.pool
+            exits = pool.ready() if pool is not None else []
+            if not tried:
+                # a new request: the route builds a fresh `tried` per request,
+                # and its first pick is empty, so the mapping never outlives
+                # the request it belongs to
+                self._refused_region.clear()
+            # the location refused in this request. A tunnel that was renewed
+            # meanwhile comes back under a NEW address, so the refused address
+            # alone would let the same location be tried twice in one request;
+            # the region is remembered for as long as the address is tried.
+            for ip in tried:
+                r = self._refused_region.get(ip)
+                if r is None:
+                    r = next((x.region for x in exits
+                              if x.exit_ip == ip or x.region == ip), "")
+                    self._refused_region[ip] = r
+            refused_regions = {r for r in (self._refused_region.get(ip, "")
+                                            for ip in tried) if r}
+            # an exit whose address is not learned yet (exit_ip == "") is
+            # never pickable: there is no address to park or to key a spend on
+            known = {x.region for x in exits if x.exit_ip}
+            cands = [v for v in live if v.ip not in tried and v.region in known]
+            free = [v for v in cands if v.region not in refused_regions]
+            seq = free if free else cands
+            if not seq:
+                return None
+            for v in seq:
+                self._refused_region.setdefault(v.ip, v.region)
+            # first untried region in live order; within it, round-robin so
+            # two tunnels in one region do not always resolve to the first
+            region = seq[0].region
+            tunnels = [v for v in seq if v.region == region]
+            chosen = tunnels[self._rr % len(tunnels)]
+            self._rr += 1
+            return chosen
 
     def note_spent(self, key: str, pause_s: int | None = None, renew: bool = True) -> None:
         with self._lock:
