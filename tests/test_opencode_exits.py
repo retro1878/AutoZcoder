@@ -238,3 +238,155 @@ def test_counts_do_not_treat_a_departed_spent_address_as_a_spent_exit():
     assert a.counts() == {"total": 2, "ready": 2, "spent": 0, "down": 0}
     a.note_spent("1.2.3.4", 600)                  # a live one
     assert a.counts() == {"total": 2, "ready": 1, "spent": 1, "down": 0}
+
+
+# ---- background renew (Step C) ------------------------------------------- #
+
+class RenewPool:
+    """A pool whose regions can be renewed through the adapter's renew_hook."""
+    def __init__(self, exits):
+        self._exits = {e.region: e for e in exits}
+
+    def ready(self):
+        return [e for e in self._exits.values() if e.state == "ready"]
+
+
+def _wait_for(cond, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if cond():
+            return True
+        time.sleep(0.005)
+    return False
+
+
+def test_spent_exit_triggers_exactly_one_renew_for_its_region():
+    pool = RenewPool([_exit("GB", "1.2.3.4"), _exit("DE", "5.6.7.8")])
+    gen = Gen(pool)
+    a = _adapter(lambda: gen, "psiphon")
+    calls = []
+    def hook(region):
+        calls.append(region)
+        for e in pool._exits.values():
+            if e.region == region:
+                e.exit_ip = "9.9.9.9"            # fresh address after renew
+    a.set_renew_hook(hook)
+    first = a.pick()
+    assert first.ip == "1.2.3.4"
+    a.note_spent(first.ip)
+    assert _wait_for(lambda: len(calls) == 1 and a.counts()["ready"] == 2)
+    assert calls == ["GB"]                        # one renew, for GB only
+    assert a.pick().ip == "9.9.9.9"               # fresh exit eligible at once
+    assert len(calls) == 1
+    a.close()
+
+
+def test_three_spends_on_same_region_still_one_renew():
+    pool = RenewPool([_exit("GB", "1.2.3.4"), _exit("DE", "5.6.7.8")])
+    gen = Gen(pool)
+    a = _adapter(lambda: gen, "psiphon")
+    calls = []
+    def hook(region):
+        calls.append(region)
+        for e in pool._exits.values():
+            if e.region == region:
+                e.exit_ip = "9.9.9.9"
+    a.set_renew_hook(hook)
+    first = a.pick()
+    a.note_spent(first.ip)                        # 429 #1
+    a.note_spent(first.ip)                        # 429 #2, same region
+    a.note_spent(first.ip)                        # 429 #3, same region
+    assert _wait_for(lambda: len(calls) == 1)
+    assert calls == ["GB"]                        # burst renews once, not three times
+    assert _wait_for(lambda: a.counts()["ready"] == 2)
+    # a re-spend within the 20 s global interval must not renew again
+    a.note_spent("9.9.9.9")
+    time.sleep(0.2)
+    assert calls == ["GB"]
+    a.close()
+
+
+def test_cap_holds_when_many_regions_spent_at_once():
+    pool = RenewPool([_exit("GB", "1.0.0.1"), _exit("DE", "2.0.0.2"),
+                      _exit("FR", "3.0.0.3"), _exit("IT", "4.0.0.4"),
+                      _exit("ES", "5.0.0.5")])
+    gen = Gen(pool)
+    a = _adapter(lambda: gen, "psiphon")
+    calls = []
+    blocker = threading.Event()
+    def hook(region):
+        calls.append(region)
+        blocker.wait()                            # hold the renew in flight
+        blocker.set()
+        for e in pool._exits.values():
+            if e.region == region:
+                e.exit_ip = "9.9.9.9"
+    a.set_renew_hook(hook)
+    for e in pool._exits.values():                # five regions spent near-simultaneously
+        a.note_spent(e.exit_ip)
+    assert _wait_for(lambda: len(calls) == 1)
+    assert calls == ["GB"]                        # cap = 1: only the first renews
+    blocker.set()
+    _wait_for(lambda: a.counts()["ready"] == 1)   # GB fresh, the other four still parked
+    assert len(calls) == 1
+    a.close()
+
+
+def test_renew_returning_the_same_address_leaves_it_spent():
+    pool = RenewPool([_exit("GB", "1.2.3.4"), _exit("DE", "5.6.7.8")])
+    gen = Gen(pool)
+    a = _adapter(lambda: gen, "psiphon")
+    calls = []
+    def hook(region):
+        calls.append(region)                      # same address: nothing changes
+    a.set_renew_hook(hook)
+    first = a.pick()
+    assert first.ip == "1.2.3.4"
+    a.note_spent(first.ip)
+    assert _wait_for(lambda: len(calls) == 1)
+    assert calls == ["GB"]
+    assert a.pick().ip == "5.6.7.8"               # GB still parked, DE answers
+    assert a.counts() == {"total": 2, "ready": 1, "spent": 1, "down": 0}
+    assert len(calls) == 1                        # no renew loop
+    a.close()
+
+
+def test_counts_stay_consistent_while_renew_is_in_flight():
+    pool = RenewPool([_exit("GB", "1.2.3.4"), _exit("DE", "5.6.7.8")])
+    gen = Gen(pool)
+    a = _adapter(lambda: gen, "psiphon")
+    blocker = threading.Event()
+    calls = []
+    def hook(region):
+        calls.append(region)
+        blocker.wait()                            # hold the renew in flight
+        blocker.set()
+        for e in pool._exits.values():
+            if e.region == region:
+                e.exit_ip = "9.9.9.9"
+    a.set_renew_hook(hook)
+    first = a.pick()
+    a.note_spent(first.ip)
+    assert _wait_for(lambda: len(calls) == 1)
+    # renew in flight (blocked): counts() and pick() agree, no deadlock
+    assert a.counts() == {"total": 2, "ready": 1, "spent": 1, "down": 0}
+    assert a.pick().ip == "5.6.7.8"
+    blocker.set()                                 # release the renew
+    _wait_for(lambda: a.counts()["ready"] == 2)
+    assert len(calls) == 1
+    a.close()
+
+
+def test_note_down_does_not_trigger_renew():
+    pool = RenewPool([_exit("GB", "1.2.3.4"), _exit("DE", "5.6.7.8")])
+    gen = Gen(pool)
+    a = _adapter(lambda: gen, "psiphon")
+    calls = []
+    def hook(region):
+        calls.append(region)
+    a.set_renew_hook(hook)
+    a.note_down("1.2.3.4")                        # connect error: 300 s park, no renew
+    time.sleep(0.2)
+    assert calls == []                            # only note_limit (allowance 429) renews
+    assert 0 < a.next_free_in() <= 300
+    a.close()
