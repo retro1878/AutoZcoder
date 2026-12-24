@@ -110,6 +110,45 @@ def test_a_block_that_is_not_a_call_comes_back_as_written_with_its_tags():
     assert r == [("text", "<tool_call>just words</tool_call>")]
 
 
+# ---- found by review (2026-12-24) ------------------------------------------ #
+
+def _calls(r):
+    return [(k, (v.name, v.arguments) if k == "call" else v) for k, v in r]
+
+
+def test_a_flattened_tag_with_the_json_on_the_same_line_is_a_call():
+    """A model that puts the tag and the JSON on one line writes
+    `<tool_call {json}`: the JSON is the body, not an attribute list."""
+    want = [("call", ("Bash", "{}"))]
+    assert _calls(run(['<tool_call {"name": "Bash", "arguments": {}}</tool_call>'])) == want
+    assert _calls(run(['<tool_call {"name": ', '"Bash", "arguments": {}}</tool_call>'])) == want
+
+
+def test_an_attribute_list_split_across_chunks_does_not_leak():
+    r = run(['<tool_call foo="bar', ' ">{"name": "Bash", "arguments": {}}</tool_call>', "after"])
+    assert _calls(r) == [("call", ("Bash", "{}")), ("text", "after")]
+
+
+def test_prose_mentioning_the_tag_comes_back_verbatim():
+    assert "".join(v for k, v in run(["see <tool_call ", "here for details"]) if k == "text") \
+        == "see <tool_call here for details"
+    assert run(["see <tool_call here for details</tool_call> done"]) == [
+        ("text", "see <tool_call here for details</tool_call> done")]
+
+
+def test_a_stream_ending_in_done_without_a_finish_frame_gets_exactly_one():
+    """The [DONE] branch emits its own finish frame; it must count as the
+    finish, or a second one lands after [DONE]."""
+    body = "data: " + json.dumps({"id": "c", "object": "chat.completion.chunk", "model": "m",
+                                  "choices": [{"index": 0, "delta": {"content": "hi"},
+                                               "finish_reason": None}]}) + "\n\n" + "data: [DONE]\n\n"
+    out = rewrite_stream(body, NAMES, True)
+    finishes = [line for line in out.splitlines()
+                if line.startswith("data: ") and '"finish_reason": "stop"' in line]
+    assert len(finishes) == 1
+    assert out.rstrip().endswith("data: [DONE]")            # [DONE] stays last
+
+
 # ---- the stream rewrite ---------------------------------------------------- #
 
 def test_the_upstream_stream_is_rewritten_into_openai_tool_calls():

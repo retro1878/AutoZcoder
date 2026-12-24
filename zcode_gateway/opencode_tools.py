@@ -25,7 +25,11 @@ from typing import Any
 
 OPEN_TAG = "<tool_call>"
 CLOSE_TAG = "</tool_call>"
-_OPEN_RE = re.compile(r"<tool_call(?:\s[^>]*)?>", re.IGNORECASE)
+_OPEN_RE = re.compile(r"<tool_call(?:\s[^<>]*)?>", re.IGNORECASE)
+# the flattened form: "<tool_call {json}" with no ">" after the tag name. A
+# model that puts the tag and the JSON on one line writes this. The JSON is
+# the body, so the tag ends where the body begins.
+_OPEN_FLAT_RE = re.compile(r"<tool_call[ \t]+(?=\{)", re.IGNORECASE)
 _CLOSE_RE = re.compile(r"</tool_call\s*>", re.IGNORECASE)
 _FENCE_RE = re.compile(r"^```(?:json|xml|tool_call)?\s*\n?(.*?)\n?\s*```$", re.DOTALL | re.IGNORECASE)
 # the model inventing the RESULT of a call it just made: a stop, not text.
@@ -249,8 +253,19 @@ class ToolCallParser:
                 continue
             open_ = _OPEN_RE.search(self._buf)
             if open_ is None:
+                flat = _OPEN_FLAT_RE.search(self._buf)
+                if flat is not None:
+                    # the flattened tag: the body starts right after the
+                    # whitespace, and runs to the real closing tag
+                    before = self._buf[:flat.start()]
+                    self._buf = self._buf[flat.end():]
+                    events.extend(self._text(before))
+                    self._in_tag = True
+                    self._raw_open = OPEN_TAG
+                    self._body = ""
+                    continue
                 # emit everything except a tail that could be a tag's start
-                keep = _partial_suffix(self._buf, OPEN_TAG)
+                keep = _open_hold(self._buf)
                 emit, self._buf = self._buf[:len(self._buf) - keep], self._buf[len(self._buf) - keep:]
                 events.extend(self._text(emit))
                 return events
@@ -318,6 +333,23 @@ def _partial_suffix(text: str, tag: str) -> int:
         if tag.startswith(low[-n:]):
             return n
     return 0
+
+
+def _open_hold(text: str) -> int:
+    """Hold-back for an in-progress OPEN tag: the literal `<tool_call>` prefix,
+    plus `<tool_call` followed by whitespace (an attribute list is arriving).
+    Mirrors `_OPEN_RE`'s grammar, which the literal check alone misses."""
+    keep = _partial_suffix(text, OPEN_TAG)
+    low = text.lower()
+    idx = low.rfind("<tool_call")
+    # "<tool_call" with whitespace right after it and no ">" yet: an attribute
+    # list is arriving, so the whole thing is an in-progress tag. A "{" or
+    # newline-less JSON start counts too: a model that flattens the tag onto
+    # one line writes "<tool_call {json}".
+    after = idx + len(OPEN_TAG) - 1            # the character after "<tool_call"
+    if idx != -1 and len(text) > after and text[after].isspace() and ">" not in text[idx:]:
+        keep = max(keep, len(text) - idx)
+    return keep
 
 
 def render_history(messages: list[dict], allowed: set[str]) -> list[dict]:
@@ -418,6 +450,7 @@ def rewrite_stream(text: str, allowed: set[str], bridged: bool) -> str:
                 # only a call that opens here would need a new one
                 out.append(_frame({"choices": [{"index": 0, "delta": {},
                                                 "finish_reason": "tool_calls" if saw_call else "stop"}]}))
+                finished = True
             out.append("data: [DONE]\n\n")
             continue
         event = value
