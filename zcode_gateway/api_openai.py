@@ -28,9 +28,18 @@ SSE_HEADERS = {
 
 
 def _error_response(status: int, code: str, message: str,
-                    extra: dict | None = None) -> JSONResponse:
+                    extra: dict | None = None,
+                    headers: dict[str, str] | None = None) -> JSONResponse:
+    """JSON error response. A `retry_after` in `extra` is also sent as the
+    Retry-After header: OpenAI-style clients (Microsoft FreeHand among them)
+    retry a 429 only when the header is present — its gate reads the header,
+    not the body — so the body number alone was ignored."""
+    ra = (extra or {}).get("retry_after")
+    if headers is None and ra:
+        headers = {"Retry-After": str(int(ra) + (0 if ra == int(ra) else 1))}
     return JSONResponse(status_code=status,
-                        content=openai_error(status, code, message, extra))
+                        content=openai_error(status, code, message, extra),
+                        headers=headers)
 
 
 def _valid_messages(messages: Any) -> bool:
@@ -257,7 +266,14 @@ async def _opencode_chat(state, body: dict[str, Any], is_disconnected=None):
             rewrite_stream(text, bridge_names, bool(bridge_names)),
             upstream_model, f"chatcmpl-{uuid.uuid4().hex[:24]}"))
     status, code, message = last or (502, "opencode_unavailable", "OpenCode unavailable")
-    extra = {"retry_after": oc.limited()} if oc.limited() else None
+    wait = oc.limited()
+    if status == 429 and not wait:
+        # Rotation: other exits can still answer; this request just used its
+        # tries on spent ones, so limited() is 0 and the 429 had no retry_after
+        # at all. Tell the client when to come back: FreeHand retries a 429
+        # only when Retry-After is present (it reads the header, not the body).
+        wait = 1
+    extra = {"retry_after": wait} if wait else None
     return _error_response(status, code, message, extra)
 
 

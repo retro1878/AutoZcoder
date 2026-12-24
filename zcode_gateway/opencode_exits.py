@@ -176,6 +176,15 @@ class VpnExitAdapter:
         self._spent: dict[str, float] = {}
         self._lock = threading.Lock()
         self._bridges: dict[tuple[str, int], _Bridge] = {}
+        self._renew_hook = None             # injected scheduler; defaults to pool.renew
+        self._renew_in_flight = 0           # cap: at most one background renew at a time
+        self._renew_next = 0.0              # global min interval between renews (seconds)
+        self._rr = 0                        # round-robin over a region's tunnels
+        self._refused_region: dict[str, str] = {}   # address -> the region it was refused in
+
+    def set_renew_hook(self, hook) -> None:
+        """Testing seam: replace the background renew callable."""
+        self._renew_hook = hook
 
     # ---- pool reachability ---------------------------------------------- #
     @property
@@ -218,26 +227,135 @@ class VpnExitAdapter:
         return out
 
     def pick(self, tried=None):
-        """The first live exit whose address was not tried in this request.
-        `tried` is a set of addresses (View.ip); it keeps a request that was
-        refused on one exit from being sent to that same exit again, which is
-        what happened while this always returned live[0]."""
+        """The next untried location's exit: prefer a live exit whose REGION
+        was not tried in this request, so a refusal on one region moves the
+        request to the next region's tunnel at once; an already-tried
+        region is only reached as a fallback when no untried region is left.
+        `tried` is a set of addresses (View.ip); the refused addresses are
+        mapped back to their regions through the pool's exits."""
         tried = tried or set()
         with self._lock:
             now = time.time()
-            live = [v for v in self._live(now) if v.ip not in tried]
-            return live[0] if live else None
+            live = self._live(now)
+            pool = self.pool
+            exits = pool.ready() if pool is not None else []
+            if not tried:
+                # a new request: the route builds a fresh `tried` per request,
+                # and its first pick is empty, so the mapping never outlives
+                # the request it belongs to
+                self._refused_region.clear()
+            # the location refused in this request. A tunnel that was renewed
+            # meanwhile comes back under a NEW address, so the refused address
+            # alone would let the same location be tried twice in one request;
+            # the region is remembered for as long as the address is tried.
+            for ip in tried:
+                r = self._refused_region.get(ip)
+                if r is None:
+                    r = next((x.region for x in exits
+                              if x.exit_ip == ip or x.region == ip), "")
+                    self._refused_region[ip] = r
+            refused_regions = {r for r in (self._refused_region.get(ip, "")
+                                            for ip in tried) if r}
+            # an exit whose address is not learned yet (exit_ip == "") is
+            # never pickable: there is no address to park or to key a spend on
+            known = {x.region for x in exits if x.exit_ip}
+            cands = [v for v in live if v.ip not in tried and v.region in known]
+            free = [v for v in cands if v.region not in refused_regions]
+            seq = free if free else cands
+            if not seq:
+                return None
+            for v in seq:
+                self._refused_region.setdefault(v.ip, v.region)
+            # first untried region in live order; within it, round-robin so
+            # two tunnels in one region do not always resolve to the first
+            region = seq[0].region
+            tunnels = [v for v in seq if v.region == region]
+            chosen = tunnels[self._rr % len(tunnels)]
+            self._rr += 1
+            return chosen
 
-    def note_spent(self, key: str, pause_s: int | None = None) -> None:
+    def note_spent(self, key: str, pause_s: int | None = None, renew: bool = True) -> None:
         with self._lock:
             self._spent[key] = time.time() + (pause_s or self._spend_s)
+            if not renew:
+                return                    # note_down (connect error): never renew
+            self._maybe_renew_locked(key)
 
     def note_down(self, key: str) -> None:
-        self.note_spent(key, 300)
+        self.note_spent(key, 300, renew=False)
 
     def note_ok(self, key: str) -> None:
         with self._lock:
             self._spent.pop(key, None)
+
+    def _region_for_key(self, key: str) -> str | None:
+        """Map a spent key (exit_ip, or the region when exit_ip is empty) to its region."""
+        pool = self.pool
+        if pool is None:
+            return None
+        for x in pool.ready():
+            if (x.exit_ip or x.region) == key:
+                return x.region
+        return None
+
+    def _maybe_renew_locked(self, key: str) -> None:
+        """Start a background renew for the region behind `key`, if allowed.
+        Caller holds self._lock."""
+        if self._attr != "psiphon":
+            return                        # Psiphon only: see task 4 decision
+        region = self._region_for_key(key)
+        if region is None:
+            return
+        now = time.time()
+        if self._renew_in_flight:
+            return                        # cap: a renew is already in flight
+        if now < self._renew_next:
+            return                        # global min interval (20 s) not yet elapsed
+        pool = self.pool
+        if pool is None or len(pool.ready()) <= 1:
+            return                        # never renew the last ready region (N = 1)
+        self._renew_in_flight = 1
+        self._renew_next = now + 20.0
+        threading.Thread(target=self._run_renew, args=(region, key),
+                         daemon=True, name=f"oc-renew-{region}").start()
+
+    def _run_renew(self, region: str, old_key: str) -> None:
+        """Worker: restart the tunnel (pool lock, released on return), then update
+        adapter state. pool.renew is never called while holding self._lock and the
+        adapter is never called from inside renew, so there is no lock inversion."""
+        pool = self.pool
+        hook = (self._renew_hook or pool.renew) if pool is not None else None
+        try:
+            if hook is not None:
+                hook(region)
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                self._renew_in_flight = 0
+        self._after_renew(region, old_key)
+
+    def _after_renew(self, region: str, old_key: str) -> None:
+        """Clear the old spend only when the new address is confirmed ready and
+        actually changed; drop stale bridges for the old port."""
+        pool = self.pool
+        if pool is None:
+            return
+        inst = next((x for x in pool.ready() if x.region == region), None)
+        if inst is None or inst.state != "ready":
+            return                        # not ready yet: stay parked
+        if not _socks_accepting(inst.port):
+            return                        # new port not accepting yet: stay parked
+        if inst.exit_ip and inst.exit_ip != old_key:
+            with self._lock:
+                self._spent.pop(old_key, None)
+                stale = [k for k in self._bridges if k[0] == region and k[1] != inst.port]
+                for k in stale:
+                    try:
+                        self._bridges[k].stop()
+                    except Exception:
+                        pass
+                    del self._bridges[k]
 
     def next_free_in(self) -> int:
         with self._lock:

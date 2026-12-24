@@ -260,6 +260,95 @@ async def test_route_reports_the_allowance_after_a_real_second_429():
 
 
 @pytest.mark.asyncio
+async def test_a_429_carries_retry_after_as_a_header_too():
+    """Microsoft FreeHand retries a 429 only when the Retry-After HEADER is
+    present (its gate reads the header, not the body). With the number only in
+    the body it gave up and the session was lost; the header must equal the
+    body's retry_after (handoff, 2026-12-24)."""
+    oc = _oc()
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        return 429, _json_err(), 4000
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    resp = await _opencode_chat(_State(oc), _body().copy(), None)
+    assert resp.status_code == 429
+    err = json.loads(resp.body)["error"]
+    assert err["code"] == "free_allowance_reached"
+    assert err["retry_after"] > 0
+    assert resp.headers["retry-after"] == str(err["retry_after"])
+
+
+def test_the_retry_after_header_tracks_the_body_number_and_is_absent_without_one():
+    from zcode_gateway.api_openai import _error_response
+    with_ra = _error_response(429, "free_allowance_reached", "spent", {"retry_after": 90})
+    assert with_ra.headers["retry-after"] == "90"
+    assert json.loads(with_ra.body)["error"]["retry_after"] == 90
+    plain = _error_response(429, "free_allowance_reached", "spent")
+    assert "retry-after" not in plain.headers
+
+
+class _ManyExitPool:
+    """Rotation on with six ready exits: a request gets four tries (tries=4)
+    and runs out while two exits are still ready."""
+
+    def __init__(self, n=6):
+        self.n = n
+        self.avail = [SimpleNamespace(ip=f"10.0.0.{i}", port=20000 + i) for i in range(1, n + 1)]
+        self.spent = []
+        self.configured = True
+
+    def pick(self, tried=None):
+        tried = tried or set()
+        for x in self.avail:
+            if x.ip not in self.spent and x.ip not in tried:
+                return x
+        return None
+
+    def note_spent(self, ip, pause_s=None):
+        self.spent.append(ip)
+
+    def note_down(self, ip):
+        pass
+
+    def note_ok(self, ip):
+        pass
+
+    def next_free_in(self):
+        return 0 if self.counts()["ready"] else 300
+
+    def counts(self):
+        return {"total": self.n, "ready": self.n - len(self.spent),
+                "spent": len(self.spent), "down": 0}
+
+
+@pytest.mark.asyncio
+async def test_a_rotating_429_with_exits_still_ready_still_carries_retry_after():
+    """The 429 FreeHand users saw: rotation on, six exits ready, each try
+    answered 429. The route stops after its four tries with exits still ready,
+    so limited() == 0 and the response had NO retry_after at all (body or
+    header) — FreeHand's gate then gave up. It must still say when to retry."""
+    pool = _ManyExitPool(6)
+    oc = OpenCode(OpenCodeConfig(enabled=True, rotate_exits=True), exits=pool)
+    oc._models = [{"id": "mimo-v2.6-flash-free"}]
+
+    async def fake_post(url, headers, body, port, cancelled=None):
+        return 429, _json_err(), 4000
+
+    oc.post = fake_post
+    from zcode_gateway.api_openai import _opencode_chat
+    resp = await _opencode_chat(_State(oc), _body().copy(), None)
+    assert resp.status_code == 429
+    err = json.loads(resp.body)["error"]
+    assert err["code"] == "free_allowance_reached"
+    assert err["retry_after"] >= 1
+    assert resp.headers["retry-after"] == str(err["retry_after"])
+    assert pool.counts()["ready"] > 0                  # the case where limited() was 0
+
+
+@pytest.mark.asyncio
 async def test_route_does_not_flip_the_shape_once_one_has_been_answered():
     oc = _oc()
     oc._models = [{"id": "mimo-v2.6-flash-free"}]
