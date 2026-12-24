@@ -699,8 +699,9 @@ class OpenCode:
             first["content"] = _text_of(first.get("content")) + "\n" + instructions
         out["messages"] = render_history(msgs, {s.name for s in bridge_specs})
         # the names the client offered, out of band: the route parses the
-        # reply with them (a `_` key is never sent upstream)
-        out["_bridge"] = [s.name for s in bridge_specs] or None
+        # reply with them, only when the protocol was actually sent (a `_` key
+        # is never sent upstream; tool_choice="none" sends no protocol)
+        out["_bridge"] = ([s.name for s in bridge_specs] or None) if instructions else None
         # the shape THIS body was built with, carried out of band (a `_` key is
         # never sent upstream). The route hands it back to note_success, so a
         # concurrent request cannot lock a shape that was never answered.

@@ -215,6 +215,20 @@ def test_the_instructions_forbid_narrating_a_call():
     assert "exactly as they are listed" in text
 
 
+def test_tool_choice_none_sends_no_protocol_and_leaves_the_parser_disarmed():
+    """Found by lanes B and G: with tool_choice="none" the model is given no
+    protocol, so _bridge must be None or rewrite_stream would parse a tag the
+    model was never told about."""
+    body = {"model": "opencode/big-pickle",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": "none",
+            "tools": [{"type": "function", "function": {"name": "Bash",
+                                                        "parameters": {"type": "object", "properties": {}}}}]}
+    _, out, _ = _oc().prepare("opencode/big-pickle", body)
+    assert "# Tool calling" not in out["messages"][0]["content"]
+    assert out["_bridge"] is None
+
+
 # ---- the stream rewrite ---------------------------------------------------- #
 
 def test_the_upstream_stream_is_rewritten_into_openai_tool_calls():
