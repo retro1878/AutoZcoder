@@ -14,7 +14,7 @@
 
 > **Status 2026-12-21:** all nine findings independently verified against `fb19c37`; F01–F04, F06, F07 and F09 fixed with regression tests, F05 documented, F08 measured only. Evidence table in §8. The verdict below is unchanged pending the release decision.
 >
-> **Status 2026-12-25:** F08 fixed on `fix/f08-analytics-lock` after the ledger passed the review's own threshold (80k rows in production). Evidence in §8; see the F08 row.
+> **Status 2026-12-25:** F08 fixed on `fix/f08-analytics-lock` (merged and deployed as 3.2.0.4 after the ledger reached 80k rows in production), and F05 fixed on `feat/f05-live-responses-stream` (Responses streaming is now live, with the F02 terminal-state guarantees preserved). Evidence in §8; see the F05 and F08 rows.
 
 ## 1. Executive summary
 
@@ -34,7 +34,7 @@ This report is based on the source excerpts, repository inventory and historical
 | F02 | Must fix | Truncated answers can appear complete | Responses API |
 | F03 | Must fix | Active inference misses Responses requests | Lifecycle |
 | F04 | Must fix | Unsupported attachments silently disappear | Input translation |
-| F05 | Should fix | Streaming waits for the entire answer | Performance |
+| F05 | **Yes — documented 2026-12-21, built live 2026-12-25** | The `/v1/responses` route collected the whole Chat SSE stream before emitting any Responses event, so a long answer showed nothing until complete. | `zcode_gateway/aggregate.py`, `zcode_gateway/frames.py`, `zcode_gateway/api_responses.py` | `test_f05_text_arrives_before_the_stream_is_complete`, `test_f05_live_matches_the_buffered_formatter` ×2, `test_f05_tool_calls_stream_live_and_end_completed`, `test_f05_partial_text_then_error_is_failed_with_the_code_kept`, `test_f05_route_streams_live_over_a_real_socket_and_closes_the_upstream` | Undocumented buffering; a caller expecting live deltas saw nothing until the stream ended. | **Live streaming implemented.** The Chat aggregator is factored into `ChatStreamState`, an incremental `SseFrameSplitter` handles arbitrary chunk boundaries, and `LiveResponsesStream` emits `response.output_text.delta` / `response.function_call_arguments.delta` as frames arrive while building the terminal event from the same state over the same `chat_to_response` the buffered path used. All F02 guarantees stay green (`response.incomplete` on length limit, `response.failed` on partial-then-error with the error code kept, bare `error` on early failure). Building the real-socket disconnect test also exposed a leak: the upstream handle was only closed in a Starlette background task; `relay()` now closes it in a `finally` block too (idempotent). **After:** a client reads the first text delta off the socket while the second half of the answer is still withheld, and closing the socket mid-stream closes the upstream handle. |
 | F06 | Should fix | Unused assignment conflicts with CI lint rules | CI |
 | F07 | Should fix | Latency reports disagree on identical samples | Analytics |
 | F08 | Should fix | Large analytics queries can delay usage writes | Persistence |
@@ -275,7 +275,7 @@ Do not add provider probes or mechanisms intended to circumvent usage limits as 
 
 - [ ] F06: Resolve the lint discrepancy.
 - [ ] F07: Unify percentile definitions.
-- [ ] F05: Establish and test the streaming contract.
+- [x] F05: Establish and test the streaming contract. — live streaming implemented and verified over a real socket (2026-12-25, §8).
 - [x] F08: Measure analytics contention before changing persistence. — measured 2026-12-21, fixed 2026-12-25 (§8).
 
 ### Phase C — Release qualification
@@ -329,7 +329,7 @@ No push, commit, deploy or restart. The live gateway, its config, credentials an
 
 1. **F02, "late error … depends on the aggregator, which requires further inspection"** — resolved as a real defect. `aggregate_openai_stream` does surface the error (`upstream_error`), but only substitutes it for *empty* content (`aggregate.py:108`); when content came first the error is silently dropped, and `api_responses.py` only checked `stream_err and not stream_had_content(text)`. Reproduced: HTTP 200 `completed` on `fb19c37`.
 2. **F06, "a predicted lint result, not an observed CI failure"** — observed locally instead. The report undercounted: `captcha_solver.py:681`, `api_admin.py:464` and `kilo.py:322` fail the same rule on the base commit. The Windows CI job does not run on pushes to `opencode` (filter is `main, master, deploy`), which is why they were never seen.
-3. **F05** — confirmed as fact but reclassified from "fix" to "document": the buffering is intentional and the code comment said so. Building live delivery would also re-open F02's ordering guarantees.
+3. **F05** — documented 2026-12-21 as an intentional trade-off, then built live 2026-12-25 (`feat/f05-live-responses-stream`). `ChatStreamState`, `SseFrameSplitter` and `LiveResponsesStream` stream text and tool-argument deltas as frames arrive while keeping all F02 terminal-state guarantees (all F02 tests pass unchanged) and closing the upstream handle on mid-stream disconnect.
 4. **F03, "check whether any other supported inference routes are omitted"** — `/v1/messages/count_tokens` is the only other POST under `/v1/`; it is a local estimate with no upstream call, so it is correctly not counted.
 5. **F08** — fixed 2026-12-25. The 2026-12-21 measurement confirmed the mechanism but left it, as the bar ("do not introduce … without measurement demonstrating the need") was not met at 50k rows. The production ledger then passed the threshold the row set (~20k rows) four times over: 80,002 rows on 2026-12-25, where a write waited 9.1 s behind the all-history report and 3.5 s behind `/metrics`. Fixed on `fix/f08-analytics-lock`; the row above has the before and after.
 
