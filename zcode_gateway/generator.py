@@ -2923,6 +2923,20 @@ class GeneratorManager:
         except Exception:
             log.debug("could not append the claim history", exc_info=True)
 
+    def clear_claim_history(self) -> int:
+        """Forget every finished claim's record. Returns how many rows went.
+        The file is truncated in place rather than removed, so a reader that
+        is mid-listing sees either the old rows or none, never a missing file."""
+        path = self._claim_history_path()
+        try:
+            with path.open("r+", encoding="utf-8") as f:
+                n = sum(1 for _ in f)
+                f.seek(0)
+                f.truncate()
+        except OSError:
+            return 0
+        return n
+
     def claim_history(self, limit: int = 200) -> list[dict]:
         """Newest first, bounded."""
         try:

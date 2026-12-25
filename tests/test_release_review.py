@@ -704,8 +704,222 @@ def test_f09_disabling_a_running_provider_applies_without_a_restart(tmp_path):
 
 # ---- F05 / F06: the streaming contract, and the error event's content ------- #
 
-def test_f05_stream_is_buffered_by_design_and_the_route_says_so():
-    assert "buffered" in ar.create_response.__doc__.lower()
+# ---- F05: the Responses stream is live ---------------------------------------- #
+
+def _frames(*deltas, finish="stop", base=None):
+    """A Chat SSE body from explicit deltas, each its own frame."""
+    base = base or {"id": "chatcmpl_x", "object": "chat.completion.chunk", "created": 1, "model": "GLM-5.4"}
+    out = "".join("data: " + json.dumps({**base, "choices": [{"index": 0, "delta": d, "finish_reason": None}]}) + "\n\n"
+                  for d in deltas)
+    out += "data: " + json.dumps({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}) + "\n\n"
+    return out.encode()
+
+
+class _TwoPartService(_FakeService):
+    """Streams the first half of an answer, then holds the second half back
+    until the test has read the first text event off the wire, then releases
+    it. The wait is bounded, so a release that never comes fails instead of
+    hanging. Records when the upstream handle is closed."""
+
+    def __init__(self, part1, part2):
+        super().__init__("")
+        self.part1, self.part2 = part1, part2
+        self.loop = None
+        self.release = None                          # asyncio.Event, made on the server loop
+        self.opened = threading.Event()
+        self.closed = threading.Event()
+
+    async def stream_from(self, handle, **kw):
+        # Waiting is async, like a real upstream: the event loop stays free to
+        # deliver the client's disconnect while the second half is withheld.
+        import asyncio
+        if self.release is None:
+            self.loop = asyncio.get_running_loop()
+            self.release = asyncio.Event()
+        frame = lambda d, fin=None: ("data: " + json.dumps({
+            "id": "chatcmpl_x", "object": "chat.completion.chunk", "created": 1, "model": "GLM-5.4",
+            "choices": [{"index": 0, "delta": d, "finish_reason": fin}]}) + "\n\n").encode()
+        yield frame({"role": "assistant", "content": self.part1})
+        self.opened.set()
+        try:
+            await asyncio.wait_for(self.release.wait(), 10)   # bounded: a regression fails, not hangs
+        finally:
+            self.opened.set()
+        yield frame({"content": self.part2})
+        yield frame({}, "stop")
+
+    async def _close(self, handle):
+        self.closed.set()
+
+    def set_release(self):
+        self.loop.call_soon_threadsafe(self.release.set)
+
+
+def _frames(*deltas, finish="stop", base=None):
+    """A Chat SSE body from explicit deltas, each its own frame."""
+    base = base or {"id": "chatcmpl_x", "object": "chat.completion.chunk", "created": 1, "model": "GLM-5.4"}
+    out = "".join("data: " + json.dumps({**base, "choices": [{"index": 0, "delta": d, "finish_reason": None}]}) + "\n\n"
+                  for d in deltas)
+    out += "data: " + json.dumps({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}) + "\n\n"
+    return out.encode()
+
+
+def _live(model="GLM-5.4", resp_id="resp_x"):
+    from zcode_gateway.api_responses import LiveResponsesStream
+    return LiveResponsesStream(model, resp_id)
+
+
+def _names(frames):
+    return [f.split(b"event: ")[1].split(b"\n")[0].decode() for f in frames]
+
+
+def _data(frame):
+    return json.loads(frame.split(b"data: ", 1)[1])
+
+
+def test_f05_text_arrives_before_the_stream_is_complete():
+    """The first text event must be observable while the upstream is still
+    holding back the rest of the answer (F05's acceptance criterion)."""
+    live = _live(resp_id="resp_t")
+    live.feed(_frames({"role": "assistant", "content": "The answer "}))
+    seen = list(live.events())
+    assert _names(seen)[:2] == ["response.created", "response.in_progress"]
+    assert "response.output_text.delta" in _names(seen), "no text event before the stream finished"
+    assert next(_data(e)["delta"] for e in seen if b"output_text.delta" in e) == "The answer "
+    # no terminal event yet: the stream is not over
+    assert not any(n in ("response.completed", "response.failed", "response.incomplete") for n in _names(seen))
+    # the second half lands, and the stream ends in one terminal event
+    live.feed(_frames({"content": "is here."}))
+    rest = list(live.events()) + list(live.finish())
+    assert _names(rest)[-1] == "response.completed"
+    final = _data(rest[-1])["response"]
+    assert final["status"] == "completed"
+    text = "".join(_data(e)["delta"] for e in seen + rest if b"output_text.delta" in e)
+    assert text == "The answer is here." == final["output"][0]["content"][0]["text"]
+
+
+@pytest.mark.parametrize("stream_body, status", [
+    (_frames({"content": "cut"}, finish="length"), "incomplete"),
+    (_frames({"content": "ok"}), "completed"),
+])
+def test_f05_live_matches_the_buffered_formatter(stream_body, status):
+    """Same Chat stream, two paths: the live emitter's event sequence and its
+    final response object must equal the buffered formatter's."""
+    text = stream_body.decode()
+    buffered = list(ar.completion_to_responses(ar.aggregate_openai_stream(text, "GLM-5.4", "chatcmpl_a"),
+                                               "GLM-5.4", "resp_x"))
+    live = _live()
+    live.feed(stream_body)
+    live_frames = list(live.events()) + list(live.finish())
+    assert _names(live_frames) == _names(buffered), "event sequences differ"
+    final_live, final_buf = _data(live_frames[-1])["response"], _data(buffered[-1])["response"]
+    assert final_live["status"] == final_buf["status"] == status
+    assert final_live["output"][0]["content"] == final_buf["output"][0]["content"]
+    # the live stream names items in its deltas; the terminal object agrees
+    added = [_data(f) for f in live_frames if b"output_item.added" in f]
+    assert added and all(a["item"]["id"] == final_live["output"][i]["id"] for i, a in enumerate(added))
+
+
+def test_f05_tool_calls_stream_live_and_end_completed():
+    """A tool call is indexed when its first fragment arrives; its argument
+    deltas stream; the terminal object carries the same call id."""
+    live = _live(resp_id="resp_t")
+    live.feed(_frames({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                                        "function": {"name": "get_weather", "arguments": ""}}]}))
+    live.feed(_frames({"tool_calls": [{"index": 0, "function": {"arguments": "{\"city\":"}}]}))
+    live.feed(_frames({"tool_calls": [{"index": 0, "function": {"arguments": "\"Paris\"}"}}]}))
+    live.feed(_frames({}, finish="tool_calls"))
+    frames = list(live.events()) + list(live.finish())
+    names = _names(frames)
+    assert names[0] == "response.created" and names[-1] == "response.completed"
+    added = [_data(f) for f in frames if b"output_item.added" in f]
+    assert [a["item"]["type"] for a in added] == ["function_call"]
+    assert added[0]["output_index"] == 0, "a tool-first answer puts the call at index 0"
+    arg_deltas = "".join(_data(f)["delta"] for f in frames if b"function_call_arguments.delta" in f)
+    assert arg_deltas == '{"city":"Paris"}'
+    final = _data(frames[-1])["response"]
+    assert final["output"][0]["call_id"] == "call_1" and final["output"][0]["arguments"] == arg_deltas
+
+
+def test_f05_partial_text_then_error_is_failed_with_the_code_kept():
+    live = _live(resp_id="resp_e")
+    live.feed(_frames({"content": "partial"}))
+    live.feed(b'data: {"error": {"code": "overloaded", "message": "upstream cut the stream"}}\n\n')
+    frames = list(live.events()) + list(live.finish(stream_err={"code": "overloaded", "message": "upstream cut the stream"}))
+    names = _names(frames)
+    assert names[-1] == "response.failed" and "response.completed" not in names
+    failed = _data(frames[-1])["response"]
+    assert failed["status"] == "failed" and failed["error"]["code"] == "overloaded"
+    assert failed["output"][0]["content"][0]["text"] == "partial"
+
+
+def test_f05_route_streams_live_over_a_real_socket_and_closes_the_upstream(tmp_path):
+    """F05's acceptance test, end to end: a two-part stream whose second part
+    is withheld until the test has read the first text event off the wire.
+    Read over a real socket (TestClient buffers a StreamingResponse until it
+    ends, which is exactly the behaviour F05 removed); bounded by timeouts so
+    a regression fails instead of hanging. A client that hangs up must close
+    the upstream handle."""
+    import http.client
+    import socket
+    import uvicorn
+
+    cfg, _, app = _app(tmp_path, "server:\n  host: 127.0.0.1\n  port: 0\n")
+    svc = _TwoPartService("first ", "second")
+    app.state.app_state = None                      # created by the lifespan; set after startup
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    cfg.server.port = port
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="critical"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    for _ in range(100):                            # wait for the listener
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+            break
+        except OSError:
+            time.sleep(0.05)
+    try:
+        _serving(app, svc)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        body = json.dumps({"model": "GLM-5.4", "input": "x", "stream": True})
+        conn.request("POST", "/v1/responses", body=body,
+                     headers={"Authorization": f"Bearer {cfg.server.admin_key}", "Content-Type": "application/json"})
+        resp = conn.getresponse()
+        assert resp.status == 200 and resp.getheader("content-type", "").startswith("text/event-stream")
+
+        def read_until_text():
+            """Read frames off the socket until a text delta is seen. Returns
+            the frames read; the response is NOT finished when this returns."""
+            buf, frames = b"", []
+            while True:
+                chunk = resp.read1(4096)             # returns as soon as anything is available
+                assert chunk, "the stream ended before any text arrived"
+                buf += chunk
+                while b"\n\n" in buf:
+                    frame, buf = buf.split(b"\n\n", 1)
+                    if frame.strip():
+                        frames.append(frame)
+                        if b"response.output_text.delta" in frame:
+                            return frames
+        frames = read_until_text()
+        # a frame may arrive glued to the tail of the previous one; take the
+        # event name from wherever "event: " starts in it
+        names = [(f[f.index(b"event: ") + 7:].split(b"\n")[0].decode() if b"event: " in f else "?") for f in frames]
+        assert names[-1] == "response.output_text.delta" and "first " in frames[-1].decode(), frames
+        assert not any(n.startswith(("response.completed", "response.failed", "response.incomplete")) for n in names), \
+            "a terminal event arrived while the second half was still withheld"
+        assert not svc.release.is_set(), "the test must observe the text before releasing the rest"
+        # the client hangs up mid-stream: the upstream handle must be closed
+        conn.close()
+        assert svc.closed.wait(5), "upstream handle not closed after the client left"
+    finally:
+        svc.set_release()
+        server.should_exit = True
+        thread.join(5)
+
+
 
 
 def test_f06_early_error_emits_one_error_event_and_no_completion(tmp_path):
