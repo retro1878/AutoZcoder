@@ -32,6 +32,10 @@ CREATE TABLE IF NOT EXISTS usage (
 CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage(ts);
 CREATE INDEX IF NOT EXISTS idx_usage_account ON usage(account_id);
 CREATE INDEX IF NOT EXISTS idx_usage_model ON usage(model);
+-- successful durations by time: the latency reports (overview, /metrics)
+-- rank exactly these rows, so they walk this index instead of the table
+CREATE INDEX IF NOT EXISTS idx_usage_duration ON usage(ts, duration_ms)
+    WHERE status = 200 AND duration_ms >= 0;
 """
 
 
@@ -40,8 +44,41 @@ def _latency_percentiles(values: list, fractions=(("p50", .50), ("p95", .95), ("
     every latency report, so two screens never disagree on one ledger."""
     out = {"samples": len(values)}
     for key, fraction in fractions:
-        out[key] = round(values[max(0, math.ceil(len(values) * fraction) - 1)], 1) if values else None
+        out[key] = round(values[_nearest_rank(len(values), fraction)], 1) if values else None
     return out
+
+
+def _nearest_rank(n: int, fraction: float) -> int:
+    """Rank of a nearest-rank percentile among `n` sorted samples: the one
+    formula behind `_latency_percentiles` and `Store._latency`, so the
+    in-memory and the SQL-side reader agree on the same ledger."""
+    return max(0, math.ceil(n * fraction) - 1) if n else 0
+
+
+class _Snapshot:
+    """The report lock held across one read transaction on the report
+    connection: `BEGIN` (deferred) so the first read pins a snapshot, then
+    COMMIT. Reports queue with each other here; nothing takes the writer's
+    lock, and nothing is written."""
+
+    def __init__(self, conn: sqlite3.Connection, lock: threading.Lock) -> None:
+        self._conn = conn
+        self._lock = lock
+
+    def __enter__(self) -> sqlite3.Connection:
+        self._lock.acquire()
+        try:
+            self._conn.execute("BEGIN")
+        except BaseException:
+            self._lock.release()
+            raise
+        return self._conn
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        try:
+            self._conn.execute("COMMIT" if exc_type is None else "ROLLBACK")
+        finally:
+            self._lock.release()
 
 
 class Store:
@@ -60,10 +97,26 @@ class Store:
             pass  # e.g. a WAL-less network filesystem; keep the default journal
         self._conn.executescript(SCHEMA)
         self._conn.commit()
+        # Reports read on their own connection. WAL lets one reader run beside
+        # the writer, so an all-history overview never holds the lock that
+        # `record()` needs: a usage write no longer waits behind a report.
+        # The dashboard polls several reports at once, so the one report
+        # connection has its own lock: reports take turns with each other,
+        # never with the writer. query_only makes it read-only at the engine.
+        self._read_lock = threading.Lock()
+        self._read = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self._read.execute("PRAGMA query_only=ON")
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+        with self._read_lock:
+            self._read.close()
+
+    def _report(self):
+        """Context manager: the report lock and one consistent read snapshot
+        on the report connection — never the writer's lock."""
+        return _Snapshot(self._read, self._read_lock)
 
     _COLS = ("ts", "account_id", "client_key", "dialect", "model", "variant",
              "stream", "status", "duration_ms", "prompt_tokens",
@@ -93,8 +146,8 @@ class Store:
         if since_seconds:
             where = "WHERE ts >= ?"
             params = (time.time() - since_seconds,)
-        with self._lock:
-            cur = self._conn.execute(
+        with self._report() as conn:
+            cur = conn.execute(
                 f"""SELECT COUNT(*), SUM(total_tokens), SUM(prompt_tokens),
                            SUM(completion_tokens),
                            AVG(duration_ms),
@@ -104,13 +157,18 @@ class Store:
                     FROM usage {where}""", params)
             row = cur.fetchone()
 
-            by_model = self._conn.execute(
+            # INDEXED BY idx_usage_ts: within a time window the planner picks
+            # the narrow account/model index and fetches every row to test ts
+            # — a full-table walk per GROUP BY, 2.5 s at 80k rows, and this
+            # feeds /metrics. The ts index is the right one for a ts window.
+            hint = "INDEXED BY idx_usage_ts " if since_seconds else ""
+            by_model = conn.execute(
                 f"""SELECT model, COUNT(*), SUM(total_tokens)
-                    FROM usage {where} GROUP BY model ORDER BY COUNT(*) DESC""",
+                    FROM usage {hint}{where} GROUP BY model ORDER BY COUNT(*) DESC""",
                 params).fetchall()
-            by_account = self._conn.execute(
+            by_account = conn.execute(
                 f"""SELECT account_id, COUNT(*), SUM(total_tokens)
-                    FROM usage {where} GROUP BY account_id ORDER BY COUNT(*) DESC""",
+                    FROM usage {hint}{where} GROUP BY account_id ORDER BY COUNT(*) DESC""",
                 params).fetchall()
 
         return {
@@ -136,8 +194,8 @@ class Store:
         import datetime as _dt
         since = time.time() - days * 86400
         try:
-            with self._lock:
-                rows = self._conn.execute(
+            with self._report() as conn:
+                rows = conn.execute(
                     """SELECT ts, model, status, total_tokens FROM usage
                        WHERE ts >= ? ORDER BY ts""", (since,)).fetchall()
         except Exception:
@@ -165,6 +223,25 @@ class Store:
     # analytics (pro dashboard)
     # ------------------------------------------------------------------ #
 
+    def _latency(self, conn: sqlite3.Connection, condition: str, params: tuple,
+                 fractions=(("p50", .50), ("p95", .95), ("p99", .99))) -> dict:
+        """Nearest-rank percentiles computed by SQLite instead of by loading
+        every duration into Python. Same convention as `_latency_percentiles`
+        (sorted, rank ceil(n * fraction) - 1), so the numbers agree with the
+        in-memory version on the same rows; at 80k rows it reads three values
+        instead of 74k and keeps the read snapshot short."""
+        n = conn.execute(f"SELECT COUNT(*) FROM usage WHERE {condition}", params).fetchone()[0]
+        out = {"samples": n}
+        for key, fraction in fractions:
+            value = None
+            if n:
+                k = _nearest_rank(n, fraction)
+                value = conn.execute(
+                    f"SELECT duration_ms FROM usage WHERE {condition} "
+                    "ORDER BY duration_ms LIMIT 1 OFFSET ?", (*params, k)).fetchone()[0]
+            out[key] = round(value, 1) if value is not None else None
+        return out
+
     def analytics_overview(self, period: str = "24h", *, now: float | None = None) -> dict:
         """One consistent ledger window, including both partial edge buckets.
 
@@ -186,24 +263,25 @@ class Store:
             COALESCE(SUM(CASE WHEN status=402 THEN 1 ELSE 0 END),0) AS insufficient_credits,
             COALESCE(SUM(CASE WHEN status=429 THEN 1 ELSE 0 END),0) AS rate_limited"""
 
-        def query(sql, params):
-            cursor = self._conn.execute(sql, params)
+        def query(conn, sql, params):
+            cursor = conn.execute(sql, params)
             names = [c[0] for c in cursor.description]
             return [dict(zip(names, row)) for row in cursor.fetchall()]
 
-        with self._lock:
-            first = self._conn.execute("SELECT MIN(ts) FROM usage WHERE ts < ?", (until,)).fetchone()[0]
+        with self._report() as conn:
+            first = conn.execute("SELECT MIN(ts) FROM usage WHERE ts < ?", (until,)).fetchone()[0]
             since = until - window if window else (first if first is not None else until)
             bounds = (since, until)
-            where = "WHERE ts >= ? AND ts < ?"
-            summary = query(f"SELECT {aggregate} FROM usage {where}", bounds)[0]
-            previous = query(f"SELECT {aggregate} FROM usage {where}",
+            window_clause = "ts >= ? AND ts < ?"
+            where = f"WHERE {window_clause}"
+            summary = query(conn, f"SELECT {aggregate} FROM usage {where}", bounds)[0]
+            previous = query(conn, f"SELECT {aggregate} FROM usage {where}",
                              (since - window, since))[0] if window else None
             span = until - since
             bucket = 300 if span <= 3600 else 3600 if span <= 86400 else 86400
             if span / bucket > 180:
                 bucket = math.ceil(span / (180 * 86400)) * 86400
-            grouped = query(f"""SELECT CAST(ts / ? AS INTEGER) * ? AS ts,
+            grouped = query(conn, f"""SELECT CAST(ts / ? AS INTEGER) * ? AS ts,
                 COUNT(*) AS requests, COALESCE(SUM(total_tokens),0) AS tokens,
                 SUM(CASE WHEN status=200 THEN 1 ELSE 0 END) AS ok,
                 SUM(CASE WHEN status=200 THEN 0 ELSE 1 END) AS errors
@@ -214,11 +292,8 @@ class Store:
             stop = math.floor(math.nextafter(until, -math.inf) / bucket) * bucket
             series = [indexed.get(ts, {"ts": ts, "requests": 0, "tokens": 0, "ok": 0, "errors": 0})
                       for ts in range(start, stop + 1, bucket)]
-            values = [row[0] for row in self._conn.execute(
-                f"SELECT duration_ms FROM usage {where} AND status=200 AND duration_ms >= 0 "
-                "ORDER BY duration_ms", bounds).fetchall()]
-            latency = _latency_percentiles(values)
-            errors = query(f"""SELECT status, COALESCE(error_code,'') AS code,
+            latency = self._latency(conn, f"{window_clause} AND status=200 AND duration_ms >= 0", bounds)
+            errors = query(conn, f"""SELECT status, COALESCE(error_code,'') AS code,
                 COUNT(*) AS count, MAX(ts) AS last_ts FROM usage {where}
                 AND (status IS NULL OR status != 200)
                 GROUP BY status,error_code ORDER BY count DESC,code""", bounds)
@@ -227,7 +302,7 @@ class Store:
                       "previous": previous, "latency": latency, "series": series, "errors": errors}
             for dimension, column in (("model", "model"), ("account", "account_id"), ("key", "client_key")):
                 # Columns are internal constants, never interpolated user input.
-                rows = query(f"""SELECT {column}, {aggregate}, MAX(ts) AS last_ts
+                rows = query(conn, f"""SELECT {column}, {aggregate}, MAX(ts) AS last_ts
                     FROM usage {where} GROUP BY {column}
                     ORDER BY total_tokens DESC, requests DESC, {column}""", bounds)
                 for row in rows:
@@ -239,8 +314,8 @@ class Store:
         """Per-hour requests/tokens/errors for the analytics chart."""
         import datetime as _dt
         since = time.time() - hours * 3600
-        with self._lock:
-            rows = self._conn.execute(
+        with self._report() as conn:
+            rows = conn.execute(
                 """SELECT ts, status, total_tokens, prompt_tokens, completion_tokens
                    FROM usage WHERE ts >= ? ORDER BY ts""", (since,)).fetchall()
         buckets: dict[str, dict] = {}
@@ -268,23 +343,19 @@ class Store:
         as analytics_overview, so both reports agree on the same rows."""
         until = time.time()
         since = until - since_seconds
-        with self._lock:
-            rows = self._conn.execute(
-                """SELECT duration_ms FROM usage
-                   WHERE status = 200 AND duration_ms >= 0 AND ts >= ? AND ts < ?
-                   ORDER BY duration_ms""", (since, until)).fetchall()
-        vals = [r[0] for r in rows]
-        if not vals:
+        with self._report() as conn:
+            out = self._latency(conn, "status = 200 AND duration_ms >= 0 AND ts >= ? AND ts < ?",
+                                (since, until), (("p50", .50), ("p90", .90), ("p99", .99)))
+        if not out["samples"]:
             return {"p50": 0, "p90": 0, "p99": 0, "samples": 0}
-        out = _latency_percentiles(vals, (("p50", .50), ("p90", .90), ("p99", .99)))
         return {"p50": out["p50"], "p90": out["p90"], "p99": out["p99"],
                 "samples": out["samples"]}
 
     def error_breakdown(self, since_seconds: int = 86400) -> list[dict]:
         """Top error codes with counts + last seen."""
         since = time.time() - since_seconds
-        with self._lock:
-            rows = self._conn.execute(
+        with self._report() as conn:
+            rows = conn.execute(
                 """SELECT status, error_code, COUNT(*), MAX(ts) FROM usage
                    WHERE status != 200 AND ts >= ?
                    GROUP BY status, error_code ORDER BY COUNT(*) DESC
@@ -295,8 +366,8 @@ class Store:
     def by_client_key(self, since_seconds: int = 86400 * 30) -> list[dict]:
         """Per-API-key usage (analytics + key manager stats)."""
         since = time.time() - since_seconds
-        with self._lock:
-            rows = self._conn.execute(
+        with self._report() as conn:
+            rows = conn.execute(
                 """SELECT client_key, COUNT(*), SUM(total_tokens),
                           SUM(CASE WHEN status = 200 THEN 1 ELSE 0 END),
                           MAX(ts)

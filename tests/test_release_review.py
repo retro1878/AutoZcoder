@@ -4,6 +4,7 @@ Every test here failed on the unfixed checkout and uses only local stubs and
 synthetic ledger rows: no provider, account or network access."""
 import asyncio
 import json
+import sqlite3
 import sys
 import threading
 import time
@@ -19,7 +20,7 @@ from zcode_gateway.config import load_config
 from zcode_gateway.kilo import Kilo, KiloConfig
 from zcode_gateway.pool import Account, AccountState
 from zcode_gateway.service import NoAccountsAvailable, UpstreamFailure
-from zcode_gateway.store import Store
+from zcode_gateway.store import Store, _latency_percentiles
 
 
 # ---- shared scaffolding ------------------------------------------------------ #
@@ -485,16 +486,20 @@ def test_f07_window_boundary_is_half_open_in_both(store):
 ROWS = 50_000
 
 
-def _seed(store, rows):
+def _seed(store, rows, spread_s=None):
+    """`spread_s` scatters the rows over that many seconds (production
+    density: ~80k rows over 30 days); default packs them into rows * 10 ms."""
     store._conn.executemany(
         "INSERT INTO usage (ts, account_id, client_key, dialect, model, variant, stream, status,"
         " duration_ms, prompt_tokens, completion_tokens, total_tokens) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-        ((time.time() - i * .01, f"a{i % 7}", "k", "openai", f"m{i % 50}", "anthropic", 1, 200,
-          float(i % 3000), 10, 5, 15) for i in range(rows)))
+        ((time.time() - i * (spread_s / rows if spread_s else .01), f"a{i % 7}", "k", "openai",
+          f"m{i % 50}", "anthropic", 1, 200, float(i % 3000), 10, 5, 15) for i in range(rows)))
     store._conn.commit()
     # the report's GROUP BY ... ORDER BY sorts 50k rows in a temp file on some
     # platforms; keep the sort in memory so this measures lock contention only
     store._conn.execute("PRAGMA temp_store=MEMORY")
+    with store._read_lock:
+        store._read.execute("PRAGMA temp_store=MEMORY")
 
 
 def _measure(store, during):
@@ -521,29 +526,124 @@ def _measure(store, during):
     return report_ms, [w * 1000 for w in waits]
 
 
-def test_f08_measures_how_long_a_write_waits_behind_the_all_history_report(tmp_path):
-    """F08 is a measurement, not a pass/fail contract: record the delay and
-    bound it loosely so a regression to seconds is caught."""
+def test_f08_a_write_never_waits_behind_the_all_history_report(tmp_path):
+    """Reports read on their own connection, so `record()` never queues behind
+    one. Before: the report held the writer's lock for its whole run, and a
+    write waited 1.6 s at 50k rows (9 s at 80k). The bound is loose enough
+    for a slow CI box and tight enough to catch the lock coming back."""
     store = Store(str(tmp_path / "lead.db"))
     try:
         _seed(store, ROWS)
         report_ms, waits_ms = _measure(store, lambda: store.analytics_overview("all"))
         print(f"\nF08 rows={ROWS} report={report_ms:.0f}ms "
               f"write-wait max={max(waits_ms):.1f}ms mean={sum(waits_ms)/len(waits_ms):.1f}ms")
-        assert max(waits_ms) < 5_000, f"a usage write waited {max(waits_ms):.0f}ms behind the report"
+        assert report_ms > 20, "the report finished too fast to have overlapped the writes"
+        assert max(waits_ms) < 250, f"a usage write waited {max(waits_ms):.0f}ms behind the report"
     finally:
         store.close()
 
 
-def test_f08_baseline_write_cost_without_a_report(tmp_path):
-    store = Store(str(tmp_path / "base.db"))
+def test_f08_metrics_summary_scans_the_window_not_the_table(tmp_path):
+    """`summary()` feeds /metrics, polled every few seconds. Its grouped reads
+    used to walk the whole table through the account index even for a one-hour
+    window (2.5 s at 80k rows); pinned to the ts index the cost follows the
+    window, not the ledger: 50k rows at production density, a 1h window."""
+    store = Store(str(tmp_path / "metrics.db"))
     try:
-        _seed(store, 200)
-        _, waits_ms = _measure(store, lambda: time.sleep(0.05))
-        print(f"\nF08 baseline (200 rows, idle 50ms): write-wait max={max(waits_ms):.1f}ms "
-              f"mean={sum(waits_ms)/len(waits_ms):.1f}ms")
+        _seed(store, ROWS, spread_s=30 * 86400)
+        # warm the page cache once so the timing measures the plan, not disk
+        store.summary(3600)
+        t0 = time.perf_counter()
+        out = store.summary(3600)
+        ms = (time.perf_counter() - t0) * 1000
+        print(f"\nF08 summary(1h) over {ROWS} rows at 30-day density: {ms:.0f}ms, "
+              f"{out['requests']} requests in window")
+        assert 0 < out["requests"] < ROWS // 10, "the window should hold a fraction of the ledger"
+        assert ms < 250, f"summary() took {ms:.0f}ms for a 1h window over {ROWS} rows"
+        assert out["by_account"] and out["by_model"]
     finally:
         store.close()
+
+
+def test_f08_concurrent_reports_share_the_report_connection_safely(tmp_path):
+    """The dashboard polls several reports at once. They take turns on one
+    report connection; nothing may interleave another report's transaction."""
+    store = Store(str(tmp_path / "concurrent.db"))
+    errors = []
+    try:
+        _seed(store, 2_000)
+        reports = [lambda: store.analytics_overview("all"), lambda: store.analytics_overview("24h"),
+                   lambda: store.summary(3600), lambda: store.latency_percentiles(3600),
+                   lambda: store.error_breakdown(3600), lambda: store.hourly_series(24),
+                   lambda: store.daily_buckets(7), lambda: store.by_client_key(3600)]
+        def run(fn):
+            for _ in range(12):
+                try:
+                    fn()
+                except Exception as exc:                  # surfaced by the test, not lost in the thread
+                    errors.append(repr(exc))
+        threads = [threading.Thread(target=run, args=(fn,)) for fn in reports for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors, errors[:5]
+    finally:
+        store.close()
+
+
+def test_f08_report_connection_is_read_only_and_a_write_lands_after_a_snapshot(tmp_path):
+    """query_only at the engine: a report can never write. And a write that
+    lands while a report is open is invisible to that report and visible to
+    the next one, so one report never mixes two ledgers."""
+    store = Store(str(tmp_path / "snapshot.db"))
+    try:
+        store.record(status=200, duration_ms=5)
+        with store._report() as conn:
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                conn.execute("INSERT INTO usage (ts) VALUES (1)")
+            seen_open = conn.execute("SELECT COUNT(*) FROM usage").fetchone()[0]
+            store.record(status=200, duration_ms=7)         # lands while the report is open
+            seen_mid = conn.execute("SELECT COUNT(*) FROM usage").fetchone()[0]
+        assert (seen_open, seen_mid) == (1, 1)
+        assert store.summary(None)["requests"] == 2
+        # the report lock is released even when the body raises
+        with pytest.raises(ValueError), store._report() as conn:
+            conn.execute("SELECT 1")
+            raise ValueError("boom")
+        assert store._read_lock.acquire(timeout=1)
+        store._read_lock.release()
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("n", [0, 1, 2, 3, 10, 100, 1000])
+def test_f08_sql_percentiles_match_the_in_memory_convention(tmp_path, n):
+    """The overview ranks durations in SQLite; the standalone helper ranks a
+    list. Same nearest-rank formula, so the two never disagree on one ledger."""
+    import random
+
+    store = Store(str(tmp_path / f"pct{n}.db"))
+    try:
+        rng = random.Random(n)
+        values = sorted(rng.uniform(0, 60_000) for _ in range(n))
+        _seed_durations(store, values)
+        want = _latency_percentiles(values)
+        with store._report() as conn:
+            got = store._latency(conn, "ts >= ? AND ts < ?", (0, time.time() + 1))
+        assert got == want
+        assert (got or {}).get("samples") == n
+    finally:
+        store.close()
+
+
+def _seed_durations(store, values):
+    now = time.time()
+    with store._lock:
+        store._conn.executemany(
+            "INSERT INTO usage (ts, status, duration_ms) VALUES (?, 200, ?)",
+            ((now - i * .001, v) for i, v in enumerate(values)))
+        store._conn.commit()
 
 
 # ---- F09: toggling a provider must require a restart ------------------------ #
