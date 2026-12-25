@@ -3,19 +3,27 @@
 
 import { el, fill } from "../../core/dom.js";
 import { api } from "../../core/api.js";
-import { card, badge } from "../../core/ui.js";
+import { toast, confirmDialog } from "../../core/toast.js";
+import { card, badge, button } from "../../core/ui.js";
 import { relative, parseTime } from "../../core/format.js";
 
 export function createClaimHistoryCard() {
   const body = el("div", { class: "stack--tight" });
+  const state = el("span", { class: "muted text-xs", role: "status" });
+  let count = 0;
   const node = card({
     title: "Claim history",
     desc: "Every finished claim, newest first: the account, the route, and what z.ai answered. Kept across restarts.",
+    actions: [
+      state,
+      button({ label: "Clear", icon: "trash", variant: "danger", title: "Forget the whole claim history",
+        onClick: () => clear() }),
+    ],
     body, flush: true,
   });
-  const state = el("span", { class: "muted text-xs", role: "status" });
 
   function paint(rows) {
+    count = rows.length;
     if (!rows.length) {
       fill(body, el("p", { class: "empty__text", text: "No claims have finished yet." }));
       return;
@@ -37,8 +45,25 @@ export function createClaimHistoryCard() {
     try {
       const r = await api.get("/admin/dash/claims/history");
       paint(r.rows || []);
-      state.textContent = "";
+      state.textContent = count ? `${count} recorded` : "";
     } catch (e) { state.textContent = "History unavailable"; }
+  }
+
+  async function clear() {
+    if (!count) { toast("Claim history is already empty", "warn"); return; }
+    const ok = await confirmDialog({
+      title: "Clear the claim history?",
+      body: "Forgets every recorded claim on this page. Accounts and plans are not touched; "
+        + "new claims will be recorded from now on.",
+      okLabel: "Clear",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      const r = await api.del("/admin/dash/claims/history");
+      toast(`${r.cleared || 0} claim record(s) cleared`, "ok");
+    } catch (e) { toast("Could not clear the claim history: " + e.message, "err"); }
+    refresh();
   }
   refresh();
   return { node, refresh };

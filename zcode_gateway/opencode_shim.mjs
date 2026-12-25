@@ -77,5 +77,3 @@ while (true) {
     send(msg).then((out) => process.stdout.write(JSON.stringify(out) + "\n"))
   }
 }
-
-void request

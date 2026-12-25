@@ -1089,7 +1089,16 @@ async def claims_history(request: Request, limit: int = 200,
     mgr = _generator(request)
     if mgr is None:
         return {"rows": []}
-    return {"rows": await asyncio.to_thread(mgr.claim_history, min(limit, 500))}\
+    return {"rows": await asyncio.to_thread(mgr.claim_history, min(limit, 500))}
+
+
+@router.delete("/admin/dash/claims/history")
+async def claims_history_clear(request: Request, key: str = Depends(admin_key)) -> dict:
+    """Forget the whole claim history (the panel's Clear button)."""
+    mgr = _generator(request)
+    if mgr is None:
+        return {"cleared": 0}
+    return {"cleared": await asyncio.to_thread(mgr.clear_claim_history)}
 
 
 @router.post("/admin/dash/kilo/test")
