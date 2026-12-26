@@ -308,6 +308,8 @@ Everything is driven from the dashboard:
 
 ## 6. Verify
 
+Upgrading an existing install, with the full gate-by-gate procedure (artifacts, tree verification, pre-deploy probe, rollback), is [RELEASE.md](RELEASE.md).
+
 ```bash
 curl -s http://127.0.0.1:8788/health          # loopback always answers
 curl -s -H "Authorization: Bearer <client key>" \
