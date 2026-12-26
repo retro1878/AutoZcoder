@@ -25,16 +25,53 @@ class View:
         self.ip, self.port, self.region = ip, port, region
 
 
+_PROBE_TIMEOUT = 0.3          # a localhost listener answers in under a millisecond
+_PROBE_TTL = 0.5              # seconds a probe result is reused
+_probe_cache: dict[int, tuple[bool, float]] = {}
+_probe_cache_lock = threading.Lock()
+
+
 def _socks_accepting(port: int) -> bool:
     """The pool marks an exit ready on `Tunnels count>0`, which arrives before
     the SOCKS listener is accepting and lingers a moment after it stops. Bun
     dialing into that gap gets a reset, so the port itself is the truth."""
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=1.5) as s:
+        with socket.create_connection(("127.0.0.1", port), timeout=_PROBE_TIMEOUT) as s:
             s.sendall(b"\x05\x01\x00")
             return s.recv(2) == b"\x05\x00"
     except OSError:
         return False
+
+
+def _socks_accepting_cached(port: int) -> bool:
+    """`_socks_accepting`, remembered for half a second.
+
+    The route asks how many exits are live seven or more times per request,
+    and every ask probed every exit with a blocking connect on the event loop,
+    under the adapter lock: a tunnel caught in its reconnect gap cost the whole
+    timeout each time, freezing every other request on the gateway for seconds.
+    One probe round per window serves them all, and because every reader goes
+    through this one cache `counts()`, `pick()` and `_live()` still agree.
+
+    The TTL is short on purpose: a port that comes up after a renew is seen
+    within half a second, and a dead port is never believed live for longer."""
+    now = time.monotonic()
+    with _probe_cache_lock:
+        hit = _probe_cache.get(port)
+        if hit is not None and hit[1] > now:
+            return hit[0]
+    ok = _socks_accepting(port)
+    with _probe_cache_lock:
+        _probe_cache[port] = (ok, now + _PROBE_TTL)
+        if len(_probe_cache) > 512:            # ports churn; keep it bounded
+            for p in [p for p, (_, exp) in _probe_cache.items() if exp <= now]:
+                del _probe_cache[p]
+    return ok
+
+
+def _forget_probe(port: int) -> None:
+    with _probe_cache_lock:
+        _probe_cache.pop(port, None)
 
 
 def _view(x, bridge_port: int) -> View:
@@ -215,7 +252,7 @@ class VpnExitAdapter:
         for x in pool.ready():
             if self._spent.get(x.exit_ip or x.region, 0) > now:
                 continue
-            if not _socks_accepting(x.port):
+            if not _socks_accepting_cached(x.port):
                 continue                     # ready on paper, reconnecting in fact
             key = (x.region, x.port)
             bridge = self._bridges.get(key)
@@ -344,6 +381,7 @@ class VpnExitAdapter:
         inst = next((x for x in pool.ready() if x.region == region), None)
         if inst is None or inst.state != "ready":
             return                        # not ready yet: stay parked
+        _forget_probe(inst.port)          # a renew just changed the port: look afresh
         if not _socks_accepting(inst.port):
             return                        # new port not accepting yet: stay parked
         if inst.exit_ip and inst.exit_ip != old_key:
@@ -370,7 +408,7 @@ class VpnExitAdapter:
             # disagree (round 3, Gemini Carbon: a dead SOCKS port read as ready,
             # and ready then blocked the fresh-session retry in the route)
             live = [x for x in (self.pool.ready() if self.pool else [])
-                    if _socks_accepting(x.port)]
+                    if _socks_accepting_cached(x.port)]
             total = len(live)
             spent = sum(1 for x in live if self._spent.get(x.exit_ip or x.region, 0) > now)
             return {"total": total, "ready": max(0, total - spent), "spent": spent, "down": 0}
