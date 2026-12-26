@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 import httpx
 import anyio
-from .aggregate import aggregate_openai_stream
+from .aggregate import ChatStreamState, aggregate_openai_stream  # noqa: F401 (re-exported by api_openai)
 from .affinity import affinity_key_from_payload
 from .pool import Account
 from .breaker import EdgeBlockBreaker
@@ -887,11 +887,18 @@ class ChatService:
                 handle, fresh = fresh, None
             model = handle.body['model']
             accumulator, translator, chunks = MessageAccumulator(), OpenAITranslator(model, include_usage=True), []
+            # fed the same chunks as they are produced, so the completion is
+            # assembled once here instead of being re-parsed from the SSE text
+            # (the old aggregate pass decoded every chunk a second time)
+            state = ChatStreamState(model, 'chatcmpl-' + uuid.uuid4().hex[:24])
             status, seen = 200, 0
             sse_failure = None
             try:
                 accumulator.feed(handle.first)
-                if dialect != 'anthropic': chunks.extend(sse_frame(c) for c in translator.feed(handle.first))
+                if dialect != 'anthropic':
+                    first_chunks = translator.feed(handle.first)
+                    for c in first_chunks: state.feed(c)
+                    chunks.extend(sse_frame(c) for c in first_chunks)
                 async for event in handle.events:
                     seen += 1
                     if event.get('type') == 'error' or (event.get('type') is None and 'error' in event):
@@ -903,7 +910,10 @@ class ChatService:
                             retry_after=retry_after_seconds(handle.resp.headers))
                         raise sse_failure
                     accumulator.feed(event)
-                    if dialect != 'anthropic': chunks.extend(sse_frame(c) for c in translator.feed(event))
+                    if dialect != 'anthropic':
+                        produced = translator.feed(event)
+                        for c in produced: state.feed(c)
+                        chunks.extend(sse_frame(c) for c in produced)
                     if event.get('type') == 'message_stop': break
                 if not accumulator.stopped:
                     raise UpstreamFailure(502, 'truncated_stream', 'ZCode stream ended before message_stop')
@@ -915,8 +925,7 @@ class ChatService:
                 # construction; the routes need not re-check either.
                 chat = None
                 if dialect != 'anthropic':
-                    chat = aggregate_openai_stream(raw.decode('utf-8', 'replace'), model,
-                                                   'chatcmpl-' + uuid.uuid4().hex[:24])
+                    chat = state.completion()
                 await self.pool.on_success(handle.account, expected_credentials=handle.credentials)
                 self._record(handle.account, handle.headers, handle.body, 200, handle.resp.headers,
                              json.dumps(message, ensure_ascii=False), (time.time() - handle.started) * 1000,
@@ -960,12 +969,15 @@ class ChatService:
                    error_code=None if status == 200 else f'http_{status}')
         cap = None
         if getattr(self.capture, 'enabled', True):
-            cap = dict(request_headers=dict(headers), request_body=copy.deepcopy(body), status=status,
+            cap = dict(request_headers=dict(headers), request_body=body, status=status,
                        response_headers=dict(response_headers), response_body=response,
                        duration_ms=duration, account_id=account.id, dialect=dialect,
                        model=model, variant='anthropic')
-        # Disk I/O off the event loop: SQLite/JSONL writes (and AV scans on
-        # those files) used to stall every concurrent stream while they ran.
+        # Disk I/O AND the capture copy off the event loop: SQLite/JSONL writes
+        # (and AV scans on those files) used to stall every concurrent stream
+        # while they ran, and deep-copying a 600-message request for the
+        # capture cost 58 ms on the loop per request. Nothing mutates the
+        # request after it is sent, so the worker thread can own the copy.
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -987,6 +999,8 @@ class ChatService:
         try:
             self.store.record(**rec)
             if cap is not None:
+                # a private copy: the capture file must not see a later edit
+                cap['request_body'] = copy.deepcopy(cap['request_body'])
                 self.capture.write(**cap)
         except Exception:
             log.debug("store/capture write failed", exc_info=True)

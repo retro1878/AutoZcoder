@@ -29,6 +29,11 @@ class ChatStreamState:
         # set by feed() when a tool call's first fragment arrives, so a live
         # relay can give each call its output index in arrival order
         self.tool_order: list[int] = []
+        # tool index -> argument fragments as they arrived. Appending to the
+        # slot's string on every fragment copied the whole argument on
+        # every step (quadratic: 16k fragments cost 528 ms); they are joined
+        # once, in completion(), and a live relay emits the fragments themselves
+        self._tool_args: dict[int, list[str]] = {}
 
     def feed(self, event: Any) -> None:
         """Accumulate one parsed SSE event (a dict). Other values are ignored."""
@@ -93,7 +98,7 @@ class ChatStreamState:
                 # A non-string fragment cannot be joined; ignore it rather
                 # than crash the whole non-streaming response.
                 if isinstance(args, str) and args:
-                    slot["function"]["arguments"] += args
+                    self._tool_args.setdefault(idx, []).append(args)
             if choice.get("finish_reason"):
                 self.finish_reason = choice["finish_reason"]
 
@@ -101,8 +106,19 @@ class ChatStreamState:
     def text(self) -> str:
         return "".join(self.content_parts)
 
+    def tool_arguments(self, idx: int) -> str:
+        """The argument fragments received so far for one tool call, joined."""
+        return "".join(self._tool_args.get(idx, ()))
+
+    def tool_fragments(self, idx: int) -> tuple[str, ...]:
+        """The argument fragments received so far for one tool call, in order."""
+        return tuple(self._tool_args.get(idx, ()))
+
     def completion(self) -> dict:
         """The chat.completion object this state adds up to."""
+        for idx, parts in self._tool_args.items():
+            if idx in self.tool_calls:
+                self.tool_calls[idx]["function"]["arguments"] = "".join(parts)
         message: dict[str, Any] = {"role": "assistant",
                                    # '' not None when only reasoning streamed:
                                    # None is only correct for tool-call-only

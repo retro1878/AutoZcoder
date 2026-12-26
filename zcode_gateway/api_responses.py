@@ -270,6 +270,9 @@ class LiveResponsesStream:
         self._tool_ids: dict[int, str] = {}
         self._next_index = 0
         self._text_len = 0
+        # how many argument fragments per tool call have already gone out as
+        # deltas; the state keeps fragments, not a growing string (that copy
+        # was quadratic), so the delta is the fragments since the last one
         self._tool_len: dict[int, int] = {}
         self._error_seen = False
 
@@ -339,10 +342,10 @@ class LiveResponsesStream:
                 item = {"type": "function_call", "id": self._tool_ids[idx], "call_id": self._tool_ids[idx],
                         "name": slot["function"]["name"], "arguments": "", "status": "in_progress"}
                 yield self._ev("response.output_item.added", output_index=self._tool_index[idx], item=item)
-            args = slot["function"]["arguments"]
-            if len(args) > self._tool_len[idx]:
-                delta = args[self._tool_len[idx]:]
-                self._tool_len[idx] = len(args)
+            fragments = self.state.tool_fragments(idx)
+            if len(fragments) > self._tool_len[idx]:
+                delta = "".join(fragments[self._tool_len[idx]:])
+                self._tool_len[idx] = len(fragments)
                 yield self._ev("response.function_call_arguments.delta", item_id=self._tool_ids[idx],
                                output_index=self._tool_index[idx], delta=delta)
         if event.get("error"):
