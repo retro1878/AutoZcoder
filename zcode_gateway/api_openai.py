@@ -8,11 +8,11 @@ import time
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
-from .deps import client_key, get_state
+from .deps import client_key, get_state, json_body
 from .opencode_shim import ClientCancelled
 from .service import NoAccountsAvailable, UpstreamFailure, aggregate_openai_stream
 from .translate_anthropic import extract_stream_error, stream_had_content
@@ -396,7 +396,7 @@ async def list_models_root(request: Request, key: str = Depends(client_key)) -> 
 @router.post("/v1/chat/completions")
 async def chat_completions(
     request: Request,
-    body: dict[str, Any] = Body(...),
+    body: dict = Depends(json_body),  # parsed once, no re-validation
     key: str = Depends(client_key),
 ):
     state = get_state(request)
@@ -497,7 +497,7 @@ async def chat_completions(
 @router.post("/v1/completions")
 async def completions(
     request: Request,
-    body: dict[str, Any] = Body(...),
+    body: dict = Depends(json_body),  # parsed once, no re-validation
     key: str = Depends(client_key),
 ):
     """Legacy text-completion shim — reuses the chat path."""

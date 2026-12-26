@@ -966,3 +966,25 @@ def test_archive_stamps_the_build_commit():
     root = Path(__file__).resolve().parent.parent
     assert '"$Format:%h$"' in (root / "zcode_gateway/_build.py").read_text(encoding="utf-8")
     assert "zcode_gateway/_build.py export-subst" in (root / ".gitattributes").read_text(encoding="utf-8")
+
+
+# ---- body intake: parsed once, no pydantic re-validation --------------------- #
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages", "/v1/responses"])
+@pytest.mark.parametrize("raw, message", [
+    (b"[1, 2]", "the request body must be a JSON object"),
+    (b"not json", "the request body is not valid JSON"),
+    (b"", "the request body is not valid JSON"),
+])
+def test_malformed_body_is_the_dialects_own_400(tmp_path, path, raw, message):
+    # The routes read the body with request.json() (a Body(dict) parameter
+    # re-validated an already-parsed dict at up to 38 ms per request). What
+    # that loses is FastAPI's generic 422, which no SDK reads usefully; a
+    # malformed body must instead be the caller's own error object.
+    cfg, _, app = _app(tmp_path)
+    with TestClient(app) as client:
+        r = client.post(path, content=raw, headers={"Authorization": f"Bearer {cfg.server.admin_key}",
+                                                     "Content-Type": "application/json"})
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["type"] == "invalid_request_error" and error["message"] == message

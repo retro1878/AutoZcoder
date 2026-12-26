@@ -17,11 +17,11 @@ import time
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
-from .deps import client_key, get_state
+from .deps import client_key, get_state, json_body
 from .api_openai import _kilo_fallback
 from .aggregate import ChatStreamState
 from .frames import SseFrameSplitter
@@ -466,7 +466,7 @@ def stream_chat_to_responses(text: str, model: str, resp_id: str) -> Any:
 @router.post("/v1/responses")
 async def create_response(
     request: Request,
-    body: dict[str, Any] = Body(...),
+    body: dict = Depends(json_body),  # parsed once, no re-validation
     key: str = Depends(client_key),
 ):
     """POST /v1/responses.

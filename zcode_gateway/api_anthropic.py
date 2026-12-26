@@ -11,11 +11,11 @@ import json
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
-from .deps import client_key, get_state
+from .deps import client_key, get_state, json_body
 from .service import NoAccountsAvailable, UpstreamFailure, aggregate_openai_stream
 from .translate_anthropic import (extract_stream_error, request_to_openai,
                                  response_to_anthropic, stream_had_content)
@@ -39,7 +39,7 @@ def _error(status: int, message: str, code: str = "",
 @router.post("/v1/messages")
 async def messages(
     request: Request,
-    body: dict[str, Any] = Body(...),
+    body: dict = Depends(json_body),  # parsed once, no re-validation
     key: str = Depends(client_key),
 ):
     state = get_state(request)
@@ -93,7 +93,7 @@ async def messages(
 @router.post("/v1/messages/count_tokens")
 async def count_tokens(
     request: Request,
-    body: dict[str, Any] = Body(...),
+    body: dict = Depends(json_body),  # parsed once, no re-validation
     key: str = Depends(client_key),
 ) -> dict:
     """Rough token estimate (~4 chars/token) — upstream exposes no counter."""

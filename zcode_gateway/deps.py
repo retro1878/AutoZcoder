@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import json
 
 from fastapi import HTTPException, Request
 
@@ -43,6 +44,21 @@ def _bearer(request: Request) -> str:
         return header[7:].strip()
     # anthropic clients may send x-api-key
     return request.headers.get("x-api-key", "").strip()
+
+
+async def json_body(request: Request) -> dict:
+    '''The request's JSON object, parsed once, without pydantic's re-validation.
+    Routes declared Body(dict) before, which re-validated an already-parsed
+    dict at up to 38 ms for a 500k-token request. A body that is not an
+    object is the route's own 400 (the app handler renders it in the
+    caller's dialect), not FastAPI's generic 422.'''
+    try:
+        body = await request.json()
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail='the request body is not valid JSON')
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail='the request body must be a JSON object')
+    return body
 
 
 async def client_key(request: Request) -> str:
