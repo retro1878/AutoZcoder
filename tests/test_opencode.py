@@ -75,6 +75,43 @@ async def test_catalog_keeps_free_by_cost_not_only_suffix():
     assert "opencode/paid-model" not in ids
 
 
+
+async def test_catalog_keeps_the_name_and_description_behind_a_codename():
+    # the ids are codenames (iceman-free, flint-v1.1-free); upstream name and
+    # description are what tell a reader which model it is, so /v1/models and
+    # the dashboard carry them. A missing name falls back to the id.
+    desc = 'Meta' + chr(39) + 's efficient reasoning model'
+    class R:
+        status_code = 200
+        def json(self):
+            return {'data': [
+                {'id': 'muse-ember-1.1-free', 'name': 'Muse Ember 1.1 Free', 'description': desc,
+                 'cost': {'text': {'input': {'price': 0}, 'output': {'price': 0}}}},
+                {'id': 'bare-free', 'cost': {'text': {'input': {'price': 0}, 'output': {'price': 0}}}},
+            ]}
+    class Http:
+        async def get(self, *a, **k): return R()
+    oc = _oc()
+    await oc.refresh_catalog(Http())
+    by_id = {m['id']: m for m in oc.catalogue()}
+    assert by_id['opencode/muse-ember-1.1-free']['name'] == 'Muse Ember 1.1 Free'
+    assert by_id['opencode/muse-ember-1.1-free']['description'] == desc
+    assert by_id['opencode/bare-free']['name'] == 'bare-free'
+    assert 'description' not in by_id['opencode/bare-free']
+    shown = {m['id']: m for m in oc.status()['models']}
+    assert shown['opencode/muse-ember-1.1-free'] == {
+        'id': 'opencode/muse-ember-1.1-free', 'name': 'Muse Ember 1.1 Free', 'description': desc}
+
+
+def test_status_recent_is_the_whole_ring():
+    # 200 entries are kept; the status used to show only the newest 50, so an
+    # id asked about an hour ago had already scrolled out of the answer
+    oc = _oc()
+    for i in range(120):
+        oc._record('m%d' % i, '1.1.1.1', 200, 10, 'http')
+    recent = oc.status()['recent']
+    assert len(recent) == 120 and recent[0]['model'] == 'm0' and recent[-1]['model'] == 'm119'
+
 # ---- identity ------------------------------------------------------------------ #
 
 def test_headers_carry_the_client_identity_and_a_fresh_session_pair():

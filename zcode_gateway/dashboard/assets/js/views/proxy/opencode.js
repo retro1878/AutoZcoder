@@ -68,7 +68,16 @@ export function createOpenCodeCard() {
         metric({ label: "Down", value: ex.down ?? 0, tone: ex.down ? "err" : null }),
         metric({ label: "Free models", value: (d.models || []).length, hint: "client " + (d.version || "?") }),
       ]),
-      (d.recent || []).length ? el("div", { class: "stack--tight" }, d.recent.slice(-8).reverse().map((r) => el("div", {
+      // the ids are codenames (iceman-free); upstream's name and description say what each one is
+      (d.models || []).length ? el("div", { class: "stack--tight" }, d.models.map((m) => el("div", {
+        class: "row row--tight text-xs",
+        title: m.description || "",
+      }, [
+        el("span", { class: "truncate", text: m.name || m.id, style: { maxWidth: "45%" } }),
+        el("span", { class: "mono faint truncate", text: (m.id || "").replace(/^opencode\//, "") }),
+        el("span", { class: "faint truncate", text: m.description || "", style: { flex: "1 1 40%" } }),
+      ]))) : null,
+      (d.recent || []).length ? el("div", { class: "stack--tight" }, d.recent.slice(-20).reverse().map((r) => el("div", {
         class: "row row--tight mono text-xs",
         title: r.model + " · " + (r.exit || "direct"),
       }, [

@@ -408,7 +408,12 @@ class OpenCode:
             # the catalog lists paid models too; only the free ones answer keyless
             if not mid or not _is_free(x):
                 continue
+            # the ids are codenames (iceman-free, flint-v1.1-free); the name and
+            # description say what the model is ("Meta's efficient reasoning
+            # model"), and the dashboard and /v1/models show them
             out.append({"id": mid, "object": "model", "owned_by": "opencode",
+                        "name": str(x.get("name") or mid),
+                        **({"description": str(x["description"])} if x.get("description") else {}),
                         "is_free": True, "catalog_group": "opencode_free",
                         "context_window": int(x.get("context_length") or 0),
                         "max_output_tokens": int(x.get("max_completion_tokens") or 0),
@@ -784,8 +789,11 @@ class OpenCode:
                 "shape_fault": self._was_shape_fault,
                 "shape": self._shape,
                 "holds": len(self._pending),
-                "models": [{"id": PREFIX + m["id"]} for m in self._models],
-                "recent": list(self._recent)[-50:]}
+                "models": [{"id": PREFIX + m["id"], "name": m.get("name", m["id"]),
+                          "description": m.get("description")} for m in self._models],
+                # the whole ring (200), not the newest 50: an id asked about an
+                # hour ago had already scrolled out of the smaller slice
+                "recent": list(self._recent)}
 
     @staticmethod
     def translate_error(status: int, body: Any) -> tuple[int, str, str]:

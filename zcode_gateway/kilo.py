@@ -500,7 +500,7 @@ class Kilo:
         ex = self.exits.counts() if self.exits is not None else {"total": 0, "ready": 0, "spent": 0, "down": 0}
         return {"enabled": self.enabled, "rotate": self.rotate,
                 "limited_for_s": self.limited(),
-                "exits": ex, "models": models, "recent": list(self._recent)[-50:]}
+                "exits": ex, "models": models, "recent": list(self._recent)}
 
     # ---- request preparation ---------------------------------------------- #
     def prepare(self, model: str, body: dict) -> tuple[str, dict, Exit | None]:
