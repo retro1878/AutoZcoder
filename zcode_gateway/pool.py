@@ -207,9 +207,11 @@ class Account:
             "has_refresh_token": bool(self.refresh_token),
             "imported_jwt": bool(self.notes.get("imported_jwt") or self.source == "jwt-import"),
             "last_error": self.last_error,
+            # writers store ts rounded to 1 decimal (once per event, not per
+            # poll: this comprehension used to be a third of to_public at
+            # 200 accounts), so the value is emitted as stored
             "error_history": [
-                {**e, "ts": round(e.get("ts", 0), 1),
-                 "ago_s": int(time.time() - e.get("ts", 0))}
+                {**e, "ago_s": int(time.time() - e.get("ts", 0))}
                 for e in list(self.error_history)[-20:]
             ],
             "notes": self.notes,
@@ -866,7 +868,7 @@ class PoolManager:
             account.error_count += 1
             account.last_error = reason or "cooling"
             account.error_history.append(
-                {"ts": time.time(), "status": None, "code": reason or "cooling",
+                {"ts": round(time.time(), 1), "status": None, "code": reason or "cooling",
                  "message": "", "state": "cooling"})
 
     async def retire(self, account: Account, reason: str = "insufficient_credits",
@@ -901,7 +903,7 @@ class PoolManager:
             account.death_reason = cause or reason
             if cause == 'plan_lost':
                 account.error_history.append(
-                    {'ts': time.time(), 'status': None, 'code': cause,
+                    {'ts': round(time.time(), 1), 'status': None, 'code': cause,
                      'message': reason, 'state': 'dead'})
         self.notify('account_dead',
                     f"account {account.id} marked DEAD — {reason}",
@@ -935,7 +937,7 @@ class PoolManager:
                 account.death_reason = reason or 'authentication_error'
                 account.last_error = reason
                 account.error_history.append(
-                    {"ts": time.time(), "status": 401, "code": "auth_dead",
+                    {"ts": round(time.time(), 1), "status": 401, "code": "auth_dead",
                      "message": reason, "state": "dead"})
                 self.notify('account_dead',
                             f"account {account.id} DEAD after {strikes} auth "
@@ -946,7 +948,7 @@ class PoolManager:
                 account.cooldown_until = time.time() + self.cfg.cooldown_seconds
                 account.last_error = f"{reason} (auth strike {n}/{strikes})"
                 account.error_history.append(
-                    {"ts": time.time(), "status": 401, "code": f"auth_strike_{n}",
+                    {"ts": round(time.time(), 1), "status": 401, "code": f"auth_strike_{n}",
                      "message": reason, "state": "cooling"})
 
     async def auth_failed(self, account: Account, reason: str = "", *,

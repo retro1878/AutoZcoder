@@ -262,7 +262,7 @@ class ChatService:
         # autopsy trail: keep the last errors for the dashboard "why" view
         try:
             account.error_history.append(
-                {"ts": time.time(), "status": status, "code": str(code),
+                {"ts": round(time.time(), 1), "status": status, "code": str(code),
                  "message": str(message)[:200], "model": model})
         except Exception:
             pass

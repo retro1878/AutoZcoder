@@ -404,3 +404,24 @@ def test_dashboard_assets_revalidate_and_shell_is_never_stored(tmp_path):
                            headers={"if-none-match": asset.headers["etag"]})
         assert again.status_code == 304
         assert client.get("/dash").headers.get("cache-control") == "no-store"
+
+
+def test_reports_survive_a_ledger_large_enough_to_spill_the_sort(store):
+    # A query_only report connection cannot create SQLite's temp sort file, so
+    # once a window's sort spilled past the page cache (60k rows did it),
+    # by_client_key and the 30d/all overview raised SQLITE_CANTOPEN and the
+    # dashboard panels 500'd. The report connection now keeps sorts in memory.
+    now = time.time()
+    rows = [(now - i * 0.5, 'a%d' % (i % 50), 'k%d' % (i % 3), 'openai', 'GLM-5.4',
+             'anthropic', 1, 200 if i % 20 else 429, 100.0 + (i % 7000),
+             12000, 800, 12800, None if i % 20 else 'http_429') for i in range(60000)]
+    with store._lock:
+        store._conn.executemany(
+            'INSERT INTO usage (ts, account_id, client_key, dialect, model, variant,'
+            ' stream, status, duration_ms, prompt_tokens, completion_tokens,'
+            ' total_tokens, error_code) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)
+        store._conn.commit()
+    assert len(store.by_client_key()) == 3
+    assert store.analytics_overview('30d')['summary']['requests'] > 0
+    assert store.analytics_overview('all')['summary']['requests'] == 60000
+    assert sum(b['requests'] for b in store.daily_buckets(14)) == 60000

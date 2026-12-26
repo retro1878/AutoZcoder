@@ -460,7 +460,7 @@ export async function mount({ root, signal }) {
     const version = ++requestVersion;
     const [accs, pool, campaign] = await Promise.all([
       api.get("/admin/accounts", { signal }),
-      api.get("/admin/pool/state", { signal }),
+      api.get("/admin/pool/state?detail=false", { signal }),
       api.get("/admin/accounts/campaign_window", { signal }).catch(() => ({ gate: false })),
     ]);
     if (signal.aborted || version !== requestVersion || (actions.busy && !force)) return;

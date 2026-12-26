@@ -106,6 +106,12 @@ class Store:
         self._read_lock = threading.Lock()
         self._read = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._read.execute("PRAGMA query_only=ON")
+        # A query_only connection cannot create the temp file a large sort or
+        # GROUP BY spills to (SQLITE_CANTOPEN, seen at 60k rows on by_client_key
+        # and the 30d/all overview): keep sorts in memory and give the reports a
+        # page cache that fits the ledger
+        self._read.execute("PRAGMA temp_store=MEMORY")
+        self._read.execute("PRAGMA cache_size=-65536")
 
     def close(self) -> None:
         with self._lock:
@@ -190,38 +196,73 @@ class Store:
         }
 
     def daily_buckets(self, days: int = 14) -> list[dict]:
-        """Per-day request/token counts for the usage dashboard."""
+        '''Per-day request/token counts for the usage dashboard.
+
+        Grouped by SQLite on the local calendar day (the label the old Python
+        loop built with strftime), so one row per day/model/status crosses
+        into Python instead of every request of the window.'''
         import datetime as _dt
         since = time.time() - days * 86400
         try:
             with self._report() as conn:
                 rows = conn.execute(
-                    """SELECT ts, model, status, total_tokens FROM usage
-                       WHERE ts >= ? ORDER BY ts""", (since,)).fetchall()
+                    '''SELECT strftime('%m-%d', ts, 'unixepoch', 'localtime') AS day,
+                              model, status, COUNT(*), COALESCE(SUM(total_tokens), 0), MIN(ts)
+                       FROM usage WHERE ts >= ?
+                       GROUP BY day, model, status ORDER BY MIN(ts)''', (since,)).fetchall()
         except Exception:
             return []
         buckets: dict[str, dict] = {}
-        for ts, model, status, tokens in rows:
-            day = _dt.datetime.fromtimestamp(ts).strftime("%m-%d")
-            b = buckets.setdefault(day, {"day": day, "requests": 0,
-                                         "ok": 0, "tokens": 0, "models": {}})
-            b["requests"] += 1
+        for day, model, status, count, tokens, _first in rows:
+            b = buckets.setdefault(day, {'day': day, 'requests': 0,
+                                         'ok': 0, 'tokens': 0, 'models': {}})
+            b['requests'] += count
             if status == 200:
-                b["ok"] += 1
-            b["tokens"] += tokens or 0
-            b["models"][model] = b["models"].get(model, 0) + 1
+                b['ok'] += count
+            b['tokens'] += tokens
+            b['models'][model] = b['models'].get(model, 0) + count
         out = []
         for i in range(days - 1, -1, -1):
-            day = (_dt.datetime.now() - _dt.timedelta(days=i)).strftime("%m-%d")
-            b = buckets.get(day, {"day": day, "requests": 0, "ok": 0,
-                                  "tokens": 0, "models": {}})
-            b["models"] = sorted(b["models"].items(), key=lambda kv: -kv[1])[:5]
+            day = (_dt.datetime.now() - _dt.timedelta(days=i)).strftime('%m-%d')
+            b = buckets.get(day, {'day': day, 'requests': 0, 'ok': 0,
+                                  'tokens': 0, 'models': {}})
+            b['models'] = sorted(b['models'].items(), key=lambda kv: -kv[1])[:5]
             out.append(b)
         return out
 
     # ------------------------------------------------------------------ #
     # analytics (pro dashboard)
     # ------------------------------------------------------------------ #
+
+    def hourly_series(self, hours: int = 24) -> list[dict]:
+        '''Per-hour requests/tokens/errors for the analytics chart.
+
+        Grouped by SQLite on the local clock hour, the label the old Python
+        loop built with strftime.'''
+        import datetime as _dt
+        since = time.time() - hours * 3600
+        with self._report() as conn:
+            rows = conn.execute(
+                '''SELECT strftime('%m-%d %H:00', ts, 'unixepoch', 'localtime') AS hr,
+                          status, COUNT(*), COALESCE(SUM(total_tokens), 0)
+                   FROM usage WHERE ts >= ? GROUP BY hr, status''', (since,)).fetchall()
+        buckets: dict[str, dict] = {}
+        for hr, status, count, tokens in rows:
+            b = buckets.setdefault(hr, {'hour': hr, 'requests': 0, 'ok': 0,
+                                        'errors': 0, 'tokens': 0})
+            b['requests'] += count
+            if status == 200:
+                b['ok'] += count
+            else:
+                b['errors'] += count
+            b['tokens'] += tokens
+        out = []
+        now = _dt.datetime.now()
+        for i in range(hours - 1, -1, -1):
+            hr = (now - _dt.timedelta(hours=i)).strftime('%m-%d %H:00')
+            out.append(buckets.get(hr, {'hour': hr, 'requests': 0, 'ok': 0,
+                                        'errors': 0, 'tokens': 0}))
+        return out
 
     def _latency(self, conn: sqlite3.Connection, condition: str, params: tuple,
                  fractions=(("p50", .50), ("p95", .95), ("p99", .99))) -> dict:
@@ -309,33 +350,6 @@ class Store:
                     row["tokens"] = row.pop("total_tokens")
                 result["by_" + dimension] = rows
         return result
-
-    def hourly_series(self, hours: int = 24) -> list[dict]:
-        """Per-hour requests/tokens/errors for the analytics chart."""
-        import datetime as _dt
-        since = time.time() - hours * 3600
-        with self._report() as conn:
-            rows = conn.execute(
-                """SELECT ts, status, total_tokens, prompt_tokens, completion_tokens
-                   FROM usage WHERE ts >= ? ORDER BY ts""", (since,)).fetchall()
-        buckets: dict[str, dict] = {}
-        for ts, status, tokens, pt, ct in rows:
-            hr = _dt.datetime.fromtimestamp(ts).strftime("%m-%d %H:00")
-            b = buckets.setdefault(hr, {"hour": hr, "requests": 0, "ok": 0,
-                                        "errors": 0, "tokens": 0})
-            b["requests"] += 1
-            if status == 200:
-                b["ok"] += 1
-            else:
-                b["errors"] += 1
-            b["tokens"] += tokens or 0
-        out = []
-        now = _dt.datetime.now()
-        for i in range(hours - 1, -1, -1):
-            hr = (now - _dt.timedelta(hours=i)).strftime("%m-%d %H:00")
-            out.append(buckets.get(hr, {"hour": hr, "requests": 0, "ok": 0,
-                                        "errors": 0, "tokens": 0}))
-        return out
 
     def latency_percentiles(self, since_seconds: int = 86400) -> dict:
         """p50/p90/p99 duration of successful requests. Same window (half-open

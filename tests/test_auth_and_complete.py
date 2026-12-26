@@ -132,7 +132,9 @@ async def test_complete_aggregates_stream_and_releases(tmp_path):
     assert b"hello" in result.raw
     assert resp.closed                       # the stream was closed
     assert account.in_flight == 0            # the reservation was released
-    # recorded as a non-stream exchange with usage tokens
+    # recorded as a non-stream exchange with usage tokens; the write runs on a
+    # worker thread, so drain the pending records before reading the ledger
+    await svc.aclose()
     summary = svc.store.summary()
     assert summary["requests"] == 1
     assert summary["total_tokens"] == 4

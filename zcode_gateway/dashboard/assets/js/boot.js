@@ -108,7 +108,7 @@ function paintStatus(up) {
 /** Pool readiness and the Zcode app chip, polled independently of the view. */
 async function paintChips() {
   try {
-    const pool = await api.get("/admin/pool/state");
+    const pool = await api.get("/admin/pool/state?detail=false");
     const total = Object.values(pool.by_state || {}).reduce((a, b) => a + b, 0);
     const chip = $("#chip-pool");
     chip.textContent = pool.ready + "/" + total + " ready";

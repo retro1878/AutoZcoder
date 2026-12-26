@@ -398,6 +398,7 @@ async def test_native_complete_and_usage(service):
     assert message['stop_reason']=='tool_use'
     assert service.client.responses[0].closed
     assert (await service.pool.all())[0].in_flight==0
+    await service.aclose()                     # the usage write is off-loop; drain it
     assert service.store.summary()['total_tokens']==4
 
 @pytest.mark.asyncio

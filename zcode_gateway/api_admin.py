@@ -50,8 +50,12 @@ def _admin_expiry(value: Any) -> int:
 
 
 @router.get("/pool/state")
-async def pool_state(request: Request, key: str = Depends(admin_key)) -> dict:
-    return await get_state(request).pool.snapshot()
+async def pool_state(request: Request, key: str = Depends(admin_key), detail: bool = True) -> dict:
+    # detail=false skips the per-account list (a sha256 of each token and a
+    # 20-entry error history per account, ~700 KB at 200 accounts): the
+    # dashboard chips and the Accounts view header read only the counts,
+    # and they poll this every 6-10 s
+    return await get_state(request).pool.snapshot(detail=detail)
 
 
 @router.get("/accounts")
