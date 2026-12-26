@@ -32,6 +32,16 @@ from .peer import peer_is_local
 
 log = logging.getLogger("zcode_gateway.dash")
 
+
+def _add_gen_dir_to_path(gen_dir) -> None:
+    """Put the generator folder on sys.path once. These routes are reached by
+    the dashboard's 3 s polls and each call inserted the same path again, so
+    sys.path grew by one copy per poll forever and every import scanned them.
+    (api_dash keeps .generator lazy on purpose, so this is defined here too.)"""
+    p = str(gen_dir)
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
 router = APIRouter(tags=["dashboard"])
 
 def _dash_dir() -> Path:
@@ -1215,7 +1225,7 @@ def _referral_needs_finish(zjwt: str) -> bool:
         gen_dir, _checked = resolve_zcodeauto_dir("")
         if gen_dir is None:
             return False
-        sys.path.insert(0, str(gen_dir))
+        _add_gen_dir_to_path(gen_dir)
         from invite_claim import referral_summary
         s = referral_summary(zjwt, log=lambda *a: None) or {}
         t = s.get("tasks") or {}
@@ -1238,7 +1248,7 @@ def _start_referral_finisher(mgr, interval_sec: int = 600) -> None:
                 pending = mgr.pending_referrals()
                 if not pending:
                     continue
-                sys.path.insert(0, str(mgr.gen_dir))
+                _add_gen_dir_to_path(mgr.gen_dir)
                 from invite_claim import send_one_message, referral_summary
                 for email, zjwt in list(pending.items()):
                     try:
@@ -1533,7 +1543,7 @@ def _generator_for_state(state):
             if not chat_token or not chat_token.startswith("eyJ"):
                 return
             try:
-                sys.path.insert(0, str(gen_dir))
+                _add_gen_dir_to_path(gen_dir)
                 from plan_check import get_zcode_jwt, get_plan
                 from .accounts_dir_bridge import mint_and_register
                 # Both steps hit the same flaky edge as the worker (a bare 502
@@ -1676,7 +1686,7 @@ def _generator_for_state(state):
         def register_account(info: dict):
             if not info.get("auto_generate"):
                 return _register_account_impl(info)
-            sys.path.insert(0, str(gen_dir))
+            _add_gen_dir_to_path(gen_dir)
             from plan_check import request_route
             with request_route(info.get("registration_proxy") or None):
                 return _register_account_impl(info)

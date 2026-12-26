@@ -112,9 +112,9 @@ class _Bridge:
                 client, _ = self._srv.accept()
             except OSError:
                 return
-            t = threading.Thread(target=self._serve, args=(client,), daemon=True)
-            t.start()
-            self._threads.append(t)
+            threading.Thread(target=self._serve, args=(client,), daemon=True).start()
+            # per-connection servers are daemons nothing joins; retaining them
+            # here leaked one dead Thread object per TLS connection
 
     def _serve(self, client: socket.socket) -> None:
         try:
