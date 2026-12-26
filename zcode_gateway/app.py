@@ -314,7 +314,7 @@ async def _notify_status_loop(state) -> None:
     await asyncio.sleep(30.0)
     while True:
         try:
-            snap = await state.pool.snapshot()
+            snap = await state.pool.snapshot(detail=False)
             now_up = int(snap.get("ready") or 0) > 0
             if up is not None and now_up != up:
                 center.deliver("Pool recovered" if now_up else "No account ready",

@@ -82,7 +82,7 @@ async def metrics(request: Request, since: int | None = None) -> dict:
     if not _ops_exposed(request):
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
     state = request.app.state.app_state
-    snapshot = await state.pool.snapshot()
+    snapshot = await state.pool.snapshot(detail=False)
     window = 86_400 if since is None else (since or None)
     summary = await asyncio.to_thread(state.store.summary, since_seconds=window)
     return {
