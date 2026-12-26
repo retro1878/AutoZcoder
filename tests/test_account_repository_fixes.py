@@ -328,13 +328,15 @@ def test_password_resolution_uses_pooled_owner_not_email_filename_or_notes(tmp_p
     for name, fields in snapshots.items():
         accounts_dir.write_snapshot(tmp_path / name, fields)
     parsed = []
-    original = accounts_dir.parse_snapshot
+    original = Path.read_text
 
-    def record(path):
+    def record(path, *args, **kwargs):
+        # the scan reads each validated file directly (parse_snapshot would
+        # re-lock and re-resolve per file), so observe the read itself
         parsed.append(path.name)
-        return original(path)
+        return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(accounts_dir, "parse_snapshot", record)
+    monkeypatch.setattr(Path, "read_text", record)
     assert accounts_dir.resolve_account_passwords(tmp_path, [first, second]) == {
         "one": "Dummy-One-42!", "two": "Dummy-Two-42!",
     }

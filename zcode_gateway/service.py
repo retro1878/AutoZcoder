@@ -109,17 +109,31 @@ def _split_sse_frames(pending, scan_from=0):
     the new bytes per chunk instead of a copy and a rescan of everything so far
     (a 400 KB frame in 8 KB pieces was 245-438 ms; now 32). Returns the frames,
     the remaining partial bytes (a new bytearray; the input is consumed) and the
-    next scan offset."""
+    next scan offset.
+
+    The separators are located with bytes.find instead of a regex, and a
+    second separator can only exist when at least two bytes follow the first:
+    the one-frame-per-chunk shape of a token stream stops after one search
+    instead of rescanning the rest for a separator that is not there (that
+    second search was half of this function's cost)."""
     frames = []
     pos = 0
-    search_from = max(0, scan_from - 3)       # a separator may straddle the old end
+    start = max(0, scan_from - 3)             # a separator may straddle the old end
     while True:
-        match = _FRAME_END_RE.search(pending, search_from)
-        if not match:
+        i = pending.find(b'\n\n', start)
+        j = pending.find(b'\r\r', start)
+        k = pending.find(b'\r\n\r\n', start)
+        if i < 0 and j < 0 and k < 0:
             break
-        frames.append(bytes(pending[pos:match.start()]))
-        pos = match.end()
-        search_from = pos
+        # earliest match wins; the CRLF pair is 4 bytes, the others 2
+        if i < 0 or (0 <= j < i) or (0 <= k < i):
+            i = j if j >= 0 and (k < 0 or j <= k) else k
+        end = i + (4 if i == k and pending[i:i + 4] == b'\r\n\r\n' else 2)
+        frames.append(bytes(pending[pos:i]))
+        pos = end
+        start = pos
+        if len(pending) - start < 2:
+            break                             # no room for another separator
     if pos == len(pending):
         pending.clear()                        # every chunk so far consumed: nothing to carry
         return frames, pending, 0

@@ -700,13 +700,28 @@ def split_sse_lines(text: str) -> list[str]:
     return _SSE_LINE_BREAK.split(text or "")
 
 
+_SSE_FRAME_SEP = re.compile(r'\r\n\r\n|\n\n|\r\r')
+
+
 def iter_sse_events(chunk_text):
     events = []
-    for frame in __import__('re').split(r'\r\n\r\n|\n\n|\r\r', chunk_text):
+    # the stream reader hands over one already-split frame at a time; only
+    # re-split when a separator is actually present (captured whole streams)
+    if _SSE_FRAME_SEP.search(chunk_text):
+        frames = _SSE_FRAME_SEP.split(chunk_text)
+    else:
+        frames = [chunk_text]
+    for frame in frames:
         # SSE spec: strip the field name and EXACTLY one optional leading
-        # space — lstrip(' ') ate multi-space-prefixed payloads
+        # space — lstrip(' ') ate multi-space-prefixed payloads. Lines
+        # split on LF with a trailing CR trimmed; a bare-CR stream keeps the
+        # regex (the regex line split was ~40% of the per-token loop)
+        if '\r' in frame and '\n' not in frame:
+            raw_lines = split_sse_lines(frame)
+        else:
+            raw_lines = [l[:-1] if l.endswith('\r') else l for l in frame.split('\n')]
         lines = [line[5:][1:] if line[5:].startswith(' ') else line[5:]
-                 for line in split_sse_lines(frame) if line.startswith('data:')]
+                 for line in raw_lines if line.startswith('data:')]
         if not lines: continue
         data = '\n'.join(lines)
         if not data.strip(): continue

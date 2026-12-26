@@ -166,7 +166,10 @@ def resolve_account_passwords(directory: str | Path, accounts: list[Account]) ->
                     path = snapshot_path(folder, candidate.name)
                     if not path.is_file():
                         continue
-                    fields = parse_snapshot(path)
+                    # already inside the transaction, on a validated path:
+                    # parse_snapshot would re-lock and resolve the folder and
+                    # the file again (3.2 ms per account on a polled endpoint)
+                    fields = parse_snapshot_text(path.read_text(encoding="utf-8"))
                     owner = snapshot_account_id(fields)
                 except (OSError, ValueError):
                     continue
