@@ -344,11 +344,18 @@ class Kilo:
                 return False
             return True
 
+        # one pass over the health table, aggregated per model: the old rank()
+        # rescanned every (exit, model) entry once per candidate, and the table
+        # grows with every exit IP x model (181-310 ms at 20k entries)
+        agg: dict[str, list] = {}
+        for (ip, mid), v in self._health.items():
+            a = agg.setdefault(mid, [0, 0, 0])
+            a[0] = max(a[0], v.get("last_429", 0))
+            a[1] += v.get("fail", 0)
+            a[2] += v.get("ok", 0)
+
         def rank(m: dict) -> tuple:
-            h = [v for (ip, mid), v in self._health.items() if mid == m["id"]]
-            recent_429 = max((v.get("last_429", 0) for v in h), default=0)
-            fails = sum(v.get("fail", 0) for v in h)
-            oks = sum(v.get("ok", 0) for v in h)
+            recent_429, fails, oks = agg.get(m["id"], (0, 0, 0))
             # least recently rate-limited first, then lowest failure share, then most context
             return (recent_429 > now - LIMIT_PAUSE_S, (fails / (fails + oks)) if fails else 0.0,
                     -(m["context_window"] or 0))
@@ -450,6 +457,9 @@ class Kilo:
     def _record(self, model: str, exit_ip: str | None, status: int, ms: int, kind: str) -> None:
         key = (exit_ip or "direct", model)
         h = self._health.setdefault(key, {"ok": 0, "fail": 0, "last_429": 0, "ms_total": 0, "n": 0})
+        h["seen"] = _now()
+        if len(self._health) > self.HEALTH_CAP:
+            self._prune_health()
         if status == 200:
             h["ok"] += 1
         else:
@@ -460,6 +470,22 @@ class Kilo:
         h["ms_total"] += ms
         self._recent.append({"t": _now(), "model": model, "exit": exit_ip or "direct",
                              "status": status, "ms": ms, "kind": kind})
+
+    HEALTH_CAP = 4096          # (exit ip, model) entries kept before the old ones go
+    HEALTH_KEEP_S = 86400      # a day: an exit unused that long has rotated out
+
+    def _prune_health(self) -> None:
+        """Drop health entries not seen for a day, once the table is large.
+
+        Keyed by exit IP x model, the table grew with every distinct zc-xray
+        port (remapped to a fresh IP on each refresh) forever; rank() then
+        scanned all of it on every Kilo request. An exit unused for a day no
+        longer affects a ranking that only reads recent 429s. Entries without
+        a `seen` stamp are kept: the table is small then, or a test wrote it."""
+        cutoff = _now() - self.HEALTH_KEEP_S
+        stale = [k for k, v in self._health.items() if isinstance(v.get("seen"), (int, float)) and v["seen"] < cutoff]
+        for k in stale[:max(0, len(self._health) - self.HEALTH_CAP // 2)]:
+            del self._health[k]
 
     def status(self) -> dict:
         models = []
