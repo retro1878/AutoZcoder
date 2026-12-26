@@ -1887,6 +1887,9 @@ def countries_for(ips, budget_s=8.0, lookup=None):
     now = time.time()
     # pages poll this: an address no provider could place is not asked again for a while
     unknown = [ip for ip in ips if ip not in out and now - _GEO_MISSES.get(ip, 0) > GEO_RETRY_SECONDS]
+    if len(_GEO_MISSES) > 5000:            # one key per unresolvable IP, never pruned
+        for ip in [ip for ip, t in _GEO_MISSES.items() if now - t > GEO_RETRY_SECONDS]:
+            del _GEO_MISSES[ip]
     if unknown:
         found = (lookup or geo.lookup_many)(unknown, budget_s=budget_s) or {}
         if found:

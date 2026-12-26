@@ -1704,7 +1704,7 @@ class ProxyChecker:
     # list is understood identically in the CLI and the dashboard.
 
     def _proxy_pool(self):
-        sys.path.insert(0, str(self.gen_dir))
+        _add_gen_dir_to_path(self.gen_dir)
         import proxy_pool
         proxy_pool.set_output_dir(str(self.data_dir))
         return proxy_pool
@@ -1727,7 +1727,7 @@ class ProxyChecker:
         return n
 
     def _import_local(self, text: str, into_good: bool, default_proto: str) -> int:
-        sys.path.insert(0, str(self.gen_dir))
+        _add_gen_dir_to_path(self.gen_dir)
         import proxy_parse as pp
         entries = [pp.to_url(e["proto"], e["host"], e["port"], e["auth"])
                    for e in pp.parse_proxy_list(text, default_proto or "http")]
@@ -2170,6 +2170,15 @@ def _read_text_cached(path, encoding="utf-8") -> str | None:
             _text_cache.clear()
         _text_cache[str(path)] = (key, now + _TEXT_TTL, text)
     return text
+
+
+def _add_gen_dir_to_path(gen_dir) -> None:
+    """Put the generator folder on sys.path once. The dashboard's 3 s polls
+    reach the pool helpers, and each call inserted the same path again: after
+    a day of polling sys.path held thousands of copies, scanned on every import."""
+    p = str(gen_dir)
+    if p not in sys.path:
+        sys.path.insert(0, p)
 
 
 class GeneratorManager:
@@ -2914,6 +2923,7 @@ class GeneratorManager:
         return dead
 
     def _claim_done(self, job: ClaimJob) -> None:
+        self._cap_finished(getattr(self, "claims", None) or {})
         self._log_claim(job)          # every outcome, before the landed-only work below
         if job.kind == "start" and claim_result_landed(job.result):
             # Reuse the grant ledger so recovery stays idempotent after restart.
@@ -5645,7 +5655,26 @@ class GeneratorManager:
                 "groups": {g: sorted(({"key": k, "signups": v[0], "plans": v[1]} for k, v in d.items()),
                                      key=lambda x: -x["signups"]) for g, d in groups.items()}}
 
+    FINISHED_KEEP = 50           # finished workers/claims kept for the board, newest kept
+
+    def _cap_finished(self, jobs: dict) -> None:
+        """Keep the board's finished entries bounded. A finished GenWorker
+        holds its 60-key env, 400 log lines and result; a ClaimJob 220 lines
+        and its claim JSON - and until the user clicked "Clear finished" every
+        one ever run was serialized into status() on every 3 s poll. Running
+        jobs are never touched. Takes the manager lock when there is one (a
+        test may drive a manager built without full state, and then there is
+        nothing to cap)."""
+        lock = getattr(self, "_lock", None)
+        if lock is None or not hasattr(self, "FINISHED_KEEP"):
+            return
+        with lock:
+            finished = [k for k, j in jobs.items() if getattr(j, "done", None) is not None and j.done.is_set()]
+            for k in finished[:max(0, len(finished) - self.FINISHED_KEEP)]:
+                jobs.pop(k, None)
+
     def _worker_done(self, w: GenWorker):
+        self._cap_finished(getattr(self, "workers", None) or {})
         if w.stopped or self._closed.is_set():
             w.result = {"qualified": False, "category": "stopped" if w.stopped else "failed"}
             return

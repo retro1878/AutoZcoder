@@ -382,6 +382,8 @@ class Store:
 class JsonlCapture:
     """Writes every upstream exchange in the same shape as the Phase-1 capture."""
 
+    MAX_BYTES = 100 * 1024 * 1024     # one capture file; the previous is kept as .1.jsonl
+
     def __init__(self, capture_dir: str, enabled: bool = True) -> None:
         self.enabled = enabled
         self.dir = Path(capture_dir)
@@ -392,6 +394,7 @@ class JsonlCapture:
         # one JSONL file while the append lock is per-process
         self.path = self.dir / f"gateway-{stamp}-{os.getpid()}.jsonl"
         self._lock = threading.Lock()
+        self._bytes = 0
 
     @staticmethod
     def _redact_auth(value: str) -> str:
@@ -434,5 +437,15 @@ class JsonlCapture:
         }
         line = json.dumps(record, ensure_ascii=False)
         with self._lock:
+            # rotate at 100 MB: one file per process with no cap grew for as
+            # long as the gateway ran, at up to 200 KB of body per request
+            if self._bytes + len(line) > self.MAX_BYTES:
+                rotated = self.path.with_suffix(".1.jsonl")
+                try:
+                    os.replace(self.path, rotated)
+                except OSError:
+                    pass
+                self._bytes = 0
             with open(self.path, "a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
+            self._bytes += len(line) + 1

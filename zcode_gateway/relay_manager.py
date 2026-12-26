@@ -287,6 +287,24 @@ class RelayManager:
                 out.append(value)
         return out
 
+    def _forget_unknown_locked(self) -> None:
+        """Drop health bookkeeping for relays that no longer exist. Both tables
+        are keyed by URL, and a relay that was deleted kept its entry forever;
+        the vpn table is keyed by a socks5 port that zc-xray remaps on every
+        refresh, so it grew by one entry per refresh per relay. Caller holds
+        self._lock. Only runs when a table is large, so a small relay set never
+        pays for the scan."""
+        cached = self._cache            # parsed relays.json, read under the lock we hold
+        if cached is None:
+            return
+        known = {r.get("url") for r in cached.get("relays", []) if r.get("url")}
+        if len(self._fail_times) > 64:
+            for url in [u for u in self._fail_times if u not in known]:
+                del self._fail_times[url]
+        if len(self._vpn_health) > 64:
+            for url in [u for u in self._vpn_health if u not in known]:
+                del self._vpn_health[url]
+
     def _vpn_entries(self, settings: dict[str, Any]) -> list[dict[str, Any]]:
         """Ephemeral relay rows for the selected, currently connected exits."""
         if self._vpn_resolver is None:
@@ -456,6 +474,7 @@ class RelayManager:
             recent = [t for t in self._fail_times.get(relay_url, [])
                       if now - t < REPEAT_ALERT_WINDOW_S] + [now]
             self._fail_times[relay_url] = recent
+            self._forget_unknown_locked()
         log.warning("relay %s failed (%s); cooled %.0fs", host,
                     reason or "no detail", FAIL_COOLDOWN_S)
         if self._notify is None:
