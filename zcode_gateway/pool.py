@@ -1006,7 +1006,12 @@ class PoolManager:
 
     # -- reporting -------------------------------------------------------- #
 
-    async def snapshot(self) -> dict:
+    async def snapshot(self, detail: bool = True) -> dict:
+        """Pool state for the dashboard. `detail=False` skips the per-account
+        `to_public()` list (a sha256 of each token, a 50-entry error history)
+        and returns every other key unchanged: /metrics, the status chip and
+        the notify loop read only those, and polled for all of them it was
+        5-20 ms of work nine times a minute for numbers they never used."""
         accounts = await self.all()
         # A cooldown that has run out is usable again, but nothing flips the
         # state until the account is next used. Flip it at read time, or the
@@ -1029,7 +1034,7 @@ class PoolManager:
             "ready_paid": sum(1 for a in accounts if a.is_ready(require_paid=True)),
             "paid_exhausted": sum(1 for a in accounts if a.paid_exhausted),
             "affinity": self.affinity_snapshot(),
-            "detail": [a.to_public() for a in accounts],
+            "detail": [a.to_public() for a in accounts] if detail else [],
         }
 
     async def ready_count(self, require_paid: bool = False) -> int:

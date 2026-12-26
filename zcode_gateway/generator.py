@@ -1277,12 +1277,20 @@ def _pick_scraped(pool, **kw):
 
 
 def _is_local_proxy(url: str) -> bool:
-    """A proxy on this machine (127.x, ::1, localhost), such as a zc-xray exit."""
-    from urllib.parse import urlsplit
-    try:
-        host = (urlsplit(url).hostname or "").lower()
-    except ValueError:
+    """A proxy on this machine (127.x, ::1, localhost), such as a zc-xray exit.
+
+    The host is taken by hand: this runs once per pool line on every dashboard
+    poll (thousands of times), and `urlsplit` plus a function-level import
+    was two thirds of what the Generator status poll cost."""
+    if "://" not in url:                          # urlsplit reads a bare host:port as a path: no host
         return False
+    rest = url.split("://", 1)[1]
+    host_part = rest.rpartition("@")[2]          # drop user:pass@
+    if host_part.startswith("["):                 # [::1]:1080
+        host = host_part[1:host_part.find("]")]
+    else:
+        host = host_part.split(":", 1)[0].split("/", 1)[0]
+    host = host.lower()
     return host in ("localhost", "::1") or host.startswith("127.")
 
 
@@ -2126,6 +2134,42 @@ class ClaimJob:
             never_started = not self._started
         if never_started:
             self._finish(notify=False)
+
+
+_PROXY_HOST_RE = re.compile(r"://(?:[^@/]+@)?([^:/]+)")
+_text_cache: dict = {}                 # path -> ((mtime_ns, size), expires, text)
+_text_cache_lock = threading.Lock()
+_TEXT_TTL = 0.5
+
+
+def _read_text_cached(path, encoding="utf-8") -> str | None:
+    """`Path.read_text` for files the dashboard polls: options() and the two
+    count helpers each re-read proxies.txt, proxies_bad.txt, proxies_used.txt,
+    pool.json and ip_country.json, so one poll parsed the same five files a
+    dozen times (391 ms with a 3000-line pool). Keyed on (mtime_ns, size) so a
+    rewrite is seen on the next call, with a half-second TTL as the backstop
+    for two writes inside one filesystem tick. None when it cannot be read."""
+    if not isinstance(path, Path):
+        path = Path(path)
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = (st.st_mtime_ns, st.st_size)
+    now = time.monotonic()
+    with _text_cache_lock:
+        hit = _text_cache.get(str(path))
+        if hit is not None and hit[0] == key and hit[1] > now:
+            return hit[2]
+    try:
+        text = path.read_text(encoding=encoding, errors="ignore")
+    except OSError:
+        return None
+    with _text_cache_lock:
+        if len(_text_cache) > 64:
+            _text_cache.clear()
+        _text_cache[str(path)] = (key, now + _TEXT_TTL, text)
+    return text
 
 
 class GeneratorManager:
@@ -4549,8 +4593,10 @@ class GeneratorManager:
         used = self._load_used()
         excluded = bad | used
         try:
-            lines = [ln.strip() for ln in self.pool_file.read_text(
-                encoding="utf-8", errors="ignore").splitlines()
+            pool_text = _read_text_cached(self.pool_file)
+            if pool_text is None:
+                return {}
+            lines = [ln.strip() for ln in pool_text.splitlines()
                 if ln.strip() and ln.strip() not in excluded]
         except OSError:
             return {}
@@ -4579,7 +4625,7 @@ class GeneratorManager:
         # status() is polled by the dashboard, so it NEVER touches the network:
         # countries come from the cache and from pool.json, and are filled in by
         # the "Look up countries" action (online lookup in the proxy checker)
-        ip_re = re.compile(r"://(?:[^@/]+@)?([^:/]+)")
+        ip_re = _PROXY_HOST_RE
         from collections import Counter
         counts = Counter()
         schemes = self._proxy_type_schemes()
@@ -4623,14 +4669,17 @@ class GeneratorManager:
             except (OSError, ValueError):
                 pass
         try:
-            for ln in self.pool_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            pool_text = _read_text_cached(self.pool_file)
+            if pool_text is None:
+                return counts
+            for ln in pool_text.splitlines():
                 v = ln.strip()
                 if not v or v in excluded or "://" not in v:
                     continue
                 if scope and (_is_local_proxy(v) != (scope == "local")):
                     continue
                 if target_country != "ALL":
-                    m = re.search(r"://(?:[^@/]+@)?([^:/]+)", v)
+                    m = _PROXY_HOST_RE.search(v)
                     if not m or cache.get(m.group(1), "") not in targets:
                         continue
                 scheme = v.split("://", 1)[0].lower()
@@ -4656,6 +4705,7 @@ class GeneratorManager:
 
     def options(self) -> dict:
         tc = self._types_counts("external")
+        countries = self._country_counts()        # once: served two ways below
         return {"captcha": self.captcha, "ip_source": self.ip_source,
                 "ip_sources": self.ip_source_list(), "ip_mode": self.ip_mode,
                 "ip_pick": self.ip_pick, "ip_exits": self.ip_exit_choices(),
@@ -4674,12 +4724,12 @@ class GeneratorManager:
                 "local_available": len(self.local_exits.ready()),
                 "reputation_check": self.reputation_check,
                 "countries": self.countries,
-                "countries_by_source": self.countries_by_source(),
+                "countries_by_source": self.countries_by_source(pool_counts=countries),
                 "reputation_label": self.reputation_label(),
                 "reputation_key_set": bool(self.checker.extra_env.get("ZAI_ABUSEIPDB_KEY")),
                 "local_configured": self.local_exits.configured(),
                 "country": getattr(self, "country", "ALL"),
-                "countries_available": self._country_counts(),
+                "countries_available": countries,
                 "pin_proxy": self.pin_proxy, "retries": self.retries,
                 "claim": self.claim, "claim500": self.claim500,
                 "claim_start": self.claim_start,
@@ -5279,12 +5329,14 @@ class GeneratorManager:
             return rep(ip) if rep else (True, "")
         return accept
 
-    def countries_by_source(self) -> dict[str, dict[str, int]]:
+    def countries_by_source(self, pool_counts: dict[str, int] | None = None) -> dict[str, dict[str, int]]:
         """Usable exits per country for each IP source, for the country picker.
-        Never filtered by the current choice, so every option stays visible."""
+        Never filtered by the current choice, so every option stays visible.
+        `pool_counts`: the caller's own `_country_counts()` result, so one
+        poll does not parse the pool twice."""
         # read-only: never touches self.countries / self.country (a worker may be
         # launching with them right now)
-        pool = self._country_counts()
+        pool = self._country_counts() if pool_counts is None else pool_counts
         local_ready = self.local_exits.ready()
         cc = self._exit_countries([e["exit_ip"] for e in local_ready])
         local: dict[str, int] = {}

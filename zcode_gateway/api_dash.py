@@ -340,7 +340,7 @@ async def dash_settings(request: Request, key: str = Depends(admin_key)) -> dict
     state = get_state(request)
     cfg = state.cfg
     cfg_path = _config_path(state)
-    raw = _read_config_raw(cfg_path) if cfg_path else {}
+    raw = await asyncio.to_thread(_read_config_raw, cfg_path) if cfg_path else {}
 
     def _flat(path: str, default: Any = None) -> Any:
         cur: Any = raw
@@ -2106,7 +2106,8 @@ async def _vpn_action(fn, *args) -> dict:
 
 @router.get("/admin/dash/generator/vpn/status")
 async def generator_vpn_status(request: Request, key: str = Depends(admin_key)) -> dict:
-    return _generator(request).vpn_status()
+    # polled every 3 s; both pools' status() walk the filesystem for the client
+    return await asyncio.to_thread(_generator(request).vpn_status)
 
 
 @router.post("/admin/dash/generator/vpn/surfshark/keys")
@@ -2177,7 +2178,9 @@ async def generator_start(request: Request, body: dict = Body(default={}),
 @router.get("/admin/dash/generator/auto")
 async def auto_generate_status(request: Request, key: str = Depends(admin_key)) -> dict:
     manager = _generator(request)
-    return _auto_public(manager.auto_generate, manager)
+    # polled every 3 s; _auto_public reads and parses the proxy pool files
+    # (~275 ms with a 3000-line pool), which must not run on the event loop
+    return await asyncio.to_thread(_auto_public, manager.auto_generate, manager)
 
 
 def _auto_public(controller, manager=None) -> dict:
