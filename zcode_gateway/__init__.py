@@ -1,4 +1,4 @@
-__version__ = "3.2.0.12"
+__version__ = "3.2.0.13"
 
 from ._build import COMMIT as _commit
 
