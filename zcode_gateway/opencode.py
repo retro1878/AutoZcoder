@@ -181,10 +181,27 @@ def _text_of(content: Any) -> str:
     return ""
 
 
+def _copy_tool(t):
+    """A tool dict with its `function` dict copied - the two levels prepare()
+    writes to - and nothing deeper copied (parameters are only read)."""
+    if not isinstance(t, dict):
+        return t
+    fn = t.get("function")
+    out = dict(t)
+    if isinstance(fn, dict):
+        out["function"] = dict(fn)
+    return out
+
+
 def _stated_directory(messages: list) -> str | None:
-    """The directory an agent's own prompt names, if it names one."""
+    """The directory an agent's own prompt names, if it names one.
+
+    Only the prompt-bearing roles are read: the `<cwd>` / `Working directory:`
+    markers come from a system or user prompt, never from an assistant reply
+    or a tool result. A 600-message conversation with 4 KB tool results spent
+    45-88 ms regexing exactly those on every turn."""
     for m in messages:
-        if isinstance(m, dict):
+        if isinstance(m, dict) and m.get("role") in ("system", "user", "developer"):
             for pattern in _STATED:
                 found = pattern.search(_text_of(m.get("content")))
                 if found:
@@ -634,8 +651,18 @@ class OpenCode:
         the real other shape and tool names are not hashed twice."""
         upstream_model = self.upstream_id(model)
         out = {k: v for k, v in body.items() if not k.startswith("_")}
-        out["messages"] = json.loads(json.dumps(out.get("messages") or []))
-        out["tools"] = json.loads(json.dumps(out.get("tools") or []))
+        # Copy messages and tools shallowly, one dict per message: prepare only
+        # ever replaces top-level keys on a message (the system content below)
+        # and rewrites the list itself, never a nested structure - so the deep
+        # json round-trip that used to copy everything was 54-68 ms per turn on
+        # a large conversation for nothing. A retry rebuilds from the caller's
+        # body either way, and the caller's body is not written to (proven by
+        # test_opencode_identity's retry tests and the frozen-snapshot check).
+        out["messages"] = [dict(m) if isinstance(m, dict) else m for m in (out.get("messages") or [])]
+        # a tool's `function` is one level deeper and IS written to (the rename
+        # below), so it is copied too: a retry must rename the original name,
+        # never a hash of a hash (test_refused_tool_words_are_renamed_once...)
+        out["tools"] = [_copy_tool(t) for t in (out.get("tools") or [])]
         out["model"] = upstream_model
         out["stream"] = True                     # the tier wants a stream, always
         out["stream_options"] = {**(out.get("stream_options") or {}), "include_usage": True}
