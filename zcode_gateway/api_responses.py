@@ -535,16 +535,19 @@ async def create_response(
         result = await state.service.complete(
             chat, model=upstream_model, variant=state.registry.variant_for(upstream_model),
             dialect="openai", client_key=key, is_disconnected=request.is_disconnected)
-        text = result.raw.decode("utf-8", "replace")
-        stream_err = extract_stream_error(text)
-        if stream_err and not stream_had_content(text):
-            return JSONResponse(status_code=502, content=openai_error(
-                502, stream_err["code"], stream_err["message"]))
-        completion = aggregate_openai_stream(text, upstream_model, "chatcmpl-" + uuid.uuid4().hex[:24])
-        if stream_err:
-            # partial text, then an upstream error: an error, not a completed answer
-            return JSONResponse(status_code=502, content=openai_error(
-                502, stream_err["code"], stream_err["message"]))
+        # parsed once in complete(); an error frame never reaches a 200 result
+        completion = getattr(result, "chat", None)
+        if completion is None:
+            text = result.raw.decode("utf-8", "replace")
+            stream_err = extract_stream_error(text)
+            if stream_err and not stream_had_content(text):
+                return JSONResponse(status_code=502, content=openai_error(
+                    502, stream_err["code"], stream_err["message"]))
+            completion = aggregate_openai_stream(text, upstream_model, "chatcmpl-" + uuid.uuid4().hex[:24])
+            if stream_err:
+                # partial text, then an upstream error: an error, not a completed answer
+                return JSONResponse(status_code=502, content=openai_error(
+                    502, stream_err["code"], stream_err["message"]))
         return JSONResponse(chat_to_response(completion, upstream_model, resp_id))
 
     except NoAccountsAvailable:

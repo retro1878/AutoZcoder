@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import time
+import uuid
 import urllib.parse
 from collections import deque
 from dataclasses import dataclass
@@ -83,6 +84,11 @@ class CallResult:
     raw: bytes
     duration_ms: float
     upstream_headers: dict
+    # Parsed once here so no route parses `raw` again (the non-stream routes
+    # used to decode the whole stream three times: error, content, aggregate).
+    # `chat` is the chat.completion object for the openai dialect; None for
+    # anthropic, whose raw IS the message.
+    chat: dict | None = None
 
 
 def _snapshot_payload(payload):
@@ -889,11 +895,20 @@ class ChatService:
                     raise UpstreamFailure(502, 'truncated_stream', 'ZCode stream ended before message_stop')
                 message = accumulator.finish()
                 raw = json.dumps(message, ensure_ascii=False).encode() if dialect == 'anthropic' else b''.join(chunks)
+                # Parse the Chat stream once, here, where it is in hand. An error
+                # frame never reaches this point (it raises sse_failure above),
+                # so a 200 CallResult's stream carries content and no error by
+                # construction; the routes need not re-check either.
+                chat = None
+                if dialect != 'anthropic':
+                    chat = aggregate_openai_stream(raw.decode('utf-8', 'replace'), model,
+                                                   'chatcmpl-' + uuid.uuid4().hex[:24])
                 await self.pool.on_success(handle.account, expected_credentials=handle.credentials)
                 self._record(handle.account, handle.headers, handle.body, 200, handle.resp.headers,
                              json.dumps(message, ensure_ascii=False), (time.time() - handle.started) * 1000,
                              client_key, dialect, model, message['usage'])
-                return CallResult(handle.account, 200, raw, (time.time()-handle.started)*1000, handle.resp.headers)
+                return CallResult(handle.account, 200, raw, (time.time()-handle.started)*1000, handle.resp.headers,
+                                  chat=chat)
             except UpstreamFailure as exc:
                 self._record(handle.account, handle.headers, handle.body, exc.status, handle.resp.headers,
                              json.dumps({'error': exc.message}), (time.time() - handle.started)*1000,
