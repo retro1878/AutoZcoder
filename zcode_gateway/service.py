@@ -151,6 +151,16 @@ def _split_sse_frames(pending, scan_from=0):
     return frames, pending, len(pending)
 
 
+def _note_native_usage(usage: dict, event: dict) -> None:
+    """Track the native usage the ledger records, from the two events the
+    MessageAccumulator reads them from (message_start, message_delta)."""
+    kind = event.get("type")
+    if kind == "message_start":
+        usage.update((event.get("message") or {}).get("usage") or {})
+    elif kind == "message_delta":
+        usage.update(event.get("usage") or {})
+
+
 def _sse_event(name, data):
     return (f'event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n').encode()
 
@@ -904,15 +914,22 @@ class ChatService:
             # any more: the SSE text used to be joined for raw on every
             # dialect and read by no route on this one (the routes fall back
             # to raw only for a result built elsewhere, when chat is None).
-            accumulator = MessageAccumulator()
+            # The Anthropic dialect builds its message through the native
+            # accumulator. The OpenAI dialect builds chat.completion from the
+            # translator's chunks and needs only two things the accumulator
+            # was also providing: whether message_stop arrived, and the native
+            # usage for the ledger (read from the same two events).
+            accumulator = MessageAccumulator() if dialect == 'anthropic' else None
             translator, state = None, None
             if dialect != 'anthropic':
                 translator = OpenAITranslator(model, include_usage=True)
                 state = ChatStreamState(model, 'chatcmpl-' + uuid.uuid4().hex[:24])
+            stopped, usage = False, {}
             status, seen = 200, 0
             sse_failure = None
             try:
-                accumulator.feed(handle.first)
+                if accumulator is not None: accumulator.feed(handle.first)
+                else: _note_native_usage(usage, handle.first)
                 if state is not None:
                     for c in translator.feed(handle.first): state.feed(c)
                 async for event in handle.events:
@@ -925,13 +942,17 @@ class ChatService:
                         sse_failure = UpstreamFailure(status, code, message,
                             retry_after=retry_after_seconds(handle.resp.headers))
                         raise sse_failure
-                    accumulator.feed(event)
+                    if accumulator is not None: accumulator.feed(event)
+                    else: _note_native_usage(usage, event)
                     if state is not None:
                         for c in translator.feed(event): state.feed(c)
-                    if event.get('type') == 'message_stop': break
-                if not accumulator.stopped:
+                    if event.get('type') == 'message_stop':
+                        stopped = True
+                        break
+                if not (stopped or (accumulator is not None and accumulator.stopped)):
                     raise UpstreamFailure(502, 'truncated_stream', 'ZCode stream ended before message_stop')
-                message = accumulator.finish()
+                message = accumulator.finish() if accumulator is not None else None
+                if accumulator is not None: usage = message["usage"]
                 # An error frame never reaches this point (it raises sse_failure
                 # above), so a 200 result carries content and no error by
                 # construction; the routes need not re-check either.
@@ -942,17 +963,20 @@ class ChatService:
                     chat = state.completion()
                 await self.pool.on_success(handle.account, expected_credentials=handle.credentials)
                 # the capture body is only serialised when something will write it
-                captured = (json.dumps(message, ensure_ascii=False)
-                            if getattr(self.capture, 'enabled', True) else '')
+                # the OpenAI dialect has no native message to capture; its capture
+                # body is the chat.completion object the route returns
+                captured = ((json.dumps(message, ensure_ascii=False) if message is not None
+                             else json.dumps(chat, ensure_ascii=False))
+                            if getattr(self.capture, "enabled", True) else "")
                 self._record(handle.account, handle.headers, handle.body, 200, handle.resp.headers,
                              captured, (time.time() - handle.started) * 1000,
-                             client_key, dialect, model, message['usage'])
+                             client_key, dialect, model, usage)
                 return CallResult(handle.account, 200, raw, (time.time()-handle.started)*1000, handle.resp.headers,
                                   chat=chat)
             except UpstreamFailure as exc:
                 self._record(handle.account, handle.headers, handle.body, exc.status, handle.resp.headers,
                              json.dumps({'error': exc.message}), (time.time() - handle.started)*1000,
-                             client_key, dialect, model, accumulator.message.get('usage') or {})
+                             client_key, dialect, model, usage)
                 # Nothing has reached the client, so a transient error can
                 # discard and retry the whole buffered attempt.
                 fresh = await self._after_stream_failure(
@@ -968,7 +992,7 @@ class ChatService:
             except (httpx.HTTPError, ValueError, KeyError) as exc:
                 self._record(handle.account, handle.headers, handle.body, 502, handle.resp.headers,
                              '{"error":"malformed stream"}', (time.time() - handle.started)*1000,
-                             client_key, dialect, model, accumulator.message.get('usage') or {})
+                             client_key, dialect, model, usage)
                 fresh = await self._after_stream_failure(
                     handle, exc, committed=False, events=seen, retries_left=retries_left)
                 if fresh is None:
