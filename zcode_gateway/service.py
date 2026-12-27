@@ -99,7 +99,6 @@ def _snapshot_payload(payload):
     return snap
 
 
-_FRAME_END_RE = re.compile(rb'\r\n\r\n|\n\n|\r\r')
 
 
 def _split_sse_frames(pending, scan_from=0):
@@ -119,10 +118,20 @@ def _split_sse_frames(pending, scan_from=0):
     frames = []
     pos = 0
     start = max(0, scan_from - 3)             # a separator may straddle the old end
+    # CR separators can only exist in a buffer that has a CR at all. An
+    # LF-only stream (every production upstream) then pays one find per
+    # frame instead of three, two of which scanned to the end and
+    # missed. The single find(b'\r\r') answers has-CR and, when it
+    # hits, locates the CR too; its result is remembered across the
+    # loop because a CR cannot appear ahead of the scanned tail
+    has_cr = pending.find(b'\r', start) >= 0
     while True:
         i = pending.find(b'\n\n', start)
-        j = pending.find(b'\r\r', start)
-        k = pending.find(b'\r\n\r\n', start)
+        if has_cr:
+            j = pending.find(b'\r\r', start)
+            k = pending.find(b'\r\n\r\n', start)
+        else:
+            j = k = -1
         if i < 0 and j < 0 and k < 0:
             break
         # earliest match wins; the CRLF pair is 4 bytes, the others 2
@@ -599,10 +608,13 @@ class ChatService:
                     continue
                 # Refresh may have adopted a new token; bind effects to the
                 # credentials actually sent, not the mutable account later.
-                credentials = account.credential_key()
-                headers = build_headers(account.access_token, self.cfg.upstream.fingerprint,
-                                        task_id=headers['x-session-id'], device_mid=account_device_mid(account),
-                                        include_device_mid=False)
+                if account.credential_key() != credentials:
+                    # a refresh adopted a new token; bind effects to the
+                    # credentials actually sent, not the mutable account later
+                    credentials = account.credential_key()
+                    headers = build_headers(account.access_token, self.cfg.upstream.fingerprint,
+                                            task_id=headers['x-session-id'], device_mid=account_device_mid(account),
+                                            include_device_mid=False)
                 upstream_headers = {**headers, RELAY_ACCOUNT: account.id, **({REQUIRE_INCREMENTAL: '1'} if require_incremental else {})}
                 resp = await self.client.send(upstream_headers, body, stream=True)
                 if resp.status_code != 200 or 'application/json' in resp.headers.get('content-type', ''):

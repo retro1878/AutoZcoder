@@ -135,8 +135,9 @@ class ChatStreamState:
         if self.reasoning_parts:
             # OpenRouter-style additive field AND the OpenAI-style field: clients
             # that understand either key read it, everyone else ignores it.
-            message["reasoning"] = "".join(self.reasoning_parts)
-            message["reasoning_content"] = "".join(self.reasoning_parts)
+            reasoning = "".join(self.reasoning_parts)
+            message["reasoning"] = reasoning
+            message["reasoning_content"] = reasoning
         finish_reason = self.finish_reason
         if self.tool_calls:
             message["tool_calls"] = [self.tool_calls[k] for k in sorted(self.tool_calls)]

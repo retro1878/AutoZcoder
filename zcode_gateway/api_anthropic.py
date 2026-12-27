@@ -12,7 +12,7 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
 from .deps import client_key, get_state, json_body
@@ -81,7 +81,9 @@ async def messages(
             payload, model=upstream_model, variant=variant,
             dialect="anthropic", client_key=key, is_disconnected=request.is_disconnected,
         )
-        return JSONResponse(json.loads(result.raw))
+        # complete() already serialised this message; decoding and re-encoding
+        # it was two more JSON passes per non-stream answer
+        return Response(content=result.raw, media_type="application/json")
 
     except NoAccountsAvailable:
         return _error(503, "no usable Zcode account in the pool",
