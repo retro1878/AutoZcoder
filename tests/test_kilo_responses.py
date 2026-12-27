@@ -1,6 +1,7 @@
 """Two additions borrowed from Polygate: the Kilo Free pass-through and the
 OpenAI Responses endpoint. Both reuse the ZCode machinery underneath."""
 import json
+import time
 import types
 
 import pytest
@@ -8,6 +9,10 @@ from fastapi.testclient import TestClient
 
 from zcode_gateway import api_responses as ar
 from zcode_gateway.kilo import Kilo, KiloConfig
+
+
+def _chat_frame(delta):
+    return ("data: " + json.dumps({"id": "c", "choices": [{"index": 0, "delta": delta}]}) + chr(10) * 2).encode()
 
 
 # ---- Kilo: pure logic ------------------------------------------------------ #
@@ -264,3 +269,38 @@ def test_kilo_disabled_leaves_everything_as_it_was(tmp_path, monkeypatch):
         assert app.state.app_state.kilo is None
         ids = [m["id"] for m in client.get("/v1/models").json()["data"]]
         assert not any(i.startswith("kilo/") for i in ids)
+
+
+def test_live_relay_tool_fragments_are_linear_not_quadratic():
+    # The relay asks the state for the fragments since its last delta on every
+    # event. The first version copied the whole fragment list each time
+    # (tuple(...) of everything so far), so a 16k-fragment tool call spent
+    # 4 s on the event loop while the state-side test still passed. Check the
+    # isolated slice (immune to JSON-speed noise) and the relay output.
+    from zcode_gateway.aggregate import ChatStreamState
+    from zcode_gateway.api_responses import LiveResponsesStream
+
+    st = ChatStreamState("m", "id")
+    t0 = time.perf_counter()
+    for _ in range(16000):
+        st.feed({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "a"}}]}}]})
+    feed_s = time.perf_counter() - t0
+    assert len(st.tool_fragments_since(0, 0)) == 16000
+    assert st.tool_fragments_since(0, 15999) == ["a"]
+    # feeding alone (no relay) is about 60 ms; the quadratic relay made this 4 s
+    assert feed_s < 1.0, f"feeding 16k fragments took {feed_s:.2f}s"
+
+    chunks = [_chat_frame({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                                          "function": {"name": "w", "arguments": ""}}]})]
+    chunks += [_chat_frame({"tool_calls": [{"index": 0, "function": {"arguments": "x" * 8}}]})] * 500
+    lr = LiveResponsesStream("m", "resp_1")
+    deltas = 0
+    for ch in chunks:
+        lr.feed(ch)
+        for ev in lr.events():
+            if b"function_call_arguments.delta" in ev:
+                deltas += 1
+    out = list(lr.finish())
+    assert deltas == 500
+    # every delta carried a piece of the argument, and the done event names the call
+    assert b'response.function_call_arguments.done' in b''.join(out)

@@ -114,6 +114,13 @@ class ChatStreamState:
         """The argument fragments received so far for one tool call, in order."""
         return tuple(self._tool_args.get(idx, ()))
 
+    def tool_fragments_since(self, idx: int, start: int) -> list[str]:
+        """The fragments received after the first "start", as a list to join."""
+        # A live relay calls this once per event; copying the whole list
+        # each time (tuple(...) of everything so far) is quadratic in the
+        # stream: 16k fragments took 4 s. The slice copies only what is new.
+        return self._tool_args.get(idx, [])[start:]
+
     def completion(self) -> dict:
         """The chat.completion object this state adds up to."""
         for idx, parts in self._tool_args.items():

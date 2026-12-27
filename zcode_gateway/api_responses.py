@@ -342,10 +342,10 @@ class LiveResponsesStream:
                 item = {"type": "function_call", "id": self._tool_ids[idx], "call_id": self._tool_ids[idx],
                         "name": slot["function"]["name"], "arguments": "", "status": "in_progress"}
                 yield self._ev("response.output_item.added", output_index=self._tool_index[idx], item=item)
-            fragments = self.state.tool_fragments(idx)
-            if len(fragments) > self._tool_len[idx]:
-                delta = "".join(fragments[self._tool_len[idx]:])
-                self._tool_len[idx] = len(fragments)
+            new = self.state.tool_fragments_since(idx, self._tool_len[idx])
+            if new:
+                delta = "".join(new)
+                self._tool_len[idx] += len(new)
                 yield self._ev("response.function_call_arguments.delta", item_id=self._tool_ids[idx],
                                output_index=self._tool_index[idx], delta=delta)
         if event.get("error"):
