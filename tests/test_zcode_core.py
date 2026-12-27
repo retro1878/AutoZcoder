@@ -454,7 +454,7 @@ async def test_optional_model_fallback_only_on_model_caps(service):
     result=await service.complete({'model':'GLM-5.4','messages':[{'role':'user','content':'hi'}]},model='GLM-5.4')
     assert service.client.calls[0][1]['model']=='GLM-5.3-Flash'
     assert result.status==200
-    assert b'GLM-5.3-Flash' in result.raw
+    assert result.chat['model']=='GLM-5.3-Flash'
 
 @pytest.mark.asyncio
 async def test_http200_business_quota_error_rotates(service):

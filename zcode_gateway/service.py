@@ -886,19 +886,23 @@ class ChatService:
             if fresh is not None:
                 handle, fresh = fresh, None
             model = handle.body['model']
-            accumulator, translator, chunks = MessageAccumulator(), OpenAITranslator(model, include_usage=True), []
-            # fed the same chunks as they are produced, so the completion is
-            # assembled once here instead of being re-parsed from the SSE text
-            # (the old aggregate pass decoded every chunk a second time)
-            state = ChatStreamState(model, 'chatcmpl-' + uuid.uuid4().hex[:24])
+            # The Anthropic dialect returns the native message; the OpenAI
+            # dialect returns the completion the state assembles from the
+            # translator's chunks. Neither builds the other's wire bytes
+            # any more: the SSE text used to be joined for raw on every
+            # dialect and read by no route on this one (the routes fall back
+            # to raw only for a result built elsewhere, when chat is None).
+            accumulator = MessageAccumulator()
+            translator, state = None, None
+            if dialect != 'anthropic':
+                translator = OpenAITranslator(model, include_usage=True)
+                state = ChatStreamState(model, 'chatcmpl-' + uuid.uuid4().hex[:24])
             status, seen = 200, 0
             sse_failure = None
             try:
                 accumulator.feed(handle.first)
-                if dialect != 'anthropic':
-                    first_chunks = translator.feed(handle.first)
-                    for c in first_chunks: state.feed(c)
-                    chunks.extend(sse_frame(c) for c in first_chunks)
+                if state is not None:
+                    for c in translator.feed(handle.first): state.feed(c)
                 async for event in handle.events:
                     seen += 1
                     if event.get('type') == 'error' or (event.get('type') is None and 'error' in event):
@@ -910,25 +914,26 @@ class ChatService:
                             retry_after=retry_after_seconds(handle.resp.headers))
                         raise sse_failure
                     accumulator.feed(event)
-                    if dialect != 'anthropic':
-                        produced = translator.feed(event)
-                        for c in produced: state.feed(c)
-                        chunks.extend(sse_frame(c) for c in produced)
+                    if state is not None:
+                        for c in translator.feed(event): state.feed(c)
                     if event.get('type') == 'message_stop': break
                 if not accumulator.stopped:
                     raise UpstreamFailure(502, 'truncated_stream', 'ZCode stream ended before message_stop')
                 message = accumulator.finish()
-                raw = json.dumps(message, ensure_ascii=False).encode() if dialect == 'anthropic' else b''.join(chunks)
-                # Parse the Chat stream once, here, where it is in hand. An error
-                # frame never reaches this point (it raises sse_failure above),
-                # so a 200 CallResult's stream carries content and no error by
+                # An error frame never reaches this point (it raises sse_failure
+                # above), so a 200 result carries content and no error by
                 # construction; the routes need not re-check either.
-                chat = None
-                if dialect != 'anthropic':
+                raw, chat = b"", None
+                if state is None:
+                    raw = json.dumps(message, ensure_ascii=False).encode()
+                else:
                     chat = state.completion()
                 await self.pool.on_success(handle.account, expected_credentials=handle.credentials)
+                # the capture body is only serialised when something will write it
+                captured = (json.dumps(message, ensure_ascii=False)
+                            if getattr(self.capture, 'enabled', True) else '')
                 self._record(handle.account, handle.headers, handle.body, 200, handle.resp.headers,
-                             json.dumps(message, ensure_ascii=False), (time.time() - handle.started) * 1000,
+                             captured, (time.time() - handle.started) * 1000,
                              client_key, dialect, model, message['usage'])
                 return CallResult(handle.account, 200, raw, (time.time()-handle.started)*1000, handle.resp.headers,
                                   chat=chat)

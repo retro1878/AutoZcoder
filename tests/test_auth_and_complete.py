@@ -129,7 +129,8 @@ async def test_complete_aggregates_stream_and_releases(tmp_path):
     resp = resp_client.responses[0]
 
     assert result.status == 200
-    assert b"hello" in result.raw
+    # the OpenAI dialect returns the completion object, not wire bytes (3.2.0.17)
+    assert "hello" in result.chat["choices"][0]["message"]["content"]
     assert resp.closed                       # the stream was closed
     assert account.in_flight == 0            # the reservation was released
     # recorded as a non-stream exchange with usage tokens; the write runs on a
@@ -138,3 +139,29 @@ async def test_complete_aggregates_stream_and_releases(tmp_path):
     summary = svc.store.summary()
     assert summary["requests"] == 1
     assert summary["total_tokens"] == 4
+
+
+@pytest.mark.asyncio
+async def test_complete_builds_only_the_dialects_own_result(tmp_path):
+    # The OpenAI dialect returns the completion object (chat) and no wire
+    # bytes; the Anthropic dialect returns the native message (raw) and no
+    # completion. Both used to be built for every request and the unused one
+    # read by no route (3.2.0.17); a result from elsewhere still carries raw
+    # for the routes' fallback, which only reads it when chat is None.
+    from tests_fixtures import FakeClient, sample_sse
+    cfg = Config()
+    cfg.store.sqlite_path = str(tmp_path / "g.db")
+    cfg.logging.capture_dir = str(tmp_path / "logs")
+    svc = ChatService(cfg, PoolManager(PoolConfig(), [Account(id="a1", access_token="t")]), tokens=None, client=None,
+                      registry=Registry(), store=Store(cfg.store.sqlite_path),
+                      capture=JsonlCapture(cfg.logging.capture_dir, enabled=False))
+    svc.client = FakeClient(sample_sse())
+    result = await svc.complete({"model": "GLM-5.4", "messages": [{"role": "user", "content": "hi"}]},
+                                model="GLM-5.4", variant="anthropic", dialect="openai")
+    assert result.chat and "hello" in result.chat["choices"][0]["message"]["content"] and result.raw == b""
+    svc.client = FakeClient(sample_sse())
+    result = await svc.complete({"model": "GLM-5.4", "_anthropic": {"model": "GLM-5.4", "max_tokens": 100,
+                                "messages": [{"role": "user", "content": "hi"}]}},
+                                model="GLM-5.4", variant="anthropic", dialect="anthropic")
+    assert result.chat is None and "hello" in result.raw.decode()
+    await svc.aclose()

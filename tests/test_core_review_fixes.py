@@ -183,7 +183,7 @@ async def test_zero_argument_tool_is_valid_in_complete_openai_response():
         {'type': 'content_block_stop', 'index': 0},
         {'type': 'message_delta', 'delta': {'stop_reason': 'tool_use'}}, STOP)])
     result = await service.complete(copy.deepcopy(PAYLOAD), model=MODEL)
-    message = aggregate_openai_stream(result.raw.decode(), MODEL, 'fallback')['choices'][0]['message']
+    message = result.chat['choices'][0]['message']
     assert message['tool_calls'][0]['function']['arguments'] == '{}'
     await service.pool.aclose()
 
