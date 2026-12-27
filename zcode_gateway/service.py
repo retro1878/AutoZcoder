@@ -916,9 +916,9 @@ class ChatService:
             # to raw only for a result built elsewhere, when chat is None).
             # The Anthropic dialect builds its message through the native
             # accumulator. The OpenAI dialect builds chat.completion from the
-            # translator's chunks and needs only two things the accumulator
-            # was also providing: whether message_stop arrived, and the native
-            # usage for the ledger (read from the same two events).
+            # translator's chunks and needs only one thing the accumulator
+            # was also providing: whether message_stop arrived. The native usage
+            # for the ledger is tracked on both dialects by _note_native_usage.
             accumulator = MessageAccumulator() if dialect == 'anthropic' else None
             translator, state = None, None
             if dialect != 'anthropic':
@@ -929,7 +929,9 @@ class ChatService:
             sse_failure = None
             try:
                 if accumulator is not None: accumulator.feed(handle.first)
-                else: _note_native_usage(usage, handle.first)
+                # tracked on every dialect: a failure before finish() must still
+                # record the usage collected so far (the accumulator used to hold it)
+                _note_native_usage(usage, handle.first)
                 if state is not None:
                     for c in translator.feed(handle.first): state.feed(c)
                 async for event in handle.events:
@@ -943,7 +945,7 @@ class ChatService:
                             retry_after=retry_after_seconds(handle.resp.headers))
                         raise sse_failure
                     if accumulator is not None: accumulator.feed(event)
-                    else: _note_native_usage(usage, event)
+                    _note_native_usage(usage, event)
                     if state is not None:
                         for c in translator.feed(event): state.feed(c)
                     if event.get('type') == 'message_stop':
@@ -952,7 +954,6 @@ class ChatService:
                 if not (stopped or (accumulator is not None and accumulator.stopped)):
                     raise UpstreamFailure(502, 'truncated_stream', 'ZCode stream ended before message_stop')
                 message = accumulator.finish() if accumulator is not None else None
-                if accumulator is not None: usage = message["usage"]
                 # An error frame never reaches this point (it raises sse_failure
                 # above), so a 200 result carries content and no error by
                 # construction; the routes need not re-check either.

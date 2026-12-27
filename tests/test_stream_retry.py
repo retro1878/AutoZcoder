@@ -304,3 +304,32 @@ def test_flagged_relay_ip_reaches_api_clients_as_405_json(tmp_path):
                        json={"model": "GLM-5.4", "stream": stream, "messages": [{"role": "user", "content": "hi"}]})
             assert r.status_code == 405, (stream, r.status_code, r.text)
             assert "internal error" not in r.text and "3012" in r.text
+
+
+async def test_failed_anthropic_stream_records_the_usage_it_collected(service):
+    # A stream that dies mid-flight still burned input tokens: message_start
+    # carries them. The ledger row for the failed attempt must record what was
+    # collected before the cut (the native accumulator used to hold this; the
+    # dialect-agnostic tracker does now, including on this path).
+    import json as _json
+    from tests_fixtures import frame, sample_events
+
+    events = sample_events()[:5]              # message_start (+usage) and thinking deltas
+    body = b''.join(frame(e) for e in events)
+
+    class AlwaysCut(FakeResponse):
+        async def aiter_bytes(self):
+            async for chunk in super().aiter_bytes():
+                yield chunk
+            raise httpx.ReadError('')
+
+    service.client = FakeClient(responses=[AlwaysCut(body) for _ in range(3)])
+    with pytest.raises(UpstreamFailure):
+        await service.complete(dict(REQ), model='GLM-5.4', dialect='anthropic', client_key='k')
+    await service.aclose()
+    row = service.store._conn.execute(
+        'SELECT prompt_tokens, completion_tokens, status FROM usage').fetchone()
+    assert row is not None and row[2] != 200
+    start = sample_events()[0]['message']['usage']
+    assert row[0] == start['input_tokens'], f"partial usage not recorded: {row}"
+    assert row[1] == 0
