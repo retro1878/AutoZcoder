@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -97,6 +98,11 @@ class Account:
     plan_checked_at: float = 0.0
     # one-shot "<24h to token expiry" warning flag (see tokens.refresh_loop)
     expires_warned: bool = False
+
+    # cached token_fingerprint (see to_public): recomputed only when the
+    # token changes, not on every dashboard poll
+    _fp_token: str = ""
+    _fp: str = ""
     # consecutive quota rejections with NO visible quota buckets (1005/11113):
     # 3 strikes -> EXHAUSTED. Observed live: a plan-less account churning
     # "exceed quota limit" every 30s cool-off for 10+ minutes.
@@ -186,6 +192,12 @@ class Account:
 
     def to_public(self) -> dict:
         tok = self.access_token or ""
+        # the fingerprint of an unchanged token is recomputed on every poll
+        # (a sha256 of a 500+ byte JWT, 200 accounts x 6 s); keep it on the
+        # account until the token changes
+        if self._fp_token != tok:
+            self._fp_token = tok
+            self._fp = hashlib.sha256(tok.encode()).hexdigest()[:12]
         return {
             "id": self.id,
             "email": self.email,
@@ -201,7 +213,7 @@ class Account:
             "quota_check_attempted_at": self.notes.get("quota_check_attempted_at"),
             "quota_check_error": self.notes.get("quota_check_error", ""),
             "last_used": self.last_used,
-            "token_fingerprint": __import__("hashlib").sha256(tok.encode()).hexdigest()[:12],
+            "token_fingerprint": self._fp,
             "quotas": self.notes.get("quotas", {}),
             "plans": self.notes.get("plans", []),
             "has_refresh_token": bool(self.refresh_token),
