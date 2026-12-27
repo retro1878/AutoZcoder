@@ -104,6 +104,13 @@ restart) were both caught by a step below, not by luck.
 - Keep the backup directory the successful run created; remove only the
   duplicate an aborted first attempt leaves behind, after confirming the
   two are byte-identical.
+- **Check the disk.** Each build tree under `/opt/autozcoder/py-build/` is about
+  1 GB (a venv and the PyInstaller output) and nothing removes them. After
+  ten releases the box was at 98 % full with 849 MB free: one more build
+  would have failed mid-write, and a SQLite ledger in WAL mode on a full
+  disk is a corruption risk. Keep the current tree and the one before it
+  (the next release's rsync base) and remove the rest:
+  `df -h /` at every Gate 7.
 
 ## GitHub Actions
 
